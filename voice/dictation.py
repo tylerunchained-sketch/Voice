@@ -1,0 +1,109 @@
+"""Right Alt dictation routing. No text insertion or sending for incomplete recordings."""
+from dataclasses import dataclass
+import threading
+from typing import Callable
+
+from .text_input import paste_text, type_unicode
+from .t3_integration import (
+    BeforeSend, CLI, ForegroundWindow, Target, UnknownDelivery, is_t3_process, local_environment_id,
+    read_foreground_window, resolve_foreground, same_foreground,
+)
+
+CAPTURE_SECONDS = 300
+HELD = "输入位置已变化，已保留转录，可直接复制。"
+LIMIT_NOTE = "已到 5 分钟，转录已保留，未自动发送。"
+
+
+@dataclass(frozen=True)
+class Receipt:
+    status: str
+    note: str
+    target: Target | None = None
+    retryable: bool = False
+
+
+class Dictation:
+    """A single recording. Capture both focus edges before recognition completes."""
+
+    def __init__(self, start: ForegroundWindow | None, *, direct: bool, cli: CLI,
+                 focus: Callable = read_foreground_window, environment: Callable = local_environment_id,
+                 insert: Callable | None = None, paste=False):
+        self.start = start
+        self.direct = direct
+        self.cli = cli
+        self.focus = focus
+        self.environment = environment
+        self.insert = insert or type_unicode
+        self.paste = paste
+        self.end = None
+        self.text = ""
+        self.receipt = None
+        self._lock = threading.Lock()
+        self.cancelled = threading.Event()
+
+    def _current(self):
+        return (not self.cancelled.is_set() and self.start and self.end
+                and same_foreground(self.end, self.start)
+                and same_foreground(self.focus(self.start.hwnd), self.start)
+                and not self.cancelled.is_set())
+
+    def deliver(self, text: str, end: ForegroundWindow | None, *, limited=False):
+        with self._lock:
+            if self.receipt:
+                return self.receipt
+            self.text, self.end = text, end
+            # If an unexpected exception follows dispatch, repeat callbacks must never type or send.
+            self.receipt = Receipt("unknown", "投递结果未知，请先查看原对话或输入框。")
+            if limited:
+                self.receipt = Receipt("limit", LIMIT_NOTE)
+            elif not text.strip():
+                self.receipt = Receipt("empty", "没有识别到文字")
+            elif not self._current():
+                self.receipt = Receipt("held", HELD)
+            elif self.direct and is_t3_process(self.start.process_name):
+                route = resolve_foreground(self.start, self.environment())
+                if not self.start.editor_id or not self.start.url:
+                    self.receipt = Receipt("held", HELD)
+                elif route.status == "draft_paste":
+                    self.receipt = self._type("已填入 Side Chat" if self.start.composer == "side" else "已填入草稿")
+                elif route.status == "accepted" and self.start.composer == "main":
+                    self.receipt = self._send(route.target)
+                else:
+                    self.receipt = Receipt("held", "无法确认当前 T3 对话，已保留转录。")
+            else:
+                self.receipt = self._type("已输入")
+            return self.receipt
+
+    def _type(self, note):
+        if not self._current():
+            return Receipt("held", HELD)
+        try:
+            if self.paste:
+                paste_text(self.text, self.start.hwnd, self._current, self.insert)
+            else:
+                self.insert(self.text, self.start.hwnd)
+        except OSError:
+            return Receipt("held", "Windows 未能完整输入，请核对输入框，转录已保留。")
+        return Receipt("inserted", note)
+
+    def _send(self, target, *, manual=False):
+        # A retry button takes focus itself. An explicit retry is bound to the original
+        # verified local thread, never to whichever window is now in front.
+        if (self.cancelled.is_set() or (not manual and not self._current())
+                or resolve_foreground(self.start, self.environment()).target != target):
+            return Receipt("held", HELD, target)
+        try:
+            status = self.cli.send(target, self.text)
+        except BeforeSend as error:
+            return Receipt("failed", str(error), target, retryable=True)
+        except (OSError, UnknownDelivery, RuntimeError):
+            return Receipt("unknown", "投递结果未知，请先查看目标 T3 对话再决定是否重发。", target)
+        return Receipt("sent", "已排队发往 T3" if status == "queued" else "已发往 T3", target)
+
+    def retry(self):
+        with self._lock:
+            if self.receipt and self.receipt.retryable:
+                target = self.receipt.target
+                self.receipt = Receipt("unknown", "投递结果未知，请先查看目标 T3 对话。", target)
+                self.receipt = self._send(target, manual=True)
+            return self.receipt

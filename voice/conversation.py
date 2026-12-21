@@ -1,0 +1,862 @@
+"""Live and typed conversations. The desktop and each external channel have separate agent histories."""
+import asyncio
+from contextlib import AsyncExitStack, aclosing
+import re
+
+from .attachments import prepare as prepare_attachments
+from .audio_frontend import CPUAudioFrontend, EnergyVAD, ParaformerSherpaStreamingASR, SileroSherpaVAD
+from .controller import OutdoorWindow, SessionController
+from .discord_settings import EFFORTS, PROVIDERS, asr_name, provider_name
+from .engines import Driver, Engines, Speech
+from .models import CaptureSource, PlaybackSink, ProfileConfig, TurnEnvelope, VoiceState
+from .voice_protocol import VoiceControlResult
+
+STATUS = {
+    VoiceState.IDLE: "等待说话",
+    VoiceState.LISTENING: "正在听",
+    VoiceState.FINALIZING_ASR: "正在识别",
+    VoiceState.THINKING: "正在回复",
+    VoiceState.SPEAKING: "正在播报",
+    VoiceState.RECLAIMING: "正在续播",
+}
+
+
+def frontend_models(audio):
+    vad = (SileroSherpaVAD(audio["vad"]) if audio.get("vad") else
+           EnergyVAD(float(audio.get("threshold", 0.018))))
+    aux = ParaformerSherpaStreamingASR(audio["partial_asr"]) if audio.get("partial_asr") else None
+    return vad, aux
+
+
+class _TranscriptOnly:
+    async def stream_reply(self, text):
+        # The controller publishes the transcript before starting a reply.
+        for delta in ():
+            yield delta
+
+
+class Conversation:
+    external = False
+
+    def __init__(self, runtime, request, *, access=None):
+        self.runtime = runtime
+        self._access = access
+        self.bank = runtime.bank
+        self.emit = runtime.emit
+        self.output = runtime.output
+        self.request = request
+        self.controller = self.frontend = self.mic = None
+        self.extensions = None
+        self.muted = request.get("muted", False)
+        self.tts = self.asr = None
+        self.audio = request.get("audio", {})
+        try:
+            window = float(self.audio.get("outdoor_window", 25))
+        except (TypeError, ValueError):
+            window = 25
+        self.outdoor = OutdoorWindow(enabled=bool(self.audio.get("outdoor")), window_s=window)
+        self.drivers = {}
+        self.agent_specs = {}
+        self._changes = asyncio.Lock()
+        self._control_revision = 0
+        self._controllable = False
+        self._presets = {}
+        self.discord_panel = None
+        if not self.external and request.get("agent", {}).get("name") == "cli":
+            for provider, saved in request.get("cli_presets", {}).items():
+                if provider in ("codex", "agy", "claude", "custom") and isinstance(saved, dict):
+                    self._presets["desktop", provider] = dict(saved)
+        self.speech = Speech(self.bank, None, lambda: self.runtime.speed)
+        self.profiles = {"desktop": ProfileConfig("desktop", "")}
+        self.agents = {"desktop": self.bank}
+        self.needs_voice = request["action"] == "live"
+        self.can_play = not self.external
+
+    def _initial_agent(self, key):
+        spec = self.request["agent"]
+        panel = self.discord_panel
+        if not panel or spec.get("name") not in ("cli", "chat_api"):
+            return spec
+        options = spec.get("options", {})
+        provider = options.get("provider") or "codex" if spec["name"] == "cli" else ""
+        if spec["name"] == "cli":
+            saved = self.request.get("cli_presets", {}) if panel.use_presets else {}
+            for name in PROVIDERS:
+                settings = {k: v for k, v in saved.get(name, {}).items()
+                            if k in ("executable", "model", "models", "model_aliases", "effort")}
+                scoped = panel.scoped(key, name, settings)
+                if scoped:
+                    self._presets[key, name] = scoped
+            if panel.provider and panel.provider != provider and provider != "custom":
+                self._presets[key, provider] = panel.scoped(key, provider, options)
+                provider = panel.provider
+                options = dict(self._presets.get((key, provider), {}), provider=provider, cwd=options.get("cwd", ""))
+        return dict(spec, options=panel.scoped(key, provider, options))
+
+    async def prepare(self):
+        for key, group in self.agents.items():
+            spec = self._initial_agent(key)
+            engine = (await group.get("agent", spec, access=self._access)
+                      if spec.get("name") else _TranscriptOnly())
+            self.drivers[key] = Driver(engine)
+            self.agent_specs[key] = spec
+        if self.can_play and self.request.get("tts", {}).get("name") and not self.muted:
+            self.tts = await self.bank.get("tts", self.request["tts"])
+        if self.needs_voice:
+            self.asr = await self.bank.get("asr", self.request["asr"])
+        self.speech.engine = self.tts
+        aliases = tuple(s.strip() for s in re.split("[,，、]", self.audio.get("aliases", "")) if s.strip())
+        self.controller = SessionController(
+            chunk_asr=self._decode, asr_engine_token=lambda: id(self.asr), profiles=self.profiles,
+            drivers=self.drivers, driver_for_profile=self.drivers.__getitem__,
+            tts=self.speech, output=self.output, sample_cursor=self.output.position,
+            speech_available=lambda: bool(self.tts and not self.muted and (
+                (getattr(self.channel, "voice_active", True) and getattr(self.channel, "can_speak", True))
+                if self.external else not self.runtime.dictating)), aliases=aliases,
+            command_targets=self._targets, extensions=self.extensions,
+            flush_opening=True, voice_control=self._command if self.request.get("commands", True) else None,
+            text_sink=lambda: PlaybackSink.DISCORD if self.can_play else PlaybackSink.NONE,
+        )
+        self.output.controller = self.controller
+        if self.extensions:
+            await self.extensions.open(self.request["extensions"])
+        if self.needs_voice:
+            await self._start_frontend()
+        if self.request["action"] == "live":
+            self._controllable = True
+            self._announce()
+
+    async def _start_frontend(self):
+        vad, aux = await asyncio.to_thread(frontend_models, self.audio)
+        source = CaptureSource.DISCORD_VOICE if self.external else CaptureSource.MICROPHONE
+        frontend = CPUAudioFrontend(
+            self.controller, vad=vad, streaming_asr=aux, outdoor=self.outdoor, source=source,
+            allow_barge_in=self.request.get("barge", True),
+        )
+        frontend.start()
+        self.frontend = frontend
+        self.needs_voice = True
+
+    def _targets(self, profile):
+        options = self.agent_specs[profile].get("options", {})
+        targets = []
+        for name in self.request.get("asr_choices", {}):
+            targets.append((name, {"asr_engine": name}))
+        if self.external:
+            for name, row in self.profiles.items():
+                for alias in dict.fromkeys((name, row.label.lstrip("#"), row.command.lstrip("!"))):
+                    if alias:
+                        for phrase in (alias, alias + "频道"):
+                            targets.append((phrase, {"profile_id": name}))
+        for line in options.get("model_aliases", "").splitlines():
+            alias, _, value = line.partition("=")
+            if alias.strip() and value.strip():
+                targets.append((alias.strip(), {"model": value.strip()}))
+        for name in options.get("models", "").splitlines():
+            if name.strip():
+                targets.append((name.strip(), {"model": name.strip()}))
+        return targets
+
+    async def _decode(self, pcm, context, token):
+        if id(self.asr) != token:
+            raise ValueError("转录期间引擎已切换")
+        return await self.bank.decode(self.asr, pcm, context)
+
+    def _selection(self):
+        profile = self.controller.selected_profile
+        spec = self.agent_specs[profile]
+        provider = (spec.get("options", {}).get("provider") or "codex") if spec["name"] == "cli" else ""
+        return dict(profile=profile, provider=provider, revision=self._control_revision)
+
+    def _announce(self, *, applied=""):
+        if not self._controllable:
+            return
+        self._control_revision += 1
+        scope = self._selection()
+        profile = scope["profile"]
+        spec = self.agent_specs[profile]
+        options = spec.get("options", {})
+        configurable = spec["name"] in ("cli", "chat_api")
+        models = [options.get("model", ""), *options.get("models", "").splitlines()] if configurable else []
+        if configurable:
+            models += [line.partition("=")[2] for line in options.get("model_aliases", "").splitlines()]
+        # The UI only needs option labels and a revision. Never return credentials,
+        # command lines, system prompts, device paths or agent histories here.
+        self.emit("controls", scope=scope, profiles=list(self.profiles), agent=spec["name"],
+                  profile_labels={k: p.label for k, p in self.profiles.items() if p.label},
+                  has_custom=(profile, "custom") in self._presets,
+                  models=list(dict.fromkeys(m.strip() for m in models if m.strip())),
+                  model=options.get("model", "") if configurable else "",
+                  effort=options.get("effort", "") if configurable else "",
+                  asr_engine=self.request.get("asr", {}).get("name", ""),
+                  asr_choices=list(self.request.get("asr_choices", {})),
+                  voice=bool(not self.external or getattr(self.channel, "voice_enabled", False)),
+                  listening=bool(self.frontend), tts=bool(self.tts and not self.muted),
+                  outdoor_enabled=self.outdoor.enabled, barge=self.request.get("barge", True),
+                  applied=applied)
+
+    async def adjust(self, scope, field, value):
+        """Local controls never post a Discord message. Bind actions to what the panel showed."""
+        async with self._changes:
+            if not self._controllable:
+                return
+            applied = ""
+            try:
+                if scope != self._selection():
+                    raise ValueError("会话设置已变化，请在当前频道重新选择。")
+                profile = scope["profile"]
+                spec = self.agent_specs[profile]
+                if field in ("model", "effort"):
+                    if spec["name"] not in ("cli", "chat_api") or not isinstance(value, str):
+                        raise ValueError("该引擎未提供模型选择。")
+                    if field == "effort" and value not in ("", "low", "medium", "high", "xhigh"):
+                        raise ValueError("未知的思考等级")
+                    if field == "model" and not value.strip() and spec["name"] == "chat_api":
+                        raise ValueError("请填写模型 ID")
+                elif field == "provider":
+                    custom = value == "custom" and (profile, "custom") in self._presets
+                    if spec["name"] != "cli" or not (custom or value in ("codex", "agy", "claude")):
+                        raise ValueError("请选择已安装的命令行后端")
+                elif field == "new_session":
+                    if not spec["name"] or value is not True:
+                        raise ValueError("请先启用对话引擎")
+                elif field in ("barge", "outdoor_enabled"):
+                    if not isinstance(value, bool):
+                        raise ValueError("开关值无效")
+                elif field not in ("profile_id", "asr_engine") or not isinstance(value, str):
+                    raise ValueError("未知会话设置")
+                turn = TurnEnvelope("control", 0, CaptureSource.DISCORD_TEXT if self.external
+                                    else CaptureSource.DESKTOP_TEXT, profile,
+                                    self.profiles[profile].discord_channel_id, PlaybackSink.NONE)
+                await self._change_setting(turn, {field: value})
+                applied = field
+            except Exception as error:
+                self.emit("notice", text=str(error) or "未能更新会话设置。")
+            finally:
+                self._announce(applied=applied)
+
+    async def _change_setting(self, turn, patch):
+        """Called with the session change lock held. Serialize text and panel choices."""
+        if "provider" in patch:
+            spec = self.agent_specs[turn.profile_id]
+            if spec["name"] != "cli":
+                raise ValueError("切换命令行后端需要先选择本机 Agent")
+            if patch["provider"] == (spec.get("options", {}).get("provider") or "codex"):
+                patch = {k: v for k, v in patch.items() if k != "provider"}
+                if not patch:
+                    return
+        if self._shared_change(patch):
+            await self._apply_command(turn, patch)
+        elif patch.get("new_session") or "provider" in patch:
+            async with self.controller.reset_session_context(turn.profile_id, stop_active=True):
+                await self._apply_command(turn, patch)
+        else:
+            await self._apply_command(turn, patch)
+
+    async def _command(self, turn, command):
+        async with self._changes:
+            try:
+                result = await self._apply_command(turn, command.settings_patch)
+                self._announce()
+                return result
+            except Exception as error:
+                if command.remainder and not command.settings_patch.get("new_session"):
+                    self.emit("notice", text=f"未能切换，将由原对话继续回答。{error}")
+                raise
+
+    async def direct_choice(self, turn, kind, value):
+        """Resolve one complete owner request after checking the authoritative channel settings."""
+        key = turn.profile_id
+        spec = self.agent_specs[key]
+        opts = spec.get("options", {})
+        if kind == "profile_id":
+            if value not in self.profiles:
+                return "没找到这个频道，请用 !panel 查看已配置的频道。"
+            await self._apply_command(turn, {kind: value})
+            self._announce()
+            return f"语音已切到{self.profiles[value].label or value}。"
+        if spec["name"] not in ("cli", "chat_api") or kind not in ("effort", "relative", "model"):
+            return "当前对话引擎不提供这个选项。"
+        if kind == "relative":
+            baseline = opts.get("effort")
+            if baseline not in EFFORTS:
+                return "当前思考等级不明确，请指定目标等级。"
+            index = EFFORTS.index(baseline) + (1 if value == "高" else -1)
+            if not 0 <= index < len(EFFORTS):
+                return "已经到可用档位的边界，未调整。"
+            kind, value = "effort", EFFORTS[index]
+        if kind == "model" and value != opts.get("model") and not any(
+                t.get("model") == value for _, t in self._targets(key)):
+            return "未找到这个模型，请先在面板配置可选模型。"
+        if kind == "effort" and value not in EFFORTS:
+            return "当前没有这个思考等级。"
+        await self._apply_command(turn, {kind: value})
+        self._announce()
+        if self.agent_specs[key].get("options", {}).get(kind) != value:
+            return "未能核实设置，请检查面板。"
+        return f"模型已切换到 {value}。" if kind == "model" else f"思考等级已调到 {value}。"
+
+    def _shared_change(self, patch):
+        return bool(self.external and self.discord_panel and self.discord_panel.shared
+                    and patch.keys() & {"model", "provider", "effort"} and not patch.get("new_session"))
+
+    async def _shared_agent(self, turn, key, patch):
+        """Prepare every provider before retiring any channel. Model-only changes keep their history."""
+        if "model" in patch and (not isinstance(patch["model"], str)
+                                 or patch["model"].splitlines() != ([patch["model"]] if patch["model"] else [])):
+            raise ValueError("模型 ID 只能有一行。")
+        panel = self.discord_panel
+        current = self.agent_specs[key]
+        old = current.get("options", {})
+        provider = (old.get("provider") or "codex") if current["name"] == "cli" else ""
+        target = patch.get("provider", provider)
+        switching = provider != target
+        if switching and (not provider or target not in PROVIDERS):
+            raise ValueError("共用模型时请选择内置的命令行后端。")
+        updated, staged, previous = {}, {}, {}
+        try:
+            for name, spec in self.agent_specs.items():
+                settings = dict(spec.get("options", {}))
+                if switching:
+                    previous[name, provider] = settings
+                    settings = panel.scoped(name, target, self._presets.get((name, target), {}))
+                    settings.update(provider=target, cwd=previous[name, provider].get("cwd", ""))
+                if "model" in patch:
+                    settings["model"] = patch["model"]
+                if "effort" in patch and name == key:
+                    settings["effort"] = patch["effort"]
+                if settings == spec.get("options", {}):
+                    continue
+                updated[name] = dict(name=spec["name"], options=settings)
+                if switching:
+                    staged[name] = Engines()
+                    await staged[name].get("agent", updated[name], access=self._access)
+
+            async with AsyncExitStack() as stack:
+                if switching:
+                    for name in updated:
+                        if self.controller.active_turn == turn and turn.profile_id == name:
+                            continue
+                        await stack.enter_async_context(self.controller.reset_session_context(name, stop_active=True))
+                self._presets.update(previous)
+                # No await between the first swap and the last. The finally block now owns the retired banks.
+                for name, spec in updated.items():
+                    if switching:
+                        self.agents[name], staged[name] = staged[name], self.agents[name]
+                        self.drivers[name] = Driver(self.agents[name].slots["agent"][2])
+                    else:
+                        self.agents[name].update_agent_options(spec)
+                    self.agent_specs[name] = spec
+                saved = panel.remember(key, target, patch)
+                if saved:
+                    self.emit("channel_settings", fields=saved)
+        finally:
+            if staged:
+                results = await asyncio.gather(*(group.close() for group in staged.values()), return_exceptions=True)
+                if any(isinstance(r, BaseException) for r in results):
+                    self.emit("notice", text="有一个已停用的对话引擎未能正常关闭。")
+        return switching
+
+    async def _apply_command(self, turn, patch):
+        changed = {}
+        if self.extensions:
+            self.extensions.activity()
+        key = patch.get("profile_id", turn.profile_id)
+        if key not in self.profiles:
+            raise ValueError("未配置该对话频道")
+        spec = self.agent_specs[key]
+        if "provider" in patch and spec["name"] != "cli":
+            raise ValueError("切换命令行后端需要先选择本机 Agent")
+        options = dict(spec.get("options", {}))
+        switching = "provider" in patch and patch["provider"] != (options.get("provider") or "codex")
+        linked = self._shared_change(patch)
+        if switching and not linked:
+            self._presets[key, options.get("provider") or "codex"] = dict(options)
+            previous = self._presets.get((key, patch["provider"]))
+            if previous is not None:
+                # Only launch options belong to the provider. The selected project
+                # stays the same across switches.
+                options = dict(previous, cwd=options.get("cwd", ""))
+            else:
+                for field in ("model", "executable", "args", "models", "model_aliases", "effort"):
+                    options.pop(field, None)
+        for field in ("provider", "model", "effort"):
+            if field in patch and (field != "provider" or switching):
+                options[field] = patch[field]
+
+        old_asr = self.request.get("asr")
+        if "asr_engine" in patch:
+            selection = self.request.get("asr_choices", {}).get(patch["asr_engine"])
+            if not selection:
+                raise ValueError("请先在面板配置该识别引擎")
+            changed["asr"] = selection
+        try:
+            if "asr" in changed:
+                self.asr = await self.bank.get("asr", changed["asr"])
+            if linked:
+                switching = await self._shared_agent(turn, key, patch)
+            elif options != spec.get("options", {}) or patch.get("new_session"):
+                new = dict(name=spec["name"], options=options)
+                engine = await self.agents[key].get("agent", new, access=self._access,
+                                                    reset=bool(patch.get("new_session")))
+                if self.extensions and patch.get("new_session"):
+                    self.extensions.reset(key)
+                self.drivers[key] = Driver(engine)
+                self.agent_specs[key] = changed["agent"] = new
+            if ("asr" in changed and self.external and not self.frontend
+                    and getattr(self.channel, "voice_enabled", False)):
+                await self._start_frontend()
+        except BaseException:
+            if "asr" in changed:
+                if old_asr and old_asr.get("name"):
+                    self.asr = await self.bank.get("asr", old_asr)
+                else:
+                    self.asr = None
+                    await self.bank.unload("asr")
+            raise
+
+        if "barge" in patch:
+            enabled = changed["barge"] = self.request["barge"] = patch["barge"]
+            if self.frontend:
+                self.frontend.allow_barge_in = enabled
+            if self.external and self.request["channel"]["name"] == "discord":
+                self.channel.barge = enabled
+                ready = getattr(self.channel, "ready", None)
+                if self._controllable and (ready is None or ready.is_set()):
+                    self.output.enqueue(dict(type="barge", enabled=enabled))
+        if "outdoor_enabled" in patch:
+            self.outdoor.enabled = patch["outdoor_enabled"]
+            self.outdoor.refresh()
+            self.audio["outdoor"] = self.outdoor.enabled
+            changed["audio"] = self.audio
+        if "asr" in changed:
+            self.request["asr"] = changed["asr"]
+        if "profile_id" in patch and key != self.controller.selected_profile:
+            await self.controller.select_profile(key)
+        if changed and not self.external:
+            self.request.update(changed)
+            self.emit("settings", options=changed)
+        return VoiceControlResult("已新开对话。" if patch.get("new_session") else "已切换。", key,
+                                  reset_context=switching or bool(patch.get("new_session")))
+
+    async def mute(self, muted):
+        if self.extensions and self.muted != muted:
+            self.extensions.voice_epoch += 1
+        if muted:
+            self.muted = True
+            if self.controller and (turn := self.controller.active_turn):
+                await self.controller.stop_output(turn, "mute")
+        else:
+            if self.can_play and not self.tts and self.request["tts"].get("name"):
+                self.tts = await self.bank.get("tts", self.request["tts"])
+                self.speech.engine = self.tts
+            self.muted = False
+        self._announce()
+
+    async def commit(self):
+        if self.frontend:
+            await self.frontend.commit_on_mute()
+
+    async def interrupt(self):
+        if self.controller:
+            await self.controller.stop()
+
+    async def _status(self):
+        previous = None
+        while True:
+            state = self.controller.state
+            label = STATUS[state]
+            if self.external and state == VoiceState.IDLE:
+                ready = getattr(self.channel, "ready", None)
+                label = "渠道连接中" if isinstance(ready, asyncio.Event) and not ready.is_set() else "渠道已连接"
+            if self.frontend and self.frontend.partial_text and state == VoiceState.LISTENING:
+                label += " · " + self.frontend.partial_text[-36:]
+            if label != previous:
+                self.emit("state", text=label)
+                previous = label
+            await asyncio.sleep(0.08)
+
+    async def interact(self):
+        if not self.needs_voice:
+            await self.controller.submit_desktop(self.request["text"])
+            while self.controller.active_turn:
+                await asyncio.sleep(0.015)
+            if self.output.failure:
+                raise RuntimeError(self.output.failure)
+            return "回复完成"
+        self.mic = self.runtime.microphone(device=self.request.get("input"))
+        self.mic.open()
+        async for packet in self.mic.frames():
+            await self.frontend.feed_pcm(packet)
+        return "对话已结束"
+
+    async def run(self):
+        status = None
+        try:
+            await self.prepare()
+            status = asyncio.create_task(self._status())
+            return await self.interact()
+        finally:
+            self._controllable = False
+            if status:
+                status.cancel()
+                await asyncio.gather(status, return_exceptions=True)
+            if self.mic:
+                self.mic.close()
+            # A transport may disconnect while a panel command is loading a
+            # decoder. Collect that change before releasing the session's bank.
+            async with self._changes:
+                if self.frontend:
+                    await self.frontend.close()
+                if self.controller:
+                    await self.controller.close()
+                self.output.controller = None
+
+
+class ChannelSession(Conversation):
+    external = True
+
+    def __init__(self, runtime, request, *, access=None):
+        super().__init__(runtime, request, access=access)
+        self.texts = asyncio.Queue()
+        self._resolving = None
+        self._epoch = 0
+        self._posts = {}
+
+    async def run(self):
+        from .channel import ChannelOutput
+
+        channel = self.channel = await self.bank.get("channel", self.request["channel"], access=self._access)
+        if not callable(getattr(channel, "events", None)):
+            await self.bank.unload("channel")
+            raise ValueError("此渠道只提供发送功能。请在输入框写好文字后点击发送到渠道。")
+        if hasattr(channel, "receive_only"):
+            channel.receive_only = not self.request["agent"].get("name")
+        if hasattr(channel, "barge"):
+            channel.barge = self.request.get("barge", True)
+        self.profiles = getattr(channel, "profiles", None) or {"channel": ProfileConfig("channel", "channel")}
+        if self.request["channel"]["name"] == "discord":
+            self.discord_panel = getattr(channel, "panel", None)
+        self.agents = {key: Engines() for key in self.profiles}
+        self.needs_voice = bool(getattr(channel, "voice_enabled", False) and self.request["asr"].get("name"))
+        self.can_play = bool(getattr(channel, "voice_enabled", False) and self.request["agent"].get("name"))
+        self.output = ChannelOutput(self.runtime, channel)
+        if self.request["channel"]["name"] == "discord" and self.request["agent"].get("name"):
+            self.request.setdefault("extensions", {})
+            from .extension_host import ExtensionHost
+            self.output.extensions = self.extensions = ExtensionHost(self)
+        try:
+            if not self.request["agent"].get("name"):
+                self.request["commands"] = False
+                if hasattr(channel, "echo"):
+                    channel.echo = False
+                if not self.needs_voice:
+                    if getattr(channel, "voice_enabled", False):
+                        self.emit("notice", text="未选择语音识别引擎，仅显示频道消息。")
+                    return await self._relay()
+            return await super().run()
+        finally:
+            if self.extensions:
+                await self.extensions.close()
+            for timer in self._posts.values():
+                timer.cancel()
+            self._posts.clear()
+            try:
+                await self.output.close()
+            finally:
+                try:
+                    errors = await asyncio.gather(*(group.close() for group in self.agents.values()),
+                                                  return_exceptions=True)
+                    for error in errors:
+                        if isinstance(error, Exception):
+                            self.emit("notice", text=f"对话引擎关闭失败。{error}")
+                finally:
+                    await self.bank.unload("channel")
+
+    async def update_extensions(self, specs):
+        async with self._changes:
+            host = self.extensions
+            if self.request["channel"]["name"] != "discord" or not self.request["agent"].get("name"):
+                return
+            if self.request.get("extensions") == specs and not (host and host.failure):
+                return
+            self.request["extensions"] = specs
+            if not host or not self.controller:
+                return  # prepare() reads the latest snapshot
+            await host.reconfigure(specs)
+            self.emit("notice", text="陪伴设置已更新。" if specs else "已关闭扩展，频道连接保持不变。")
+
+    async def _relay(self):
+        """Allow a channel to be monitored without installing a conversation provider."""
+        self.emit("state", text="渠道连接中")
+        async with aclosing(self.channel.events()) as events:
+            async for event in events:
+                if event["type"] == "ready":
+                    self.emit("state", text="渠道已连接 · 仅接收")
+                if event["type"] == "text":
+                    text, _, _ = await prepare_attachments(event, "summary")
+                    if text:
+                        self.emit("transcript", text=text)
+                elif event.get("message"):
+                    self.emit("notice", text=event["message"])
+        return "渠道已断开"
+
+    async def interact(self):
+        self.output.start()
+        listener = asyncio.create_task(self._listen())
+        texts = asyncio.create_task(self._text_events())
+        try:
+            done, _ = await asyncio.wait((listener, self.output.writer, texts), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            self.output.writer.cancel()
+            texts.cancel()
+            listener.cancel()
+            await asyncio.gather(self.output.writer, texts, listener, return_exceptions=True)
+        return "渠道已断开"
+
+    async def interrupt(self):
+        self._epoch += 1
+        if self._resolving:
+            self._resolving.cancel()
+        await super().interrupt()
+
+    async def _text_events(self):
+        # File transfers preserve text order but never stall voice packets, feedback or !stop.
+        while True:
+            epoch, channel, event = await self.texts.get()
+            if epoch != self._epoch:
+                continue
+            if not self.request["agent"].get("name"):
+                text, _, _ = await prepare_attachments(event, "summary")
+                if text:
+                    self.emit("transcript", text=text)
+                continue
+            if not event.get("attachments"):
+                body = (event.get("text") or "").strip()
+                if not body or (not event.get("forwarded") and await self._channel_command(
+                        channel, body, event.get("scope"))):
+                    continue
+            self._resolving = asyncio.create_task(prepare_attachments(
+                event, getattr(self.channel, "attachment_mode", "summary"),
+                getattr(self.channel, "attachment_folder", "")))
+            try:
+                text, paths, warnings = await self._resolving
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                continue
+            finally:
+                self._resolving = None
+            if epoch != self._epoch:
+                continue
+            for warning in warnings:
+                self.emit("notice", text=warning)
+            # A panel reset runs on the control pipe, concurrently with this inbox.
+            # Preserve message order while the new driver is starting. Do not hold
+            # the transport reader or the stop button behind the message queue.
+            async with self._changes:
+                if epoch != self._epoch:
+                    continue
+                self.emit("transcript", text=text)
+                await self.controller.submit_text(channel, text, has_attachments=bool(event.get("attachments")),
+                                                  attachment_paths=paths, discord_message_id=event.get("id"),
+                                                  quoted_reply_id=event.get("reply_id"),
+                                                  authored=event.get("text") or "", forwarded=bool(event.get("forwarded")),
+                                                  owner_direct=self.request["channel"]["name"] == "discord"
+                                                  and not event.get("scope") and not event.get("forwarded"))
+
+    def _post_result(self, key, delivered=False, text="渠道未确认送达，请核对原频道后再决定是否重发。"):
+        timer = self._posts.pop(key, None)
+        if timer is not None:
+            timer.cancel()
+            self.emit("post", delivered=delivered, post_id=key, text=text)
+
+    def post(self, key, text):
+        if (not self.controller or self.request["channel"]["name"] != "discord"
+                or not self.channel.ready.is_set() or not self.channel.text_enabled
+                or self.channel.receive_only or not text.strip()):
+            self.emit("post", delivered=False, post_id=key, text="当前渠道未启用文字发送。")
+            return
+        if key in self._posts:
+            return
+        self._posts[key] = asyncio.get_running_loop().call_later(60, self._post_result, key)
+        self.output.enqueue(dict(type="text", channel=self.channel.channels[0], text=text, id=key))
+
+    async def _listen(self):
+        async with aclosing(self.channel.events()) as events:
+            async for event in events:
+                kind = event["type"]
+                # Third-party text transports may not have a ready handshake.
+                if not self._controllable and kind != "ready" and self.request["channel"]["name"] != "discord":
+                    self._controllable = True
+                    self._announce()
+                channel = str(event.get("channel") or next(iter(self.profiles.values())).discord_channel_id)
+                if self.extensions:
+                    if self.extensions.receive(event):
+                        continue
+                    if kind in ("text", "reaction", "interrupt"):
+                        self.extensions.activity(channel, owner=kind == "text")
+                    elif kind == "voice":
+                        self.extensions.voice_epoch += 1
+                if kind == "text":
+                    self.texts.put_nowait((self._epoch, channel, event))
+                elif kind == "sent":
+                    self._post_result(event.get("id"), True, "已发送到默认文字频道")
+                elif kind == "notice":
+                    reason = event.get("message") or "渠道提示"
+                    if event.get("failed") and event.get("id") in self._posts:
+                        self._post_result(event.get("id"), False, reason)
+                    else:
+                        self.emit("notice", text=reason)
+                elif kind == "ready":
+                    self._controllable = True
+                    self._announce()
+                    can_post = bool(self.request["channel"]["name"] == "discord"
+                                    and getattr(self.channel, "text_enabled", False)
+                                    and not getattr(self.channel, "receive_only", True))
+                    self.emit("ready_channel", can_post=can_post)
+                    if self.extensions:
+                        self.extensions.ready()
+                    await self.output.feedback(event)
+                elif kind == "voice":
+                    if not event.get("active"):
+                        if self.frontend:
+                            await self.frontend.close()
+                        turn = self.controller.active_turn
+                        if turn and not await self.controller.stop_discord_audio(turn, "disconnected"):
+                            if turn.capture_source == CaptureSource.DISCORD_VOICE:
+                                await self.controller.stop(turn_id=turn.turn_id, gen_id=turn.playback_gen_id)
+                    elif self.frontend:
+                        self.frontend.start()
+                        self.outdoor.refresh()
+                    if event.get("message"):
+                        self.emit("notice", text=event["message"])
+                elif kind == "audio" and self.frontend and getattr(self.channel, "voice_active", True):
+                    await self.frontend.feed_pcm(event["pcm"])
+                elif kind == "commit":
+                    await self.commit()
+                elif kind == "interrupt":
+                    await self.interrupt()
+                elif kind == "reaction":
+                    await self.controller.record_reaction(channel, event["emoji"], event.get("excerpt", ""))
+                else:
+                    await self.output.feedback(event)
+
+    def _panel(self, channel):
+        # Components operate on the selection displayed in the card. Text
+        # commands continue to address the channel the user typed them in.
+        scope = self._selection()
+        selected = scope["profile"]
+        origin = next(p.profile_id for p in self.profiles.values() if p.discord_channel_id == channel)
+        spec = self.agent_specs[selected]
+        options = spec.get("options", {})
+        configurable = spec["name"] in ("cli", "chat_api")
+        labels = {key: p.label or key for key, p in self.profiles.items()}
+        names = [options.get("model", ""), *options.get("models", "").splitlines()]
+        names += [line.partition("=")[2] for line in options.get("model_aliases", "").splitlines()]
+        models = list(dict.fromkeys(x.strip() for x in names if x.strip())) if configurable else []
+        providers = list(PROVIDERS) if spec["name"] == "cli" else []
+        presets = self.discord_panel.titles if providers and self.discord_panel else {}
+        active = self.request["asr"]["name"]
+        summary = " · ".join((labels[selected], scope["provider"] or spec["name"],
+                              options.get("model") or "默认模型", options.get("effort") or "默认思考",
+                              active or "未启用识别"))
+        if self.discord_panel and self.discord_panel.shared:
+            summary += "\n模型和后端共用，思考等级按频道记住。"
+        other = ""
+        if origin != selected:
+            local = self.agent_specs[origin].get("options", {})
+            other = " · ".join((labels[origin], local.get("model") or "默认模型", local.get("effort") or "默认思考"))
+            summary += "\n发令频道 · " + other
+        from .plugins import label
+        state = dict(agent=spec["name"], shared=bool(self.discord_panel and self.discord_panel.shared),
+                     voice=bool(getattr(self.channel, "voice_enabled", False)),
+                     listening=self.frontend is not None, muted=self.muted, origin=other,
+                     asrLabel=label("asr", active) if active else "",
+                     synthesizer=label("tts", self.request["tts"]["name"]) if self.tts else "",
+                     outdoor=self.frontend.outdoor_status() if self.frontend else None)
+        self.output.enqueue(dict(type="panel", channel=channel, text=summary, scope=scope, state=state,
+                                 profiles=list(self.profiles), labels=labels, models=models, providers=providers,
+                                 asr=list(self.request.get("asr_choices", {})),
+                                 efforts=list(EFFORTS) if configurable else [],
+                                 presets=list(presets), presetLabels=presets,
+                                 selected=dict(profiles=selected, providers=scope["provider"], asr=active,
+                                               models=options.get("model", ""), efforts=options.get("effort", "")),
+                                 outdoor=self.outdoor.enabled, barge=self.request.get("barge", True)))
+
+    def _setting(self, name, value):
+        command = name.casefold()
+        lower = value.casefold()
+        if command in ("bargein", "outdoor") and lower in ("", "on", "off", "toggle", "开", "关"):
+            barge = command == "bargein"
+            current = self.request.get("barge", True) if barge else self.outdoor.enabled
+            enabled = not current if lower in ("", "toggle") else lower in ("on", "开")
+            return {"barge" if barge else "outdoor_enabled": enabled}
+        if command in ("new", "reset"):
+            return {"new_session": True}
+        if command == "channel" and value in self.profiles:
+            return {"profile_id": value}
+        if command == "provider" and provider_name(value) in PROVIDERS:
+            return {"provider": provider_name(value)}
+        if command == "effort" and lower in EFFORTS:
+            return {"effort": lower}
+        if command == "model" and value:
+            return {"model": "" if lower in ("default", "默认") else value}
+        if command == "asr":
+            choices = self.request.get("asr_choices", {})
+            key = asr_name(value, choices)
+            if key in choices:
+                return {"asr_engine": key}
+        if not value and name in self.profiles:
+            return {"profile_id": name}
+        panel = self.discord_panel
+        if panel:
+            if not value and command in panel.aliases:
+                return {"profile_id": panel.aliases[command]}
+            if preset := panel.shortcut(command, value):
+                return preset
+            if command in panel.presets or command in panel.aliases:
+                return {}
+        if command in ("channel", "bargein", "outdoor", "model", "provider", "effort", "asr", "preset"):
+            return {}
+        return None
+
+    async def _channel_command(self, channel, text, scope=None):
+        if not text.startswith(("!", "！")) or self.request["channel"]["name"] != "discord":
+            return False
+        parts = text[1:].split(maxsplit=1)
+        if not parts:
+            return False
+        name, value = parts[0], parts[1].strip() if len(parts) > 1 else ""
+        origin = next((p for p in self.profiles.values() if p.discord_channel_id == channel), None)
+        if not origin:
+            return True
+        async with self._changes:
+            if name.casefold() in ("panel", "status") or (scope is not None and scope != self._selection()):
+                self._panel(channel)
+                return True
+            patch = self._setting(name, value)
+            if patch is None and scope is None:
+                return False
+            if not patch:
+                self.output.enqueue(dict(type="text", channel=channel, text="未识别该选项，请使用 !panel 查看可用设置。"))
+                return True
+            target = self.profiles[scope["profile"]] if scope is not None else origin
+            turn = TurnEnvelope("control", 0, CaptureSource.DISCORD_TEXT, target.profile_id,
+                                target.discord_channel_id, PlaybackSink.NONE)
+            try:
+                spec = self.agent_specs[target.profile_id]
+                if patch.keys() & {"model", "effort"} and spec["name"] not in ("cli", "chat_api"):
+                    raise ValueError("该引擎未提供模型选择。")
+                if patch.get("model") == "" and spec["name"] == "chat_api":
+                    raise ValueError("请填写模型 ID。")
+                await self._change_setting(turn, patch)
+                self._announce()
+            except Exception as error:
+                self.emit("notice", text=str(error))
+                self.output.enqueue(dict(type="text", channel=channel, text="设置未完成，请检查 Voice 面板。"))
+                return True
+            self._panel(channel)
+        return True

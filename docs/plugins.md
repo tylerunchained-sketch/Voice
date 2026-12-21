@@ -1,0 +1,170 @@
+# 给 Voice 添加插件
+
+把 Python 包安装到运行 Voice 的环境，重新打开面板，在「设置」中选择相应的引擎或渠道。新插件通过入口点注册，无需修改 Voice 的代码或模型列表。插件和本机程序一样以当前用户权限运行，请选择可信来源。
+
+## 先运行一个完整示例
+
+示例中两个文字插件不需要账号、设备或模型。使用 [Windows 便携版](packaging.md) 时，打开 `Plugins.exe`，选择「插件文件夹…」并指向 `examples/voice_demo`，也可以通过「Wheel 文件…」选择已构建的本地包。安装后完全退出 Voice（包括托盘）再重新打开。更新时重新安装同名包，移除时在插件管理器里选中包并点击「卸载」。
+
+从源码运行时，在仓库根目录使用 PowerShell。
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install .\examples\voice_demo
+& $py -B .\tools\check_plugin.py agent demo-count --text "Voice 123"
+& $py -B .\tools\check_plugin.py channel demo-loopback
+```
+
+在「设置」里把对话引擎设为 `demo-count`，渠道设为 `demo-loopback`，把渠道的示例文字设为 `Voice 123`。进入「对话」并连接渠道。计数器会分两块回复「共 8 个字符。其中有 3 个数字。」渠道只在内存中接收一次完整回复，断开即清空。可以取消选择 Agent，单独测试接收。
+
+同一包还包含能在 CPU 上运行的 Zipformer 英文识别和 Piper 英文合成。试听英文合成时，请在配置里把试听文字改为 `Hello. This is a preview of Voice.` 等英文内容，再点「试听并保存」。见[模型准备与离线验证](../examples/voice_demo/README.md)及[实现源码](../examples/voice_demo/voice_demo.py)。另有独立的 [Vosk 识别包](../examples/vosk/voice_vosk.py)。
+
+## 注册自己的包
+
+在独立 Python 项目的 `pyproject.toml` 中填写要提供的组。下面的模块名和类名应替换为自己的实现。可以只声明其中一项。
+
+```toml
+[project.entry-points."voice.v1.asr"]
+acme-recognizer = "acme_voice:Recognizer"
+
+[project.entry-points."voice.v1.tts"]
+acme-speaker = "acme_voice:Speaker"
+
+[project.entry-points."voice.v1.agent"]
+acme-assistant = "acme_voice:Assistant"
+
+[project.entry-points."voice.v1.channel"]
+acme-inbox = "acme_voice:Inbox"
+```
+
+每个入口点指向无参数工厂或可无参实例化的类。入口点名称会显示在面板中，也用于关联已存设置。同组内名称须唯一，避开 [内置引擎名称](../voice/plugins.py)。重名时 Voice 会提示冲突。
+
+| 组 | 可实现的方法，按调用优先级排列 |
+| --- | --- |
+| `voice.v1.asr` | `transcribe_chunk(pcm, context)` 或 `transcribe(wav)` |
+| `voice.v1.tts` | `stream_turn(turn, first, rest, *, direction=None)`、`stream_pcm(piece)` 或 `synthesize(text, *, volume, rate)` |
+| `voice.v1.agent` | `stream_turn(turn, user_input, *, prompt=None)`、`stream_reply(text)` 或 `reply(text)` |
+| `voice.v1.channel` | 单次投递用 `deliver(text)`，连接用 `events()`，连接期间的回传用 `send_event(event)` 或文字投递 |
+
+同步方法适合阻塞式 SDK。除工厂和 `fields()` 外，普通单次调用也可写成协程。流式方法和 `events()` 应直接返回可 `aclose()` 的异步迭代器。最简单的写法是在 `async def` 中使用 `yield`。不要先返回一个需要等待的协程，再从协程返回迭代器。
+
+## 设置与生命周期
+
+发现插件时仅读取已安装包的元数据。打开设置时，独立进程会创建实例并调用可选的同步 `fields()`。构造函数、模块导入和 `fields()` 都应保持轻量，不启动模型、登录、连接渠道或占用音频设备。
+
+```python
+class Speaker:
+    @staticmethod
+    def fields():
+        return [
+            dict(key="model", label="模型目录", type="directory"),
+            dict(key="voice", label="音色", type="choice",
+                 choices=[("默认", 0), ("第二位", 1)], default=0),
+        ]
+
+    def configure(self, options):
+        self.folder = options.get("model")
+        if not self.folder:
+            raise ValueError("请在设置中选择模型目录")
+        self.voice = int(options.get("voice", 0))
+
+    def start(self):
+        from acme_sdk import LocalSpeaker  # 替换为自己的 SDK
+        self.model = LocalSpeaker(self.folder)
+
+    def synthesize(self, text, *, volume, rate):
+        return self.model.render_wav(text, voice=self.voice, volume=volume, rate=rate)
+
+    def close(self):
+        if getattr(self, "model", None) is not None:
+            self.model.close()
+            self.model = None
+```
+
+- `fields()` 返回能被 JSON 序列化的字段列表。每项有唯一的 `key`，可带 `label`、`default`、`hint`。`string` 为默认单行文字，可设 `placeholder`。`text` 为多行文字。`file`、`directory` 带浏览按钮。`bool` 是复选框。`int` 和 `float` 支持 `min`、`max`，浮点还可设 `step`、`decimals`。`choice` 的 `choices` 为「显示名、实际值」对。
+- 长表单可在一组的首个字段上添加 `section`，如 `section="调音"`，之后的字段归入同组。使用 `VoiceCtl.exe schema` 可以读取相同定义。路径可声明 `absolute=True`。多行选项用 `allowed_lines` 列出允许的值。
+- 工作进程按需创建新实例，依次调用可选的 `configure(options)` 与 `start()`。第一次使用时配置可能为空，插件自身应处理默认值、检查必填项，并在错误中说明如何修复。设置保存在本机，凭据宜通过独立的凭据管理方式读取。避免把密钥、录音或对话写进设置、日志或异常。
+- 名称和配置不变时会复用已启动的实例。桌面和渠道可共享相同配置的识别或合成模型。切换、面板卸载或退出时，最后一个使用方释放后调用可选的 `close()`。配置或启动失败也可能调用它，清理代码要能处理尚未初始化的资源。
+- 工作进程会把阻塞式单次调用放到工作线程。若底层库需要线程初始化，请在使用它的线程内完成。取消时同步调用可能仍需等 SDK 返回。异步流应在 `finally` 中清理资源，继续传播取消，避免向下一回合发送迟到结果。
+- 音频设备和播放队列由 Voice 管理。识别、合成插件只处理输入与输出数据。诊断信息写标准错误流，标准输出留给工作进程通信。
+
+## 语音识别
+
+整段接口 `transcribe(wav)` 接收完整的 16 位单声道或双声道 PCM WAV 字节，返回文本。文件输入保留原采样率和声道，插件按需转换。录音路径会把采集到的语音片段封装成 16 kHz 单声道 WAV。
+
+分段接口 `transcribe_chunk(pcm, context)` 接收 16 kHz 单声道有符号 16 位小端 PCM 字节，没有 WAV 头。`context` 为前文提示，可为空。只返回**本段新增**的 `[(语气提示, 文字), ...]`，没有提示用空字符串，无人声可返回空列表。识别器可在每次调用中使用独立解码流，避免会话之间串入旧内容。
+
+长音频按停顿切段，单段上限约 25 秒。分段接口下 Voice 负责将文件转为目标格式、拼接已完成片段并保留错误前的文字。如当前段内有可靠的部分结果，可在异常的 `partial_segments` 属性中提供相同格式的列表。详见 [capture.py](../voice/capture.py)。
+
+## 语音合成
+
+- **完整 WAV**。`synthesize(text, *, volume, rate)` 接收纯文本，音量范围 0–100，相对语速 −10 至 10，返回完整的 16 位单声道或双声道 PCM WAV 字节。实时播放路径按分句请求原速、标准音量，再由主程序统一转换采样率、调整速度和播放音量。
+- **逐包 PCM**。`stream_pcm(piece)` 对每个 `SpeechPiece` 逐包产出 24 kHz 单声道有符号 16 位小端 PCM `bytes`。每包字节数必须是偶数，每个分句要有音频。`piece.text` 是要朗读的文字。网络分包和分句彼此独立，避免在每包末尾加停顿。
+- **整回合流**。`stream_turn(turn, first, rest, *, direction=None)` 先处理 `first`，随后用 `async for` 读取 `rest`。按每句 `SPEAKING`、一个或多个 `PCM`、`PIECE_DONE` 的顺序产出 `StreamEvent`，整轮以一次 `TTS_DONE` 结束。使用 `StreamEvent.for_turn(turn, EventKind.SPEAKING, piece=piece)` 等方法保留主程序传来的回合与播放编号。PCM 格式同上。需要主动停止底层请求时实现 `cancel_and_retire(gen_id)`，按收到的播放编号取消，返回是否已处理。
+
+下面是逐包接口的最小结构。`self.model` 由插件在 `start()` 中创建，SDK 应提供指定格式的异步音频流。
+
+```python
+async def stream_pcm(self, piece):
+    async for packet in self.model.stream(piece.text, sample_rate=24000):
+        yield packet
+```
+
+参考 [事件类型](../voice/models.py)、[适配与取消](../voice/engines.py)及 [Breeze 整回合实现](../voice/breeze.py)。
+
+## 对话引擎
+
+`reply(text)` 返回完整非空文本。`stream_reply(text)` 按顺序产出新增文本片段，避免重复发送已生成的前缀。两种方法收到的文字可能包含 Voice 组合的提示词。
+
+需要区分用户原话和完整提示时，使用 `stream_turn(turn, user_input, *, prompt=None)`。`user_input` 为用户原话，`prompt` 可含上下文、朗读控制等指令。根据 `turn.profile_id` 隔离会话。可实现 `interrupt_turn(turn_id)` 停止当前请求并返回是否已处理。示例中的 `demo-count` 使用原话计数，展示了为什么要区分这两个参数。
+
+## 渠道
+
+只做一次性投递时实现 `deliver(text)`。用户点击「发送输入框文字到渠道」后，Voice 调用它并释放实例。双向渠道还需提供异步事件流 `events()`。只接收且没有选择 Agent 时，Voice 会展示收到的文字。实现主动回复时，Voice 优先调用 `send_event(event)`，对仅文字的渠道也可以只提供 `deliver(text)`。
+
+| 渠道传给 Voice 的事件 | 内容 |
+| --- | --- |
+| `ready` | 已连接 |
+| `text` | `text` 是正文，`channel` 是频道标识，可附 `id`。单频道示例省略 `channel` 或用 `"channel"` |
+| `audio` | `pcm` 是 16 kHz 单声道有符号 16 位小端 PCM 字节 |
+| `voice` | `active` 表示语音是否连接，可附提示 `message` |
+| `commit`、`interrupt` | 提交语音、打断当前回复 |
+| `reaction` | `emoji` 及可选的 `excerpt`、`channel` |
+| `cursor`、`drained` | `gen` 是播放编号，`ms` 是已播放毫秒数。前者报告进度，后者确认播放完成，失败时可带 `failed=True` |
+
+每个事件都是带 `type` 的字典。对多频道插件，可在实例上提供 `profiles`，将配置名映射到 `voice.models.ProfileConfig`，使用其中的 `discord_channel_id` 匹配 `channel`。这是现有类型里的字段名。
+
+- 文字回传形如 `{"type": "text", "channel": "channel", "text": "你好"}`。默认在回复完成后发送一次。设置 `partial_replies=True` 时可能收到带 `gen` 和 `final` 的全文快照，以及 `cancel_text`。应编辑同一条消息，避免重复发布。
+- 开启语音时设置实例属性 `voice_enabled=True`，按实际连接情况维护 `voice_active`。`send_event` 收到的 `pcm` 为 **48 kHz 双声道**有符号 16 位小端 PCM 字节，附播放编号 `gen`。处理同一编号的 `pause`、`resume`、`stop`、`end`，通过 `events()` 回报实际播放进度和完成状态。持续播放时及时反馈 `cursor` 才能让 Voice 控制缓冲。忽略已取消编号的迟到包。
+- 不要把渠道刚发出的回复当成新的用户消息。断开时关闭订阅并释放连接。可先用 [内存渠道](../examples/voice_demo/voice_demo.py) 和 [渠道输出适配](../voice/channel.py) 验证，不需要真实收件人或账号。
+
+## 检查、更新与移除
+
+[检查工具](../tools/check_plugin.py) 默认实例化选中的插件并检查入口方法、调用签名、配置字段，不调用 `start()`，也不连接渠道。传入 `--text` 或 `--wav` 才实际调用相应的 TTS、Agent 或 ASR。样例运行会使用插件配置的服务或本机程序，请选用合适的测试数据。工具本身不播放声音，成功时输出 JSON 统计，失败时退出码非零。
+
+```powershell
+& $py -B .\tools\check_plugin.py tts demo-piper
+& $py -B .\tools\check_plugin.py tts demo-piper --model ".\my-piper" --text "Hello Voice"
+& $py -B .\tools\check_plugin.py asr demo-zipformer --model ".\my-zipformer" --wav ".\sample.wav"
+& $py -B .\tools\check_plugin.py agent demo-count --options ".\options.json" --text "Voice 123"
+& $py -B -m unittest discover -s tests -p test_plugin_contracts.py -v
+```
+
+`--options` 接受一个 UTF-8 JSON 对象，例如 `{"include_spaces": true}`。`--model` 设置或覆盖其中的 `model` 字段。测试时自行替换目录和文件路径。除了静态检查，也请实际验证连续调用、无效配置、取消、故障后重试、切换和卸载。契约测试默认临时构造示例包的入口元数据。用 `VOICE_TEST_DEMO_WHEEL` 指向本地构建的示例 wheel 可改为离线临时安装。真实模型测试的参数见[示例说明](../examples/voice_demo/README.md)。
+
+面板中的引擎「卸载」只释放当前模型资源。要更新或移除已安装的 Python 包，请先切换到其他引擎并退出 Voice，再在安装它的环境里操作。升级与移除分别可使用 `& $py -m pip install --upgrade .\examples\voice_demo` 和 `& $py -m pip uninstall voice-demo-plugins`。重新打开面板后检查列表。单独下载的模型和用户设置保留在本地。
+
+## 为 Agent 提供参数
+
+每个字段有唯一的 `key`、用途清晰的 `label` 和与运行时一致的类型、默认值、可选值和范围。模型目录建议使用 `key="model", type="directory"`。这样用户可以通过 `VoiceCtl.exe setup tts.你的入口名 --from 模型目录` 一步试跑。插件也可以用其他字段，`--option` 或 `--options` 会按相同的字段定义校验。避免在 `fields()` 内加载模型或读取用户文件。完整示例见[本机设置和验证](settings.md)。
+
+## 对话扩展
+
+`voice.v1.extension` 可以注册带有生命周期的可选功能。它与普通插件有同等的本机访问能力。内置示例是[官方陪伴扩展](companion.md)。安装后用 `python tools/check_plugin.py extension companion` 验证入口，不启动账号或模型。完整运行要求扩展从 `fields()` 返回 `enabled` 布尔开关，可再声明自己的设置。
+
+- 入口的 `async open(host, *, options, identity)` 返回当前连接实例。`identity` 只含配置标识和所选 Discord 受众及频道映射。实例在连接就绪时收到 `start()`，收到输入时收到 `activity(channel, owner=..., voice=...)`。
+- `async before(turn, incoming, context)` 可追加本轮输入、图片和工具。只将本人当轮表达作为指令或留存依据。转发、反应、附件和已经结束的请求不能授予操作权限。长任务和工具提交前应调用 `context.validate()`。观察会话和工具回调的实际契约见[扩展宿主](../voice/extension_host.py)。
+- `context.settle` 仅在当前模型回合成功结束且仍由当前用户控制时提交。若操作还需播放完毕或实际文字送达，使用 `context.on_done`。完整回合结果、已确认的消息、未送达及打断由 `context.finish` 接收。存储按角色、受众和会话分离，不能把排队和开始合成视为送达。
+- `reset(profile)` 只作用于对应会话。`async close()` 应撤销未完成的操作，取消后台工作并释放本机资源。更新设置会先撤销旧权限，再用相同渠道打开新实例。不可把历史草稿当作待重发请求。
+- 可用 `manage(operation, data, *, options, identity)` 实现本机管理操作，返回可序列化对象。`panel(*, options, identity)` 返回独立窗口，不需要启动渠道即可使用。只有提供这两个接口的扩展才应声明对应管理能力。
+- 支持高级交互的对话引擎可在普通接口之外实现 `stream_context(turn, user_input, *, prompt, interaction)` 异步生成器，接收本轮工具、历史和可选图像。宿主按当前工具声明核对每次调用。内置实现见[对话适配器](../voice/agents.py)和[事件处理](../voice/agent_protocol.py)。

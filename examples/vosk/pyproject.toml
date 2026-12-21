@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-example-vosk"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["vosk>=0.3.41,<0.4"]
+
+[project.entry-points."voice.v1.asr"]
+vosk = "voice_vosk:Recognizer"
+
+[tool.setuptools]
+py-modules = ["voice_vosk"]

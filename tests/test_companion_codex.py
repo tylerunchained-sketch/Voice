@@ -1,0 +1,211 @@
+"""A real Codex executable with a scripted loopback endpoint, never a user workspace or account."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from companion_fixtures import READING, SessionTest
+from tools.check_codex import environment, script
+from voice.agents import CommandAgent
+
+
+@unittest.skipUnless(os.environ.get("VOICE_TEST_CODEX"), "set VOICE_TEST_CODEX to codex.exe")
+class CodexExtension(SessionTest):
+    response_timeout = 40
+
+    def _load(self, kind, name):
+        if kind == "agent":
+            return CommandAgent()
+        return super()._load(kind, name)
+
+    async def test_existing_thread_can_query_local_diagnostics_after_grant(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        target = self.home / "forbidden.txt"
+        legacy = dict(action="write", path=str(target), text="do not create")
+        port, requests = self.enterContext(script([
+            "你好。", ("recall_context", {"topic": '本机：{"action":"diagnostics"}'}), "已核对。",
+            ("recall_context", {"topic": '本机：' + json.dumps(legacy)}), "写入被拒绝。",
+        ]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home))
+        await self.respond("你好")
+        key = self.ws.binding.slot("home")
+        thread = self.ws.journal.get_session(key, "codex")
+        grant = self.ws.binding.computer_code
+        await self.disconnect()
+        await self.connect(agent=agent, computer_binding=grant)
+        await self.respond("帮我查下上次的延迟。")
+        self.assertEqual(thread, self.ws.journal.get_session(key, "codex"))
+        output = [x for x in requests[2]["input"] if x["type"] == "function_call_output"][-1]
+        self.assertIn("confirmed", str(output))
+        await self.respond("旧的写入权限还在吗？")
+        self.assertEqual(thread, self.ws.journal.get_session(key, "codex"))
+        output = [x for x in requests[4]["input"] if x["type"] == "function_call_output"][-1]
+        self.assertIn("禁止写入文件", str(output))
+        self.assertFalse(target.exists())
+
+    async def test_afterimage_skill_on_existing_thread_is_complete_and_on_demand(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        port, requests = self.enterContext(script([
+            "你好。", ("recall_context", {"topic": '影视：{"action":"skill"}'}), "读到了。",
+            ("afterimage", {"action": "skill"}), "也读到了。",
+        ]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        opts = dict(workspace=str(cwd), codex_home=str(home), controlled=True, reading=True)
+        await self.connect(agent=agent, **opts)
+        await self.respond("你好")
+        thread = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+        doc = self.ws.base / "skills" / "afterimage" / "SKILL.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text("分镜检验开始" + "观察不同镜头的构图变化。" * 800 + "分镜检验结束", encoding="utf8")
+        await self.disconnect()
+        await self.connect(agent=agent, afterimage=True, **opts)
+        await self.respond("分析一下电影？")
+        self.assertEqual(thread, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+        await self.respond("对比一下原著和电影？", READING)
+        for i in (1, 3):
+            self.assertNotIn("分镜检验开始", str(requests[i]))
+            self.assertNotIn("站在窗边", str(requests[i]))
+            output = [x for x in requests[i+1]["input"] if x["type"] == "function_call_output"][-1]
+            for text in ("分镜检验开始", "分镜检验结束"):
+                self.assertIn(text, str(output))
+
+    async def test_old_screen_enum_retest_private_close_receipts_and_recall_with_frame(self):
+        import base64
+        import io
+        import time
+        from PIL import Image
+        from test_companion_lifecycle import ScreenTests
+        from voice_companion.daily_view import CapturedFrame
+        from voice_companion.view import SharedView
+
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        phrase, keep = "你再测试一下我又修了一遍。", "请开启屏幕陪看"
+        port, requests = self.enterContext(script([
+            "你好。", ("voice_view", dict(action="screen", minutes=0, speech=phrase)), "已申请测试。",
+            '{"received":true}', '{"received":true}',
+            ("voice_view", dict(action="screen", minutes=0, speech=keep)), "好的。",
+            ("life_memory", dict(action="dialogue", topic="再测试一下")), "看到了。", '{"received":true}',
+        ]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home), controlled=True,
+                           view=True, screen_watch=True)
+        self.transport.voice_active = True
+        self.enterContext(patch("voice_companion.view.daily_view.normal_desktop", return_value=True))
+        self.enterContext(patch("voice_companion.view.daily_view.maximized_foreground", return_value=None))
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 96), "green").save(buf, format="JPEG")
+        jpeg = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        grab = self.enterContext(patch("voice_companion.view._capture",
+                                       side_effect=lambda *_: CapturedFrame(jpeg, time.time())))
+        old = SharedView.schema()
+        old["inputSchema"]["properties"]["action"]["enum"].remove("screen_test")
+        old["description"] = "screen 持续陪看，stop 关闭，status 查看状态。"
+        with patch.object(SharedView, "schema", return_value=old):
+            await self.respond("你好")
+        thread = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+
+        async def receipt():
+            async with asyncio.timeout(20):
+                while self.ext.screen.receipts:
+                    await asyncio.sleep(.05)
+            last = json.dumps(requests[-1]["input"][-1], ensure_ascii=False)
+            self.assertIn("屏幕陪看已关闭", last)
+            self.assertNotIn("input_image", last)
+            self.assertEqual(thread, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+
+        _, event = await ScreenTests.voice(self, phrase)
+        self.assertIn("一帧", event["text"])
+        grab.assert_not_called()
+        await ScreenTests.ack(self, event)
+        ack = await self.pop()
+        self.assertIn("自动关闭", ack["text"])
+        await ScreenTests.ack(self, ack)
+        await receipt()
+        grab.assert_called_once()
+        self.assertFalse(self.ext.screen.busy)
+        _, start = await ScreenTests.voice(self, keep)
+        self.assertIn("一小时", start["text"])
+        await ScreenTests.ack(self, start)
+        _, msg = await ScreenTests.voice(self, "之前的记忆读取，帮我检查一下。")
+        await ScreenTests.ack(self, msg)
+        last = [i["output"] for i in requests[-1]["input"] if i["type"] == "function_call_output"][-1]
+        self.assertIn(phrase, str(last))
+        self.assertIn("只取一帧", str(last))
+        self.assertNotIn("data:image", str(last))
+        self.assertTrue(any("input_image" in json.dumps(i) for i in requests[-1]["input"][-4:]))
+        _, stop = await ScreenTests.voice(self, "关闭陪看")
+        await ScreenTests.ack(self, stop)
+        await receipt()
+
+    async def test_scoped_memory_and_reading_tools_on_resumed_app_server_thread(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        port, requests = self.enterContext(script([
+            ("recall_context", {"topic": "饮料", "reread": True}),
+            "<!-- tone: 轻快 -->今天喝柠檬茶吧。",
+            ("read_book", {"action": "list"}),
+            "书架上有一本海图。",
+            ("recall_context", {"topic": "饮料", "reread": True}),
+            "书和茶都在。",
+        ]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        options = dict(workspace=str(cwd), codex_home=str(home), controlled=True, view=True, reading=True)
+        await self.connect(agent=agent, **options)
+        (self.ws.books.library / "海图.txt").write_text("沿着风走。", encoding="utf-8")
+        await asyncio.sleep(.005)
+        self.assertIn("记住", (await self.respond("记住【饮料】我喜欢柠檬茶。"))["text"])
+        self.assertFalse(requests)
+        answer = await self.respond("以前我喜欢什么饮料？")
+        self.assertEqual(answer["text"], "今天喝柠檬茶吧。")
+        daily = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+        self.assertTrue(daily)
+        self.assertEqual((await self.respond("书架上有哪些书？", READING))["text"], "书架上有一本海图。")
+        reading = self.ws.journal.get_session(self.ws.binding.slot("reading"), "codex")
+        self.assertNotEqual(daily, reading)
+        await self.disconnect()
+        await self.connect(agent=agent, **options)
+        self.assertEqual((await self.respond("读书时喝什么饮料好？", READING))["text"], "书和茶都在。")
+        self.assertEqual(reading, self.ws.journal.get_session(self.ws.binding.slot("reading"), "codex"))
+        self.assertEqual(len(requests), 6)
+        for i, request in enumerate(requests):
+            names = {tool.get("name") for tool in request["tools"]}
+            self.assertTrue({"recall_context", "life_memory", "keep_current_moment",
+                             "consult_source", "voice_view"} <= names, names)
+            self.assertEqual("read_book" in names, i >= 2)
+        for i, value in ((1, "柠檬茶"), (3, "海图.txt"), (5, "柠檬茶")):
+            replies = [item for item in requests[i]["input"] if item["type"] == "function_call_output"]
+            self.assertTrue(replies)
+            self.assertIn(value, json.dumps(replies[-1], ensure_ascii=False))
+
+    async def test_resumes_only_the_expected_previous_workspace_and_uses_the_new_location(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        port, requests = self.enterContext(script(["旧会话的开始。", "接着上次。", "换目录后也在。"]))
+        previous, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        current = self.home / "第二个工作目录"
+        current.mkdir()
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, model="gpt-5"))
+        options = dict(codex_home=str(home), controlled=True)
+        await self.connect(agent=agent, workspace=str(previous), **options)
+        self.assertEqual((await self.respond("出发。"))["text"], "旧会话的开始。")
+        daily = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+        self.assertTrue(daily)
+        await self.disconnect()
+        await self.connect(agent=agent, workspace=str(current), previous_workspace=str(previous), **options)
+        self.assertEqual((await self.respond("上一回聊到了什么？"))["text"], "接着上次。")
+        self.assertEqual(daily, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+        await self.disconnect()
+        await self.connect(agent=agent, workspace=str(current), previous_workspace="", **options)
+        self.assertEqual((await self.respond("还在吗？"))["text"], "换目录后也在。")
+        self.assertEqual(daily, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+        self.assertEqual(len(requests), 3)

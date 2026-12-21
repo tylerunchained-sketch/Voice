@@ -1,0 +1,1506 @@
+"""Desktop panel. Only user actions can start a speech worker."""
+from collections import deque
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sys
+import uuid
+
+from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
+from PySide6.QtGui import QFont, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from . import configuration, plugins
+from .background import Background
+from .config_store import reopen, write_fields
+from .dictation_ui import DictationUI
+from .preferences import OptionsDialog, cli_presets, option_key, read_json, save_cli, specification
+from .service import Service, interpreter, isolate_access
+from .session_ui import AgentChoices, SessionControls
+from .widgets import (
+    STYLE, _ElidedLabel, _SnippetRow, _Switch, _shorten, _Segmented, _Slider, _button, _caption, _combo, _fill_combo, _label,
+    _row, apply_app_theme, make_icon,
+)
+
+
+class VoicePanel(QMainWindow):
+    def __init__(self, settings: QSettings):
+        super().__init__()
+        self.settings = settings
+        self.control_id = uuid.uuid4().hex
+        self._edited_during_session = set()
+        self._editing_groups = set()
+        self.service = Service(self)
+        self.service.result.connect(self._event)
+        self.service.channel.connect(self._channel_event)
+        self.service.prepared.connect(self._prepared)
+        self.service.invalidated.connect(self._lost_preloads)
+        self._load_labels = {}
+        self._loading_kind = None
+        self._deferred_config = set()
+        self._channel_state = ""
+        self._can_post = False
+        self._bridge_discord = None
+        self._posting = self._typed = None
+        self._outbox = deque()
+        self._advance = False
+        self.background = None
+        self._closed = False
+        self._addon_windows = {}
+        self._capture_ending = False
+        self._recent = []
+        self._preview = self._pending_model = self._setup_options = None
+        self._choosing_model = False
+        self._speech = ""
+        self._state = ""
+        self._picker_widgets = {}
+        self.projects = read_json(settings, "t3/projects", {})
+        self.worker = None
+        self.action = None
+        profile = configuration.profile_name()
+        self.setWindowTitle("Voice" + (" · " + profile if profile else ""))
+        font = QFont()
+        font.setFamilies(["Segoe UI", "Microsoft YaHei UI"])
+        font.setPointSize(10)
+        self.setFont(font)
+        self.setStyleSheet(STYLE)
+        self.setMinimumSize(400, 520)
+        self.resize(460, 720)
+        self.setWindowIcon(make_icon())
+        central = QWidget(objectName="central")
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+        self._header(layout)
+        self.nav = _Segmented((("home", "控制"), ("reader", "朗读"), ("chat", "对话"), ("settings", "设置")),
+                              self.show_page, name="nav")
+        layout.addWidget(self.nav.widget)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        self._page_keys = []
+        self._home(self._page("home"))
+        self._reader(self._page("reader"))
+        self._chat(self._page("chat"))
+        self._settings(self._page("settings"))
+        self.dictation = DictationUI(self, self.service)
+        self.dictation.update.connect(self._dictation_update)
+        self.dictation.notice.connect(self._notify)
+        self.dictation.changed.connect(self._refresh)
+        self.dictation.changed.connect(self._load_pending_model)
+        self.dictation.changed.connect(self._resume_config)
+        self._refresh_choices()
+        self.notice = _label("", "toast")
+        self.notice.setWordWrap(True)
+        self.notice.hide()
+        layout.addWidget(self.notice)
+        self.notice_timer = QTimer(self, singleShot=True)
+        self.notice_timer.timeout.connect(self.notice.hide)
+        self.show_page("home")
+        if self.settings.value("topmost", False, type=bool):
+            self.topmost.setChecked(True)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self._refresh()
+        QShortcut("Esc", self, activated=self.stop)
+
+    # ----- layout -----
+
+    def _header(self, layout):
+        icon = QLabel()
+        icon.setPixmap(make_icon().pixmap(26, 26))
+        title = _label("Voice", "title")
+        self.pill = _label("就绪", "pill")
+        self.topmost = _button("置顶", self._toggle_topmost, "ghost")
+        self.topmost.setCheckable(True)
+        self.topmost.setToolTip("让面板保持在其他窗口之上")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(icon)
+        row.addWidget(title)
+        row.addSpacing(2)
+        row.addWidget(self.pill)
+        row.addStretch()
+        row.addWidget(self.topmost)
+        layout.addLayout(row)
+
+    def _page(self, key):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget(objectName="page")
+        page = QVBoxLayout(body)
+        page.setContentsMargins(0, 2, 4, 2)
+        page.setSpacing(10)
+        scroll.setWidget(body)
+        self.pages.addWidget(scroll)
+        self._page_keys.append(key)
+        return page
+
+    def show_page(self, key):
+        self.pages.setCurrentIndex(self._page_keys.index(key))
+        self.nav.update(key)
+
+    def _card(self, page, title=None, caption=None, trailing=None, *, stretch=0):
+        frame = QFrame(objectName="card")
+        page.addWidget(frame, stretch)
+        contents = QVBoxLayout(frame)
+        contents.setContentsMargins(16, 14, 16, 16)
+        contents.setSpacing(8)
+        if title:
+            head = QHBoxLayout()
+            head.setSpacing(12)
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            column.addWidget(_label(title, "cardTitle"))
+            if caption:
+                column.addWidget(_caption(caption))
+            head.addLayout(column, 1)
+            if trailing is not None:
+                head.addWidget(trailing, 0, Qt.AlignmentFlag.AlignTop)
+            contents.addLayout(head)
+            contents.addSpacing(2)
+        return contents
+
+    def _store(self, changes, failure="无法保存设置，请检查配置目录后重试。"):
+        if not changes:
+            return True
+        if self.settings.status() != QSettings.Status.NoError:
+            self.settings = reopen(self.settings)
+        try:
+            write_fields(self.settings, changes)
+        except OSError:
+            self.settings = reopen(self.settings)
+            if failure:
+                self._notify(failure)
+            return False
+        return True
+
+    def _toggle_topmost(self, checked):
+        self._store({"topmost": checked}, "本次置顶设置只在当前窗口生效，未能保存。")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
+        self.show()
+
+    @staticmethod
+    def _field(card, text):
+        card.addSpacing(2)
+        card.addWidget(_label(text, "field"))
+
+    @staticmethod
+    def _switch_row(card, title, caption, switch):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        column = QVBoxLayout()
+        column.setSpacing(2)
+        column.addWidget(_label(title, "rowTitle"))
+        if caption:
+            column.addWidget(_caption(caption))
+        row.addLayout(column, 1)
+        row.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        card.addLayout(row)
+
+    def _home(self, page):
+        card = self._card(page)
+        self.status = _label("准备就绪", "headline")
+        self.status.setWordWrap(True)
+        self.status.setMinimumHeight(36)
+        card.addWidget(self.status)
+        self.stop_button = _button("停止播报  (Alt + 反引号)", self.stop, "danger")
+        self.mute = _button("静音", self._mute, "mute")
+        self.mute.setCheckable(True)
+        self.mute.setChecked(self.settings.value("muted", False, type=bool))
+        self.mute.setMinimumWidth(90)
+        _row(card, self.stop_button, self.mute, expand=self.stop_button)
+        self.volume = _Slider("音量", (0, 150), self.settings.value("volume", 100, type=int),
+                              lambda n: f"{n}%", lambda n: self._store({"volume": n}))
+        self.rate = _Slider("语速", (80, 160), self.settings.value("speed", 100, type=int),
+                            lambda n: f"{n / 100:.2f}x", lambda n: self._store({"speed": n}))
+        for field in (self.volume, self.rate):
+            card.addWidget(field)
+            field.slider.valueChanged.connect(self._levels)
+
+        self.direct = self._switch("direct", "T3 直聊", False)
+        card = self._card(page, "T3 直聊", "右 Alt 按一下开始，再按一下结束。主对话直接发送，"
+                          "Side Chat 和草稿只填文字，其他窗口照常输入。", self.direct)
+        self.hint = _caption()
+        card.addWidget(self.hint)
+        self.quick_asr = _button("设置本地听写…", self._quick_asr, "primary")
+        card.addWidget(self.quick_asr)
+        self._field(card, "最近转录")
+        self.transcript = QPlainTextEdit(readOnly=True, placeholderText="转录结果会显示在这里")
+        self.transcript.setMinimumHeight(72)
+        self.transcript.setMaximumHeight(108)
+        card.addWidget(self.transcript)
+        self.retry = _button("重试发送", lambda: self.dictation.retry())
+        self.retry.setToolTip("将这段转录重试发送到录音时的原 T3 对话")
+        self.retry.hide()
+        self.history = _button("历史", self._history, "ghost")
+        self.copy = _button("复制", lambda: QApplication.clipboard().setText(self.transcript.toPlainText()))
+        self.transcript_note = _caption()
+        _row(card, self.transcript_note, self.retry, self.history, self.copy, expand=self.transcript_note)
+        self.record = _button("开始录音", self._record, "primary")
+        self.open_file = _button("选择 WAV 文件", self._choose_file)
+        _row(card, self.record, self.open_file, expand=self.record)
+        page.addStretch()
+
+    def _reader(self, page):
+        card = self._card(page, "朗读", stretch=1)
+        self.engine_label = _caption()
+        card.addWidget(self.engine_label)
+        self.text = QPlainTextEdit(placeholderText="粘贴或输入要朗读的文字…")
+        self.text.setMinimumHeight(174)
+        self.text.textChanged.connect(self._refresh)
+        card.addWidget(self.text, 1)
+        self.read_count = _caption()
+        self.save_snippet = _button("存为常用", self._add_snippet, "ghost")
+        _row(card, self.read_count, _button("清空", self.text.clear, "ghost"), self.save_snippet,
+             expand=self.read_count)
+        self.read = _button("朗读  (Ctrl+Enter)", self.read_aloud, "primary")
+        self.cancel = _button("停止", self.stop, "danger")
+        _row(card, self.cancel, self.read, expand=self.read)
+        for key in ("Ctrl+Return", "Ctrl+Enter"):
+            QShortcut(key, self.text, activated=self.read_aloud, context=Qt.ShortcutContext.WidgetShortcut)
+        card = self._card(page, "常用文本", "点一下载入编辑框，或直接朗读。")
+        self.snippet_box = QVBoxLayout()
+        card.addLayout(self.snippet_box)
+        self.snippet_empty = _caption("还没有常用文本。写好一段后点「存为常用」。")
+        card.addWidget(self.snippet_empty)
+        self._snippets, self._snippet_pending, self._snippets_loaded = [], False, False
+        saved = read_json(self.settings, "snippets", [])
+        self._render_snippets([item for item in saved if isinstance(item, dict) and
+                               all(isinstance(item.get(k), str) for k in ("label", "text"))])
+
+    def _chat(self, page):
+        card = self._card(page, "对话", trailing=_button("新开对话", self._new_chat, "ghost"), stretch=1)
+        self.chat_hint = _caption()
+        card.addWidget(self.chat_hint)
+        self.messages = QPlainTextEdit(readOnly=True, placeholderText="在设置中选择 Agent 后即可对话。")
+        self.messages.setMinimumHeight(150)
+        card.addWidget(self.messages, 1)
+        self.question = QPlainTextEdit(placeholderText="输入消息，Ctrl+Enter 发送")
+        self.question.setMaximumHeight(90)
+        card.addWidget(self.question)
+        self.question.textChanged.connect(self._refresh)
+        self.send = _button("发送", self._chat_send, "primary")
+        self.interrupt = _button("打断", self._interrupt, "danger")
+        self.live = _button("实时对话", self._live)
+        self.commit_speech = _button("说完了", lambda: self.service.control("commit"), "ghost")
+        _row(card, self.live, self.commit_speech, self.interrupt, self.send, expand=self.send)
+        for key in ("Ctrl+Return", "Ctrl+Enter"):
+            QShortcut(key, self.question, activated=self._chat_send, context=Qt.ShortcutContext.WidgetShortcut)
+        card = self._card(page, "渠道")
+        self.channel_hint = _caption()
+        card.addWidget(self.channel_hint)
+        self.channel_messages = QPlainTextEdit(readOnly=True)
+        self.channel_messages.setMaximumHeight(100)
+        card.addWidget(self.channel_messages)
+        self.connect_channel = _button("连接", self._connect)
+        self.post = _button("发送输入框文字到渠道", self._deliver)
+        _row(card, self.connect_channel, self.post, expand=self.post)
+        self._reply_id = None
+
+    def _switch(self, key, title, default):
+        switch = _Switch(title)
+        switch.setChecked(self.settings.value(key, default, type=bool))
+        switch._animation.stop()
+        switch._move(float(switch.isChecked()))
+
+        def change(checked):
+            changes = {key: checked}
+            if key == "direct" and checked:
+                changes["hotkey"] = True
+            if not self._store(changes):
+                switch.setChecked(self.settings.value(key, default, type=bool))
+                return
+            if changes.get("hotkey"):
+                self.hotkey.setChecked(True)
+            self._configure()
+
+        switch.clicked.connect(change)
+        return switch
+
+    def _settings(self, page):
+        self.desktop_controls = SessionControls("桌面实时对话", self._adjust_desktop, self._notify)
+        self.channel_controls = SessionControls("频道会话", self._adjust_channel, self._notify)
+        page.addWidget(self.desktop_controls)
+        page.addWidget(self.channel_controls)
+        for kind, label in (("asr", "语音识别"), ("tts", "语音合成"), ("agent", "对话引擎"), ("channel", "渠道")):
+            card = self._card(page, label)
+            picker = self._picker(kind)
+            setattr(self, kind, picker)
+            config = _button("配置", lambda _=False, k=kind: self._options(k))
+            _row(card, picker, config, expand=picker)
+            buttons = [config]
+            if kind in ("tts", "asr"):
+                load = _button("加载", lambda _=False, k=kind: self._request("load", kind=k), "ghost")
+                unload = _button("卸载", lambda _=False, k=kind: self._request("unload", kind=k), "ghost")
+                buttons.extend((load, unload))
+                info = _caption("按需加载")
+                self._load_labels[kind] = info
+                _row(card, info, load, unload, expand=info)
+                preload = self._switch("preload_" + kind, "启动时加载", False)
+                setattr(self, "preload_" + kind, preload)
+                self._switch_row(card, "启动时加载", "打开 Voice 时提前准备当前引擎。", preload)
+            self._picker_widgets[kind] = buttons
+            if kind == "channel":
+                self.auto_connect_discord = self._switch("auto_connect_discord", "启动时自动连接 Discord", False)
+                self._switch_row(card, "启动时自动连接 Discord", "选用 Discord 时生效。手动断开后，本次运行不再自动连接。",
+                                 self.auto_connect_discord)
+            if kind == "asr":
+                self.setup_asr = _button("准备 Qwen3-ASR 本地模型…", self._quick_asr)
+                card.addWidget(self.setup_asr)
+                self.hotkey = self._switch("hotkey", "右 Alt 听写", True)
+                self._switch_row(card, "右 Alt 听写", "单击开始和停止，最长 5 分钟。", self.hotkey)
+                self.hold = self._switch("hold", "按住说话", False)
+                self._switch_row(card, "按住说话", "开启后松开右 Alt 即结束。", self.hold)
+                card.addWidget(_button("听写文字和输入方式…", self._dictation_options))
+            if kind == "tts":
+                self.global_stop = self._switch("global_stop", "全局停止", True)
+                self._switch_row(card, "全局停止", "Alt + 反引号", self.global_stop)
+            if kind == "agent":
+                self.agent_choices = AgentChoices(self._change_default)
+                card.addWidget(self.agent_choices)
+                self.voice_control = self._switch("commands", "语音指令", True)
+                self._switch_row(card, "语音指令", "切换模型、思考等级或新开对话。", self.voice_control)
+                self.barge = self._switch("barge", "插话打断", True)
+                self._switch_row(card, "插话打断", "识别有效插话，短暂附和后继续播放。", self.barge)
+                self.audio_options = _button("设备、断句和称呼…", self._advanced)
+                card.addWidget(self.audio_options)
+
+        card = self._card(page, "T3 回复自动朗读", "按项目选择。只在启用的项目里朗读新回复。")
+        self.narration = self._switch("narrate", "过程播报", True)
+        self._switch_row(card, "过程播报", "关闭后只读最终回复。", self.narration)
+        self.hook_box = QVBoxLayout()
+        card.addLayout(self.hook_box)
+        self.hook_empty = _caption("尚未选择项目。")
+        card.addWidget(self.hook_empty)
+        self._hook_projects = None
+        self._refresh_hooks()
+        _row(card, _button("＋ 添加项目…", self._add_project, "ghost"),
+             _button("选择 T3 CLI…", self._launcher, "ghost"))
+        self._extensions(page)
+        manager = Path(sys.executable).resolve().parent.parent / "Plugins.exe"
+        if manager.is_file():
+            page.addWidget(_button("管理插件…", lambda: self._manage_plugins(manager)))
+        page.addStretch()
+
+    def _extensions(self, page):
+        from .addons import bundle
+
+        names = plugins.names("extension")
+        if "companion" not in names and bundle():
+            card = self._card(page, "陪伴扩展", "可选安装。使用自己的助手资料、记忆、书库、独处日记和提醒。")
+            install = _button("从本机安装…", lambda: self._install_companion(install))
+            card.addWidget(install)
+        for name in names:
+            title = "陪伴扩展" if name == "companion" else name
+            card = self._card(page, title, "可在连接期间调整设置。资料和日记保存在本机。")
+            _row(card, _button("配置", lambda _=False, n=name: self._extension_settings(n)),
+                 _button("打开面板", lambda _=False, n=name: self._extension_panel(n)))
+            if name == "companion":
+                self.film_link = _button("", self._films, "ghost")
+                card.addWidget(self.film_link)
+                self._film_label()
+
+    def _film_label(self):
+        if hasattr(self, "film_link"):
+            opts = read_json(self.settings, option_key("extension", "companion"), {})
+            linked = opts.get("enabled") and opts.get("afterimage")
+            self.film_link.setText("Afterimage 已接入 · 查看作品" if linked else "接入 Afterimage…")
+
+    def _films(self):
+        from .afterimage_ui import FilmLibrary
+
+        key = option_key("extension", "companion")
+        with self._editing("extension.companion"):
+            options = read_json(self.settings, key, {})
+            dialog = FilmLibrary(self, options)
+            try:
+                if dialog.exec():
+                    updated = {**options, **dialog.changes}
+                    if updated != options and self._store({key: json.dumps(updated, ensure_ascii=False)}):
+                        self._refresh_extensions()
+            finally:
+                dialog.deleteLater()
+
+    def _install_companion(self, button):
+        if QMessageBox.question(self, "安装陪伴扩展", "安装随包的官方扩展和依赖。安装后需要重启 Voice。"
+                                "不会连接账号或开启主动联系。继续吗？") != QMessageBox.StandardButton.Yes:
+            return
+        child = QProcess(self)
+        isolate_access(child)
+        button.setEnabled(False)
+        button.setText("安装中…")
+
+        def finish(code):
+            button.setEnabled(bool(code))
+            button.setText("重试安装" if code else "已安装，请完全退出并重启 Voice")
+            if code:
+                try:
+                    reason = json.loads(bytes(child.readAllStandardOutput()))["error"]
+                except (ValueError, KeyError):
+                    reason = "请检查解压目录。"
+                self._notify("安装失败。" + reason)
+            child.deleteLater()
+
+        child.finished.connect(lambda code, _: finish(code))
+        child.errorOccurred.connect(lambda error: finish(1) if error == QProcess.ProcessError.FailedToStart else None)
+        child.start(interpreter(), ["-B", "-m", "voice.settings_cli", "plugins", "install", "companion"])
+
+    def _extension_settings(self, name):
+        group = "extension." + name
+        dialog = OptionsDialog(self, "extension", name, configuration.values(self.settings, group))
+        try:
+            if dialog.exec():
+                key = option_key("extension", name)
+                if self._store({key: json.dumps(dialog.options(), ensure_ascii=False)},
+                               "扩展设置未能保存，当前连接仍使用原设置。请检查配置目录后重试。"):
+                    self._refresh_extensions()
+        finally:
+            dialog.deleteLater()
+
+    def _refresh_extensions(self):
+        from .addons import installed
+
+        self._film_label()
+        if self.service.bridge is None or self._bridge_discord is None:
+            self._notify("扩展设置已保存。")
+            return
+        specs = installed(self.settings)
+        current = self.spec("channel")
+        if specs and (current["name"] != "discord" or current["options"] != self._bridge_discord):
+            # Never authorize a new audience while a different channel is still connected.
+            self.service.bridge_control("extensions", extensions={})
+            self._notify("频道设置已变化。已暂停原连接上的扩展，重新连接后将使用新设置。")
+            return
+        self.service.bridge_control("extensions", extensions=specs)
+
+    def _extension_panel(self, name):
+        from .addons import identity
+
+        if name in self._addon_windows:
+            self._notify("面板已打开，请从任务栏切换。")
+            return
+        child = self._addon_windows[name] = QProcess(self)
+        isolate_access(child)
+
+        def finish(code):
+            self._addon_windows.pop(name, None)
+            if code and not self._closed:
+                try:
+                    reason = json.loads(bytes(child.readAllStandardOutput()))["error"]
+                except (ValueError, KeyError):
+                    reason = "请检查扩展及其依赖。"
+                self._notify("无法打开扩展面板。" + reason)
+            child.deleteLater()
+
+        child.finished.connect(lambda code, _: finish(code))
+        child.errorOccurred.connect(lambda error: finish(1) if error == QProcess.ProcessError.FailedToStart else None)
+        child.start(interpreter(), ["-B", "-m", "voice.addons", name])
+        payload = dict(options=configuration.values(self.settings, "extension." + name), identity=identity(self.settings))
+        child.write(json.dumps(payload).encode("ascii") + b"\n")
+        child.closeWriteChannel()
+
+    def _adjust_channel(self, key, **change):
+        if key == self.service.bridge:
+            self.service.bridge_control("adjust", **change)
+        else:
+            self.channel_controls.clear()
+
+    def _adjust_desktop(self, key, **change):
+        if key == self.service.active and self.action == "live":
+            self.service.control("adjust", **change)
+        else:
+            self.desktop_controls.clear()
+
+    def _manage_plugins(self, manager):
+        child = QProcess()
+        isolate_access(child)
+        child.setProgram(str(manager))
+        child.setWorkingDirectory(str(manager.parent))
+        result = child.startDetached()
+        launched = result[0] if isinstance(result, tuple) else result
+        if not launched:
+            self._notify("未能打开插件管理器，请检查解压目录。")
+
+    def _picker(self, kind):
+        def select(name):
+            if not self._store({kind: name}):
+                previous = self.settings.value(kind, default, type=str)
+                combo.setCurrentIndex(max(0, combo.findData(previous)))
+                return
+            if kind == "agent":
+                self._refresh_choices()
+            self._configure()
+            if self.service.process is not None and kind in ("asr", "tts", "agent", "channel"):
+                self._request("unload", kind=kind)
+
+        combo = _combo(select)
+        default = "windows" if kind == "tts" else ""
+        names = plugins.names(kind)
+        options = [("不启用", "")] + [(plugins.label(kind, name), name) for name in names]
+        saved = self.settings.value(kind, default, type=str)
+        _fill_combo(combo, options, saved if saved in names else "")
+        return combo
+
+    def spec(self, kind):
+        return specification(self.settings, kind, getattr(self, kind).currentData())
+
+    def _options(self, kind):
+        spec = self.spec(kind)
+        if not spec["name"]:
+            return
+        cli = kind == "agent" and spec["name"] == "cli"
+        dialog = OptionsDialog(self, kind, spec["name"], spec["options"],
+                               presets=cli_presets(self.settings) if cli else None)
+        if dialog.exec():
+            options = dialog.options()
+            key = option_key(kind, spec["name"])
+            if dialog.preview:
+                if self.mute.isChecked() or self.action:
+                    self._notify("请先取消静音并结束当前任务，再试听。")
+                else:
+                    self._preview = key, options
+                    self._request("read", text=dialog.sample.text().strip(),
+                                  tts=dict(name=spec["name"], options=options))
+            else:
+                draft = configuration.Draft(self.settings)
+                if cli:
+                    save_cli(draft, options, dialog.presets)
+                else:
+                    draft.save(key, options)
+                if not self._store(draft.pending):
+                    dialog.deleteLater()
+                    return
+                if kind == "agent":
+                    self._refresh_choices()
+                self._notify("设置已保存")
+                if self.service.process and spec["options"] != options:
+                    if kind == "tts" and spec["name"] == "breeze":
+                        from .breeze import same_server
+                        if same_server(spec["options"], options):
+                            dialog.deleteLater()
+                            return
+                    self._request("unload", kind=kind)
+        dialog.deleteLater()
+
+    def _quick_asr(self):
+        from .model_ui import ModelDialog
+
+        if self._choosing_model or self._closed:
+            return
+        dialog = ModelDialog(self)
+        self._choosing_model = True
+        self._refresh()
+        try:
+            if dialog.exec() and dialog.result_path and not self._closed:
+                self._pending_model = dialog.result_path
+        finally:
+            self._choosing_model = False
+            dialog.abort()
+            dialog.deleteLater()
+        self._load_pending_model()
+        self._refresh()
+
+    def _load_pending_model(self):
+        if (self._closed or not self._pending_model or self.action or self.dictation.sessions
+                or self._choosing_model):
+            return
+        previous = specification(self.settings, "asr", "qwen3_asr")["options"]
+        options = dict(model=str(self._pending_model), backend="onnx", provider="cpu",
+                       vocabulary=previous.get("vocabulary", ""), threads=previous.get("threads", 4))
+        self._setup_options = options
+        self._pending_model = None
+        self._request("load", kind="asr", asr={"name": "qwen3_asr", "options": options})
+
+    def _dictation_options(self):
+        from .dictation_text import validate
+
+        options = read_json(self.settings, "dictation", {})
+        schema = configuration.dictation_fields()
+        dialog = OptionsDialog(self, "asr", "听写文字和输入方式", options, schema=schema)
+        dialog.section = "dictation"
+        while dialog.exec():
+            try:
+                options = dialog.options()
+                validate(options)
+            except ValueError as error:
+                dialog.hint.setText(str(error))
+                continue
+            if self._store({"dictation": json.dumps(options, ensure_ascii=False)}):
+                self._notify("已保存，下一次右 Alt 听写生效")
+            break
+        dialog.deleteLater()
+
+    def _advanced(self):
+        fields = configuration.audio_fields()
+        dialog = OptionsDialog(self, "agent", "设备与实时语音", read_json(self.settings, "audio", {}),
+                               schema=fields)
+        dialog.section = "audio"
+        dialog.discover_devices()
+        if dialog.exec():
+            self._store({"audio": json.dumps(dialog.options(), ensure_ascii=False)})
+        dialog.deleteLater()
+
+    def input_device(self):
+        return read_json(self.settings, "audio", {}).get("input") or None
+
+    def _configure(self):
+        if self.background:
+            self.background.configure()
+        self._refresh()
+
+    def _refresh_choices(self):
+        self.agent_choices.render(self.spec("agent"), cli_presets(self.settings))
+
+    def _change_default(self, field, value):
+        spec = self.spec("agent")
+        if spec["name"] not in ("cli", "chat_api") or self.action or self.dictation.sessions:
+            self._refresh_choices()
+            return
+        if field == "model" and not value and spec["name"] == "chat_api":
+            self._refresh_choices()
+            self._notify("请填写模型 ID")
+            return
+        options = spec["options"]
+        if value == options.get(field, ""):
+            return
+        if field == "provider":
+            saved = cli_presets(self.settings).get(value, {})
+            options = dict(saved, cwd=options.get("cwd", ""))
+        options[field] = value
+        draft = configuration.Draft(self.settings)
+        if spec["name"] == "cli":
+            save_cli(draft, options)
+        else:
+            draft.save(option_key("agent", spec["name"]), options)
+        if self._store(draft.pending):
+            self._notify("已保存对话设置")
+        self._refresh_choices()
+
+    def _preload(self):
+        for kind in ("asr", "tts"):
+            spec = self.spec(kind)
+            if spec["name"] and getattr(self, "preload_" + kind).isChecked():
+                self._load_labels[kind].setText("加载中…")
+                self.service.preload(kind, spec)
+
+    def _lost_preloads(self):
+        for label in self._load_labels.values():
+            label.setText("按需加载")
+            label.setToolTip("")
+        self._loading_kind = None
+
+    def _prepared(self, event):
+        if self._closed or event["kind"] == self._loading_kind:
+            return
+        label = self._load_labels[event["kind"]]
+        label.setToolTip("")
+        label.setText({"done": "已就绪", "error": "加载失败"}.get(event["event"], "按需加载"))
+        if event["event"] == "error":
+            label.setToolTip(event["text"])
+            self._notify(event["text"])
+
+    @contextmanager
+    def _editing(self, group):
+        self._editing_groups.add(group)
+        try:
+            yield
+        finally:
+            self._editing_groups.discard(group)
+
+    def check_config_change(self, request):
+        """An unfinished local edit must never silently replace an agent's accepted update."""
+        patch = request.get("patch", {})
+        undo = request["action"] == "undo"
+        if self._editing_groups and (undo or self._editing_groups.intersection(patch)):
+            raise ValueError("面板正在编辑此组设置，请完成编辑后重试。")
+        sliders = {"speed": self.rate, "volume": self.volume}
+        for key, field in sliders.items():
+            if (field.slider.isSliderDown() or field.timer.isActive()) and (undo or key in patch.get("desktop", {})):
+                raise ValueError("面板正在调整音量或语速，请稍后刷新设置。")
+        for dialog in self.findChildren(OptionsDialog):
+            if not dialog.isVisible():
+                continue
+            group = getattr(dialog, "section", f"{dialog.kind}.{dialog.name}")
+            if (undo or group in patch or dialog.kind in patch.get("engines", {})
+                    or group == "agent.cli" and any(g.startswith("cli.") for g in patch)):
+                raise ValueError("该组设置正在面板中编辑，请在编辑结束后重试。")
+        if (self._choosing_model or self._setup_options or self._pending_model) and (
+                undo or "asr.qwen3_asr" in patch or "asr" in patch.get("engines", {})):
+            raise ValueError("正在设置本地听写，请在模型加载完毕后重试。")
+        if self._preview and (undo or "tts" in patch.get("engines", {})
+                              or f"tts.{self.tts.currentData()}" in patch):
+            raise ValueError("正在试听并保存音色，请在试听结束后重试。")
+
+    def _resume_config(self):
+        if self._deferred_config and not self.dictation.sessions:
+            pending, self._deferred_config = self._deferred_config, set()
+            self.apply_config_change(pending)
+
+    def apply_config_change(self, changes):
+        changed = set(changes)
+        if self.action == "live":
+            self._edited_during_session.update(changed)
+        if self.dictation.sessions:
+            # Keep the physical key handler and delivery target from the start of this utterance.
+            self._deferred_config.update(changed & {"hotkey", "hold", "direct", "global_stop", "asr"})
+            changed.difference_update(self._deferred_config)
+        for key, (_, default) in configuration.SWITCHES.items():
+            if key not in changed:
+                continue
+            value = self.settings.value(key, default, type=bool)
+            if key == "topmost":
+                visible = self.isVisible()
+                self.topmost.setChecked(value)
+                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, value)
+                if visible:
+                    self.show()
+            elif key == "muted":
+                self.mute.setChecked(value)
+                self._mute(value, persist=False)
+            else:
+                control = {"commands": self.voice_control, "narrate": self.narration}.get(key)
+                (control if control is not None else getattr(self, key)).setChecked(value)
+        for key, field in (("volume", self.volume), ("speed", self.rate)):
+            if key in changed:
+                field.timer.stop()
+                field.slider.setValue(self.settings.value(key, 100, type=int))
+                field.timer.stop()
+        for kind in plugins.BUILTINS:
+            if kind in changed:
+                picker = getattr(self, kind)
+                name = self.settings.value(kind, "windows" if kind == "tts" else "", type=str)
+                picker.setCurrentIndex(max(0, picker.findData(name)))
+            if kind in self._load_labels and (kind in changed or option_key(kind, getattr(self, kind).currentData()) in changed):
+                self.service.cancel_preload(kind)
+                self._load_labels[kind].setText("按需加载")
+                self._load_labels[kind].setToolTip("")
+                if kind == self._loading_kind:
+                    self._loading_kind = None
+        if self.service.bridge is not None and ("channel" in changed or any(k.startswith("options/channel/") for k in changed)):
+            self._notify("已保存新的渠道设置。当前连接和发送对象保持不变，重新连接后切换。")
+        if any(key.startswith("options/extension/") for key in changed):
+            self._refresh_extensions()
+        if "agent" in changed or "cli/presets" in changed or any(k.startswith("options/agent/") for k in changed):
+            self._refresh_choices()
+        if "t3/projects" in changed:
+            self.projects = read_json(self.settings, "t3/projects", {})
+            self._refresh_hooks()
+        if "snippets" in changed:
+            self._render_snippets(read_json(self.settings, "snippets", []))
+        self._configure()
+        if self._deferred_config:
+            return "after_dictation"
+        return "next_use" if self.action or self.service.bridge is not None else "ready"
+
+    def _launcher(self):
+        with self._editing("t3"):
+            path = QFileDialog.getOpenFileName(self, "选择 T3 Code CLI", "", "T3 CLI (*.cmd *.exe)")[0]
+        if path and self._store({"t3/launcher": path}):
+            self._configure()
+
+    def _add_project(self):
+        with self._editing("t3"):
+            path = QFileDialog.getExistingDirectory(self, "添加 T3 项目")
+        if path:
+            self._toggle_project_hook(path, True)
+
+    def _toggle_project_hook(self, path, enabled):
+        projects = self.projects | {str(Path(path)): enabled}
+        if self._store({"t3/projects": json.dumps(projects, ensure_ascii=False)}):
+            self.projects = projects
+        self._refresh_hooks()
+        self._configure()
+
+    def _refresh_hooks(self):
+        self._render_hooks([dict(project=k, enabled=v) for k, v in self.projects.items()])
+
+    def _save_snippets(self, snippets, note):
+        if self._store({"snippets": json.dumps(snippets, ensure_ascii=False)}, "无法保存常用文本，请检查设置目录。"):
+            self._render_snippets(snippets)
+            self._notify(note)
+
+    def _render_snippets(self, snippets, *, loaded=True):
+        if snippets == self._snippets and (not loaded or self._snippets_loaded):
+            return
+        self._snippets = [dict(item) for item in snippets]
+        if loaded:
+            self._snippets_loaded = True
+        while self.snippet_box.count():
+            row = self.snippet_box.takeAt(0).widget()
+            row.hide()
+            row.deleteLater()
+        for index, item in enumerate(self._snippets):
+            read = _button("朗读", lambda checked=False, text=item["text"]: self._read(text), "ghost")
+            delete = _button("✕", lambda checked=False, index=index: self._delete_snippet(index), "ghost")
+            delete.setToolTip("删除")
+            row = _SnippetRow(item["label"], item["text"], read, delete)
+            row.activated.connect(lambda item=item: self._load_snippet(item))
+            self.snippet_box.addWidget(row)
+        self.snippet_empty.setVisible(not self._snippets)
+        self.save_snippet.setEnabled(self._snippets_loaded and not self._snippet_pending)
+
+    def _load_snippet(self, item):
+        self.text.setPlainText(item["text"])
+        self._notify(f"已载入「{item['label']}」")
+
+    def _add_snippet(self):
+        text = self.text.toPlainText().strip()
+        if not text:
+            self._notify("先输入要保存的文字")
+            return
+        if not self._snippets_loaded:
+            return
+        with self._editing("reading"):
+            label, accepted = QInputDialog.getText(
+                self, "存为常用", "名称", QLineEdit.EchoMode.Normal, _shorten(text.splitlines()[0], 16)
+            )
+        if accepted and label.strip():
+            self._save_snippets([*self._snippets, {"label": label.strip(), "text": text}], "已存为常用文本")
+
+    def _delete_snippet(self, index):
+        item = self._snippets[index]
+        with self._editing("reading"):
+            answer = QMessageBox.question(self, "删除常用文本", f"删除「{item['label']}」？")
+        if answer == QMessageBox.StandardButton.Yes and index < len(self._snippets) and self._snippets[index] is item:
+            self._save_snippets([entry for i, entry in enumerate(self._snippets) if i != index],
+                                f"已删除「{item['label']}」")
+
+    def _render_hooks(self, entries):
+        projects = [item["project"] for item in entries]
+        if projects != self._hook_projects:
+            self._hook_projects = projects
+            self.hook_switches = {}
+            while self.hook_box.count():
+                row = self.hook_box.takeAt(0).widget()
+                row.hide()
+                row.deleteLater()
+            for project in projects:
+                path = Path(project)
+                name = path.name or project
+                switch = _Switch(f"{name} 自动朗读")
+                switch.clicked.connect(lambda checked, project=project: self._toggle_project_hook(project, checked))
+                row = QWidget()
+                row.setToolTip(project)
+                layout = QHBoxLayout(row)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(12)
+                column = QVBoxLayout()
+                column.setSpacing(1)
+                column.addWidget(_label(name, "rowTitle"))
+                column.addWidget(_ElidedLabel(str(path.parent) if path.name else "", "caption"))
+                layout.addLayout(column, 1)
+                layout.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+                self.hook_box.addWidget(row)
+                self.hook_switches[project] = switch
+        for item in entries:
+            self.hook_switches[item["project"]].setChecked(bool(item["enabled"]))
+        self.hook_empty.setVisible(not projects)
+
+    def start(self, request):
+        if self.worker is not None:
+            return
+        self.notice.hide()
+        self.action = request["action"]
+        worker = self.worker = QProcess(self)
+        isolate_access(worker)
+        worker.finished.connect(lambda *_: self._finish(worker))
+        worker.errorOccurred.connect(lambda error: self._error(worker, error))
+        self._refresh()
+        worker.start(sys.executable, ["-B", "-m", "voice.worker"])
+        if self.worker is worker:
+            worker.write(json.dumps(request).encode())
+            worker.closeWriteChannel()
+
+    def _error(self, worker, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._finish(worker)
+
+    def _finish(self, worker):
+        if worker is not self.worker:
+            return
+        self.worker = None
+        try:
+            response = json.loads(bytes(worker.readAllStandardOutput()))
+            if "error" in response:
+                message = response["error"]
+            elif self.action == "transcribe":
+                self.transcript.setPlainText(response["result"])
+                message = "转录完成"
+            else:
+                message = response["result"]
+        except (ValueError, TypeError, KeyError):
+            message = "语音任务未正常完成，请检查插件和运行环境。"
+        self.action = None
+        worker.deleteLater()
+        self._notify(message)
+
+    def read_aloud(self):
+        if self.read.isEnabled():
+            self._read(self.text.toPlainText())
+
+    def _read(self, text):
+        if not self.action and self.tts.currentData() and not self.mute.isChecked():
+            self._request("read", text=text.strip())
+        else:
+            self._notify("请确认已启用语音、取消静音并结束当前任务。")
+
+    def _record(self):
+        if self.action == "record":
+            self._capture_ending = True
+            self.service.control("finish")
+            self._refresh()
+        elif not self.action:
+            self._request("record")
+
+    def _choose_file(self):
+        path = QFileDialog.getOpenFileName(self, "选择音频", "", "WAV 音频 (*.wav)")[0]
+        if path:
+            self._request("transcribe", path=path)
+
+    def _levels(self):
+        self.service.control("levels", volume=self.volume.slider.value(), speed=self.rate.slider.value())
+        self.service.bridge_control("levels", volume=self.volume.slider.value(), speed=self.rate.slider.value())
+
+    def _mute(self, checked, *, persist=True):
+        self.service.bridge_control("mute", muted=checked)
+        if checked:
+            if self.action == "read":
+                self.service.stop()
+            elif self.action in ("live", "chat", "connect"):
+                self.service.control("mute", muted=True)
+            if self.background:
+                self.background.clear()
+        elif self.action in ("live", "chat", "connect"):
+            self.service.control("mute", muted=False)
+        if persist:
+            self._store({"muted": checked}, "本次静音设置只在当前窗口生效，未能保存。")
+        self._refresh()
+
+    def _new_chat(self):
+        if self.action == "live" and self.desktop_controls.state:
+            self.desktop_controls.new_session()
+            return
+        if self.action:
+            self._notify("请先结束当前任务再新开对话")
+            return
+        self.messages.clear()
+        self._reply_id = None
+        self._request("reset")
+
+    def _chat_send(self):
+        text = self.question.toPlainText().strip()
+        if text and self.send.isEnabled():
+            self.question.clear()
+            if self.action == "chat":
+                self._outbox.append(text)
+                self._refresh()
+            elif self.action == "live":
+                self._typed = text
+                self.service.control("submit", text=text)
+                self._refresh()
+            else:
+                self._send_chat(text)
+
+    def _send_chat(self, text):
+        self.messages.appendPlainText("我  ·  " + text)
+        self._request("chat", text=text)
+
+    def _restore_unsent(self):
+        pending = list(self._outbox)
+        if self._typed:
+            pending.insert(0, self._typed)
+        self._outbox.clear()
+        self._typed = None
+        if pending:
+            self.question.setPlainText("\n\n".join(filter(None, (*pending, self.question.toPlainText()))))
+
+    def _interrupt(self):
+        if self.action == "live":
+            self.service.control("interrupt")
+        elif self.action == "chat" and self._outbox:
+            self._advance = True
+            self.service.stop()
+        elif not self.action and self.service.bridge is not None:
+            self.service.bridge_control("interrupt")
+        else:
+            self.stop()
+
+    def _live(self):
+        if self.action == "live":
+            self.stop()
+        elif not self.action:
+            self._request("live")
+
+    def _connect(self):
+        if self.service.bridge is not None:
+            self.service.bridge_control("stop")
+        else:
+            self._request("connect")
+
+    def restart_bridge(self):
+        if self.channel.currentData() != "discord":
+            self._notify("请先选择并配置 Discord")
+        elif self.service.bridge is not None:
+            self._restart = True
+            self.service.bridge_control("stop")
+        else:
+            self._connect()
+
+    def _deliver(self):
+        text = self.question.toPlainText().strip()
+        if text and self.post.isEnabled():
+            if self.service.bridge is not None:
+                key = uuid.uuid4().hex
+                self._posting = (key, text)
+                self.service.bridge_control("post", text=text, post_id=key)
+                self._refresh()
+            else:
+                self._request("deliver", text=text)
+
+    def _request(self, action, **params):
+        if self._closed or (self.action and action != "connect"):
+            return
+        if action != "connect":
+            self.action = action
+            self._capture_ending = False
+            self._state = self._speech = ""
+        if action in ("load", "unload") and params.get("kind") in self._load_labels:
+            self._loading_kind = params["kind"]
+            self._load_labels[self._loading_kind].setText("加载中…" if action == "load" else "卸载中…")
+            if action == "unload":
+                self.service.cancel_preload(self._loading_kind)
+        self.notice.hide()
+        audio = read_json(self.settings, "audio", {})
+        settings = dict(volume=self.volume.slider.value(), speed=self.rate.slider.value(),
+                        muted=self.mute.isChecked(), input=audio.get("input") or None,
+                        output=audio.get("output") or None, audio=audio,
+                        barge=self.barge.isChecked(), commands=self.voice_control.isChecked())
+        needed = {"read": ("tts",), "transcribe": ("asr",), "record": ("asr",), "deliver": ("channel",),
+                  "load": (params.get("kind"),), "chat": ("agent", "tts"),
+                  "live": ("asr", "agent", "tts"), "connect": ("asr", "tts", "agent", "channel")}
+        for kind in needed.get(action, ()):
+            settings[kind] = self.spec(kind)
+        if action in ("live", "connect"):
+            settings["asr_choices"] = {
+                name: specification(self.settings, "asr", name) for name in plugins.names("asr")
+                if self.settings.contains(option_key("asr", name)) or name == self.asr.currentData()
+            }
+        settings.update(params)
+        if action == "live":
+            self._edited_during_session.clear()
+        if action == "live" and settings["agent"].get("name") == "cli":
+            settings["cli_presets"] = cli_presets(self.settings)
+        if action == "connect":
+            channel = settings["channel"]
+            self._bridge_discord = dict(channel["options"]) if channel["name"] == "discord" else None
+            if channel["name"] == "discord" and settings["agent"]["name"]:
+                from .addons import installed
+                settings.update(extensions=installed(self.settings), profile_name=configuration.profile_name())
+            if (channel["name"] == "discord" and channel["options"].get("use_presets") is True
+                    and settings["agent"].get("name") == "cli"):
+                from .discord_settings import PROVIDERS
+                # User opted into these saved programs. Only the local worker
+                # receives them, never the bot or other channel plugins.
+                settings["cli_presets"] = {
+                    provider: {key: value for key, value in options.items() if key not in ("args", "cwd")}
+                    for provider, options in cli_presets(self.settings).items() if provider in PROVIDERS
+                }
+            self._can_post = False
+            self._channel_state = "正在连接…"
+            self.service.connect_channel(**settings)
+        else:
+            self.service.request(action, **settings)
+        self._refresh()
+
+    def _remember_channel_choices(self, fields):
+        snapshot = self._bridge_discord
+        if (not snapshot or snapshot.get("shared_models") is not True or not isinstance(fields, dict)
+                or not fields.keys() <= {"panel_provider", "panel_models", "profile_efforts"}
+                or not all(isinstance(value, str) for value in fields.values())):
+            return
+        key = option_key("channel", "discord")
+        current = read_json(self.settings, key, {})
+        if (current != snapshot or any(dialog.isVisible() and dialog.kind == "channel"
+                                       for dialog in self.findChildren(OptionsDialog))):
+            self._notify("面板选择已在当前频道生效。Discord 配置正在编辑或已更新，本次未覆盖保存。")
+            return
+        current.update(fields)
+        try:
+            configuration.validate_group("channel.discord", current)
+        except ValueError as error:
+            self._notify(f"已切换，未保存频道选择。{error}")
+            return
+        if self._store({key: json.dumps(current, ensure_ascii=False)}, "频道设置无法写入，本次选择只在连接期间生效。"):
+            self._bridge_discord = current
+
+    def _channel_event(self, event):
+        if self._closed:
+            return
+        kind = event["event"]
+        if kind in ("done", "stopped", "error"):
+            self.channel_controls.clear()
+            self._bridge_discord = None
+            self._channel_state = ""
+            self._can_post = False
+            note = event.get("text") or "渠道已断开"
+            if self._posting:
+                self._posting = None
+                note += "。发送结果尚未确认，请先核对原频道。"
+            self._notify(note)
+            if getattr(self, "_restart", False):
+                self._restart = False
+                QTimer.singleShot(0, self, self._connect)
+        elif kind == "controls":
+            self.channel_controls.render(event)
+        elif kind == "channel_settings":
+            self._remember_channel_choices(event.get("fields"))
+        elif kind == "ready_channel":
+            self._can_post = bool(event.get("can_post"))
+        elif kind == "post":
+            if self._posting and event.get("post_id") == self._posting[0]:
+                if event.get("delivered") and self.question.toPlainText().strip() == self._posting[1]:
+                    self.question.clear()
+                self._posting = None
+                self._notify(event["text"])
+        elif kind == "state":
+            self._channel_state = event["text"]
+        elif kind == "transcript":
+            self.channel_messages.appendPlainText("用户  ·  " + event["text"])
+        elif kind == "reply":
+            if getattr(self, "_channel_reply", None) != event["turn"]:
+                self._channel_reply = event["turn"]
+                self.channel_messages.appendPlainText("Agent  ·  ")
+            cursor = self.channel_messages.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            cursor.insertText(event.get("text", ""))
+            self.channel_messages.setTextCursor(cursor)
+            self.channel_messages.ensureCursorVisible()
+        elif kind == "notice":
+            self._notify(event["text"])
+        self._refresh()
+
+    def _event(self, event):
+        if self._closed:
+            return
+        if isinstance(event["id"], str):
+            self.dictation.handle(event)
+            return
+        kind = event["event"]
+        text = event.get("text", "")
+        if kind == "controls":
+            if event.get("applied") == "new_session":
+                self.messages.clear()
+                self._reply_id = None
+            self.desktop_controls.render(event)
+        elif kind == "typed":
+            self._typed = None
+            self.messages.appendPlainText("我  ·  " + text)
+        elif kind == "transcript":
+            self._dictation_update(text, "转录完成", False)
+            self.remember(text, "转录")
+            if self.action in ("live", "connect"):
+                self.messages.appendPlainText("我  ·  " + text)
+        elif kind == "partial":
+            self._dictation_update(text, "识别中…", False)
+        elif kind == "reply":
+            cursor = self.messages.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            if self._reply_id != event["turn"]:
+                self._reply_id = event["turn"]
+                cursor.insertText(("\n" if self.messages.toPlainText() else "") + "Agent  ·  ")
+            cursor.insertText(text)
+            self.messages.setTextCursor(cursor)
+            self.messages.ensureCursorVisible()
+        elif kind == "speaking":
+            self._speech = _shorten(text, 46)
+        elif kind == "state":
+            self._state = text
+        elif kind == "notice":
+            self._notify(text)
+        elif kind == "settings":
+            self._apply_spoken(event)
+        elif kind in ("done", "stopped", "error"):
+            self.desktop_controls.clear()
+            self._edited_during_session.clear()
+            if event.get("partial"):
+                self._dictation_update(event["partial"], "前段转录，未发送", False)
+                self.remember(event["partial"], "前段转录")
+            if self._preview and kind == "done" and text == "朗读完成":
+                key, options = self._preview
+                if self._store({key: json.dumps(options, ensure_ascii=False)}, failure=None):
+                    text = "试听完成，声音已保存"
+                else:
+                    text = "试听完成，无法保存音色。请检查配置目录后重试。"
+            if self._setup_options is not None:
+                saved, self._setup_options = self._setup_options, None
+                if kind == "done":
+                    key = option_key("asr", "qwen3_asr")
+                    if self._store({key: json.dumps(saved, ensure_ascii=False), "asr": "qwen3_asr"}, failure=None):
+                        self.asr.setCurrentIndex(self.asr.findData("qwen3_asr"))
+                        self._configure()
+                        text = "听写已就绪。按右 Alt 开始。" if self.hotkey.isChecked() else "本地识别已就绪。"
+                    else:
+                        kind = "error"
+                        text = "模型已通过加载测试，设置未能保存。仍使用原来的识别选项。"
+            self._preview = None
+            action, self.action = self.action, None
+            if self._loading_kind:
+                self._load_labels[self._loading_kind].setText(
+                    ("已就绪" if action == "load" else "已卸载") if kind == "done" else "按需加载")
+                self._loading_kind = None
+            self._speech = self._state = ""
+            advance, self._advance = self._advance, False
+            if action == "chat" and self._outbox and (kind == "done" or (advance and kind == "stopped")):
+                self._send_chat(self._outbox.popleft())
+            else:
+                self._restore_unsent()
+                self._notify("已停止" if kind == "stopped" else text)
+                self._load_pending_model()
+        self._refresh()
+
+    def _apply_spoken(self, event):
+        updates = event["options"]
+        # A live worker has its own snapshot. Late session updates must not
+        # replace settings explicitly saved for the next session.
+        saved = self._edited_during_session
+        draft = configuration.Draft(self.settings)
+        for kind in ("agent", "channel", "asr"):
+            if kind in updates:
+                name = updates[kind]["name"]
+                if (kind in saved or option_key(kind, name) in saved
+                        or kind == "agent" and "cli/presets" in saved):
+                    continue
+                if getattr(self, kind).findData(name) >= 0:
+                    draft.setValue(kind, name)
+                    if kind == "agent" and name == "cli":
+                        save_cli(draft, updates[kind]["options"])
+                    else:
+                        draft.save(option_key(kind, name), updates[kind]["options"])
+        if "audio" in updates and "audio" not in saved:
+            draft.save("audio", updates["audio"])
+        if "barge" in updates and "barge" not in saved:
+            draft.setValue("barge", updates["barge"])
+        if not self._store(draft.pending, "语音调整只在本次会话生效，未能保存。"):
+            return
+        for kind in ("agent", "channel", "asr"):
+            if kind in draft.pending:
+                combo = getattr(self, kind)
+                combo.setCurrentIndex(combo.findData(draft.pending[kind]))
+        if "barge" in draft.pending:
+            self.barge.setChecked(draft.pending["barge"])
+        if "agent" in draft.pending:
+            self._refresh_choices()
+        self._configure()
+
+    def _dictation_update(self, text, note, retryable):
+        if text:
+            self.transcript.setPlainText(text)
+        self.transcript_note.setText(note)
+        self.retry.setVisible(retryable)
+        self._refresh()
+
+    def remember(self, text, note):
+        self._recent.insert(0, (text, note))
+        self._refresh()
+
+    def _history(self):
+        choices = [f"{i + 1} · {_shorten(t, 32)}" for i, (t, _) in enumerate(self._recent)]
+        if choices:
+            item, ok = QInputDialog.getItem(self, "本次运行的转录", "选择要查看的转录", choices, 0, False)
+            if ok:
+                text, note = self._recent[choices.index(item)]
+                self._dictation_update(text, note, False)
+
+    def _refresh(self):
+        if not hasattr(self, "dictation") or self._closed:
+            return
+        busy = bool(self.action)
+        pending = bool(self.dictation.sessions)
+        recording = bool(self.dictation.recording)
+        voice = bool(self.tts.currentData() and not self.mute.isChecked())
+        asr = bool(self.asr.currentData())
+        agent = bool(self.agent.currentData())
+        channel = bool(self.channel.currentData())
+        connected = self.service.bridge is not None
+        text = self.text.toPlainText().strip()
+        question = bool(self.question.toPlainText().strip())
+        self.read_count.setText(f"{len(text)} 字" if text else "")
+        self.save_snippet.setEnabled(bool(text))
+        self.read.setEnabled(not busy and voice and bool(text))
+        self.copy.setEnabled(bool(self.transcript.toPlainText()))
+        self.history.setEnabled(bool(self._recent))
+        self.open_file.setEnabled(asr and not busy and not pending)
+        self.record.setEnabled(asr and not pending and (not busy or self.action == "record") and not self._capture_ending)
+        self.record.setText("结束录音" if self.action == "record" else "开始录音")
+        self.quick_asr.setVisible(not asr)
+        for button in (self.quick_asr, self.setup_asr):
+            button.setEnabled(not busy and not pending and not self._choosing_model and not self._pending_model)
+        self.stop_button.setEnabled(busy or pending or connected)
+        self.stop_button.setText("停止任务  (Esc)" if busy or pending else "停止播报  (Alt + 反引号)")
+        self.cancel.setEnabled(busy or pending)
+        can_send = not busy or self.action == "chat" or (self.action == "live" and bool(self._state))
+        self.send.setEnabled(can_send and not self._typed and agent and question and not pending)
+        self.send.setText("排队" if self.action == "chat" else "发送")
+        self.send.setToolTip("实时对话中发送文字会打断当前回复" if self.action == "live" else "Ctrl+Enter")
+        self.interrupt.setToolTip("跳到下一条排队消息" if self._outbox else "打断当前回复")
+        self.live.setEnabled((self.action == "live" or not busy) and not pending and agent and asr)
+        self.live.setText("结束对话" if self.action == "live" else "实时对话")
+        self.commit_speech.setVisible(self.action == "live")
+        self.interrupt.setEnabled(connected or self.action in ("chat", "live", "read"))
+        self.connect_channel.setEnabled(connected or (channel and self.action != "deliver"))
+        self.connect_channel.setText("断开连接" if connected else "连接")
+        self.post.setEnabled(channel and question and not self._posting and
+                             ((not connected and not busy and not pending) or (connected and self._can_post)))
+        self.post.setVisible(not connected or self._can_post)
+        self.post.setText("发送中…" if self._posting else ("发送到默认文字频道" if connected else "发送输入框文字到渠道"))
+        self.chat_hint.setText(self._state or (f"{self.agent.currentText()} · " +
+                               (self.tts.currentText() if voice else "仅文字回复") if agent else "请在设置中选择对话引擎"))
+        if self._outbox:
+            self.chat_hint.setText(f"{self.chat_hint.text()} · {len(self._outbox)} 条排队中")
+        self.channel_hint.setText(self._channel_state or (self.channel.currentText() if channel else "连接渠道后可在其他应用中对话"))
+        self.channel_messages.setVisible(connected or bool(self.channel_messages.toPlainText()))
+        for key, widgets in self._picker_widgets.items():
+            picker = getattr(self, key)
+            editable = not busy and not pending and not (connected and key == "channel")
+            picker.setEnabled(editable)
+            for button in widgets:
+                button.setEnabled(editable and bool(picker.currentData()))
+        self.agent_choices.setEnabled(not busy and not pending)
+        self.direct.setEnabled(not pending)
+        for control in (self.hotkey, self.hold, self.global_stop, self.audio_options, self.voice_control, self.barge):
+            control.setEnabled(not pending and not busy)
+        self.hold.setEnabled(self.hotkey.isChecked() and not busy and not pending)
+        self.hint.setText(self.asr.currentText() if asr else "请在设置中选择识别引擎。")
+        label = self.tts.currentText() if self.tts.currentData() else "语音合成未启用"
+        if self.mute.isChecked():
+            label = "已静音"
+        self.engine_label.setText(label)
+        state = {"read": "正在朗读", "transcribe": "正在转录", "chat": "对话中", "load": "加载中",
+                 "record": "正在转录" if self._capture_ending else "录音中", "unload": "卸载中",
+                 "live": "实时对话", "connect": "渠道连接中", "deliver": "发送中", "reset": "新开对话"}.get(self.action)
+        if pending:
+            state = "录音中" if recording else "正在转录"
+        self.status.setText(self._speech or self._state or state or label)
+        self.pill.setText(state or ("已静音" if self.mute.isChecked() else "就绪"))
+        self.pill.setProperty("tone", "live" if state else ("warn" if self.mute.isChecked() else "ok"))
+        self.pill.style().polish(self.pill)
+        if self.background:
+            self.background.available = voice and not busy and not pending and not self._choosing_model and not self._pending_model
+
+    def _notify(self, message):
+        self.notice.setText(_shorten(message or "", 220))
+        self.notice.setToolTip(message or "")
+        self.notice.setVisible(bool(message))
+        self.notice_timer.start(7000)
+        self._refresh()
+
+    def stop(self):
+        self._advance = False
+        if self.background:
+            self.background.clear()
+        if self.service.bridge is not None and not self.action and not self.dictation.sessions:
+            self.service.bridge_control("interrupt")
+        if self.dictation.sessions:
+            self.dictation.cancel()
+            self._notify("已取消听写")
+        if self.worker is not None:
+            worker, self.worker = self.worker, None
+            self.action = None
+            worker.kill()
+            worker.waitForFinished(1000)
+            worker.deleteLater()
+            self._notify("已停止")
+        else:
+            self.service.stop()
+
+    def raise_panel(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def enable_desktop(self):
+        self.background = Background(self)
+        self._refresh()
+        self._preload()
+        if (self.auto_connect_discord.isChecked() and self.channel.currentData() == "discord"
+                and self.service.bridge is None):
+            try:
+                self._request("connect")
+            except Exception as error:
+                self._channel_state = ""
+                self._bridge_discord = None
+                self._notify(f"Discord 自动连接失败，请检查渠道配置后重试。{error}")
+
+    def shutdown(self):
+        if self._closed:
+            return
+        self._closed = True
+        for window in list(self._addon_windows.values()):
+            window.terminate()
+            if not window.waitForFinished(1000):
+                window.kill()
+                window.waitForFinished(1000)
+        if self.background:
+            self.background.close()
+        self.dictation.close()
+        if self.worker:
+            self.stop()
+        self.service.close()
+        self.volume.timer.stop()
+        self.rate.timer.stop()
+        self._store({"volume": self.volume.slider.value(), "speed": self.rate.slider.value()}, failure=None)
+
+    def closeEvent(self, event):
+        if not self._closed and self.background and self.background.tray.isVisible():
+            event.ignore()
+            self.hide()
+        else:
+            self.shutdown()
+            super().closeEvent(event)
+
+
+def main():
+    from .win_process import SingleInstance
+
+    with SingleInstance.for_profile(configuration.profile_name()) as instance:
+        if not instance.primary and instance.raise_event_present:
+            instance.request_raise()
+            return 0
+        app = QApplication(sys.argv)
+        apply_app_theme(app)
+        if not instance.primary:
+            instance.close()
+            QMessageBox.information(None, "Voice", "另一份 Voice 配置正在使用全局快捷键。"
+                                    "请从系统托盘退出那一份 Voice，再打开此版本。")
+            return 0
+        from .control import WriterBusy, panel_controller
+        settings = configuration.user_settings()
+        try:
+            with panel_controller(settings) as host:
+                return _show_panel(app, instance, settings, host)
+        except WriterBusy as error:
+            QMessageBox.information(None, "Voice", str(error))
+            return 0
+
+
+def _show_panel(app, instance, settings, host):
+    panel = VoicePanel(settings)
+    if host is not None:
+        host.panel = panel
+    if host is None or not host.available:
+        panel._notify("实时设置接口暂不可用。仍可在面板中操作，或退出后使用 VoiceCtl。")
+    app.aboutToQuit.connect(panel.shutdown)
+    panel.enable_desktop()
+    pulse = QTimer(panel, interval=200)
+    pulse.timeout.connect(lambda: panel.raise_panel() if instance.take_raise_request() else None)
+    pulse.start()
+    panel.show()
+    try:
+        return app.exec()
+    finally:
+        panel.shutdown()

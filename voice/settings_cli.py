@@ -1,0 +1,190 @@
+"""Inspect and edit the exact local settings used by the Voice desktop application."""
+import argparse
+import json
+import os
+import sqlite3
+from pathlib import Path
+import subprocess
+import sys
+
+from PySide6.QtCore import QCoreApplication
+
+from . import configuration as config
+from . import plugins
+from .control import transact
+from .environment import KEYS, plain_environment
+from .service import interpreter
+
+
+def _parse(text):
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError(f"重复的配置项 {key}。")
+            obj[key] = value
+        return obj
+
+    def invalid(value):
+        raise ValueError(f"无效的 JSON 数值 {value}。")
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=invalid)
+
+
+def _inspect(kind, name):
+    result = subprocess.run(
+        [interpreter(), "-B", "-m", "voice.runtime", "--describe", kind, name],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=plain_environment(),
+        creationflags=subprocess.CREATE_NO_WINDOW, timeout=45,
+    )
+    if result.returncode:
+        raise ValueError("读取引擎定义失败，请检查相应插件。")
+    info = _parse(result.stdout)
+    if "error" in info:
+        raise ValueError(info["error"])
+    return info
+
+
+class _VoiceParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(f"{self.prog} {message}。请用 {self.prog} --help 查看示例。")
+
+
+def _parser():
+    parser = _VoiceParser(prog="VoiceCtl", description="读取和管理本机 Voice 设置，输出 UTF-8 JSON。")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list", help="列出全部设置组和已选引擎")
+    commands.add_parser("devices", help="枚举本机音频设备，不开麦或播放")
+    commands.add_parser("status", help="查看面板和会话，返回当前设置版本")
+    commands.add_parser("schema", help="查询可用参数、类型、默认值和范围").add_argument("group")
+    get = commands.add_parser("get", help="读取指定设置组或选中的字段")
+    get.add_argument("group")
+    get.add_argument("fields", nargs="*")
+    edit = commands.add_parser("set", help="修改一组，例如 set tts.breeze temperature=0.8 top_k=48")
+    edit.add_argument("group")
+    edit.add_argument("assignments", nargs="+", metavar="KEY=VALUE")
+    patch = commands.add_parser("apply", help="从 UTF-8 JSON 文件或标准输入 - 批量修改")
+    patch.add_argument("file", nargs="?", default="-")
+    undo = commands.add_parser("undo", help="恢复一次更改，保留无关设置")
+    undo.add_argument("undo_id")
+    for cmd in (edit, patch, undo):
+        cmd.add_argument("--dry-run", action="store_true", help="只检查，不写入")
+        cmd.add_argument("--if-revision", help="仅当上次读取的版本仍是当前版本时写入")
+    live = commands.add_parser("session", help="调整正在运行的桌面或频道会话")
+    live.add_argument("session", choices=["desktop", "channel"])
+    live.add_argument("assignment", metavar="KEY=VALUE")
+    live.add_argument("--scope", help="status 返回的会话版本标识")
+    from .addons import commands_for_addons
+    commands_for_addons(commands)
+    from .onboarding import add_commands
+    add_commands(commands)
+    return parser
+
+
+def _assignment(pair, kind):
+    key, sep, value = pair.partition("=")
+    if not sep or not key:
+        raise ValueError("请使用 key=value 格式。")
+    if kind in ("int", "float", "bool", "projects", "snippets") or kind == "device" and value.startswith("{"):
+        value = _parse(value)
+    return key, value
+
+
+def _token(status, state):
+    return f"{status['instance']}.{state['id']}.{state['scope']['revision']}"
+
+
+def execute(settings, args):
+    schemas = {}
+
+    def describe(kind, name):
+        key = f"{kind}.{name}"
+        if name in plugins.BUILTINS.get(kind, {}) and key != "tts.windows":
+            return plugins.describe(kind, name)
+        if key not in schemas:
+            schemas[key] = _inspect(kind, name)["fields"]
+        return schemas[key]
+
+    action = args.action
+    if action in ("plugins", "extension"):
+        from .addons import execute_addon
+        return execute_addon(settings, args, _parse)
+    if action in ("setup", "verify", "catalog", "detect"):
+        from .onboarding import run
+        return run(settings, args, describe=describe, schemas=schemas, parse=_parse, assignment=_assignment)
+    if action == "devices":
+        return _inspect("devices", "audio")
+    if action == "schema":
+        return dict(group=args.group, fields=config.schema(args.group, describe))
+    if action == "list":
+        return transact(settings, dict(action="list"))
+    if action == "get":
+        config.schema(args.group, describe)
+        return transact(settings, dict(action="get", group=args.group, fields=args.fields, schemas=schemas))
+    if action in ("status", "session"):
+        status = transact(settings, dict(action="status"))
+        for state in status["sessions"].values():
+            state["token"] = _token(status, state)
+        if action == "status":
+            return status
+        state = status["sessions"].get(args.session)
+        if not state:
+            raise ValueError("当前没有这个会话，请用 status 核对。")
+        if args.scope and args.scope != _token(status, state):
+            raise ValueError("会话已更换，请再次查询状态。")
+        field = args.assignment.partition("=")[0]
+        key, value = _assignment(args.assignment, "bool" if field in ("barge", "outdoor_enabled") else "string")
+        return transact(settings, dict(action="session", session=args.session, field=key,
+                                       value=value, scope=state["scope"], id=state["id"], instance=status["instance"]))
+    request = dict(action="apply", expected=args.if_revision, dry_run=args.dry_run)
+    if action == "undo":
+        request.update(action="undo", undo_id=args.undo_id)
+    else:
+        if action == "apply":
+            data = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
+            patch = _parse(data.decode("utf-8-sig"))
+        else:
+            specs = config.schema(args.group, describe)
+            changes = {}
+            for item in args.assignments:
+                name = item.partition("=")[0]
+                spec = specs.get(name, {})
+                key, value = _assignment(item, spec.get("type"))
+                if key in changes:
+                    raise ValueError(f"重复的配置项 {key}。")
+                if spec.get("type") == "choice" and all(v != value for _, v in spec["choices"]):
+                    try:
+                        value = _parse(value)
+                    except ValueError:
+                        pass
+                changes[key] = value
+            patch = {args.group: changes}
+        if not isinstance(patch, dict):
+            raise ValueError("请提供按设置组组织的 JSON 对象。")
+        for group in patch:
+            config.schema(group, describe)
+        request.update(patch=patch, schemas=schemas)
+    return transact(settings, request)
+
+
+def main(argv=None, *, settings=None):
+    for key in KEYS:
+        os.environ.pop(key, None)
+    app = QCoreApplication.instance() or QCoreApplication(["VoiceCtl"])
+    try:
+        args = _parser().parse_args(argv)
+        result = execute(settings if settings is not None else config.user_settings(), args)
+        response = dict(ok=True, **result)
+        output = json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf8")
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError, OverflowError, sqlite3.Error,
+            ImportError, subprocess.SubprocessError) as error:
+        response = dict(ok=False, error=str(error) or type(error).__name__)
+        output = json.dumps(response, ensure_ascii=False).encode("utf8", "replace")
+    sys.stdout.buffer.write(output + b"\n")
+    sys.stdout.buffer.flush()
+    del app
+    return 0 if response["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

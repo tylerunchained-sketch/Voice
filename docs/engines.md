@@ -1,0 +1,60 @@
+# 语音引擎和设备
+
+## 已有模型
+
+在「设置」选择引擎，打开「配置 → 从模型目录自动填写」。选择安装目录或已解压的模型目录。可识别 Breeze、Omni、Qwen3-ASR、VITS 和转导器。遇到多份权重可逐项选择。模型路径会先填入窗口，保存前可取消。参考音色需要自行指定。Breeze 的「音色」页用于参考音频和逐字稿，「调音」页用于采样参数，端口在「服务」页。
+
+## 本地听写
+
+最短路径是「控制 → 设置本地听写」。有解压目录就直接选目录。只有点击「下载并启用」时才从 GitHub 获取公开模型。默认保存到当前用户的 `%LOCALAPPDATA%\VoiceFramework\Models`，可以在下载前换目录。安装过程约需 2 GB 空间，完成后可离线运行。
+
+也可以让 Agent 运行 `VoiceCtl.exe setup qwen3-asr --download`。命令会在成功识别测试音频后保存设置。`VoiceCtl.exe setup auto --from "E:\Models\Speech"` 可以从指定目录识别现有模型。查看更多[接入和撤销方法](settings.md)。
+
+也可以在其他设备下载 [sherpa-onnx 的 Qwen3-ASR 0.6B INT8 压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)，复制到目标电脑，选择「导入压缩包」。此入口核对指定版本的长度和 SHA-256。不同版本或自己转换的模型请选「选择已解压的模型目录」。
+
+| 核对项 | 值 |
+| --- | --- |
+| 归档字节数 | `878702423` |
+| SHA-256 | `393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96` |
+| 推理文件 | `conv_frontend.onnx`、`encoder.int8.onnx`、`decoder.int8.onnx` |
+| tokenizer 子目录 | `vocab.json`、`merges.txt`、`tokenizer_config.json` |
+
+上游提供[导出和文件结构说明](https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/export.html)与[原模型说明](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)。快速设置使用 CPU，成功加载后再保存选择。已存在同名目录时可直接选它，或把新模型放在其他目录。取消、校验失败或模型加载失败不会替换之前的设置。停用识别时仍然可以朗读。
+
+「设置 → 语音识别 → 配置」还能自选前端、编码器、解码器、线程数和热词。使用完整版 ONNX 时可选 `encoder.onnx` 与 `decoder.onnx`。设备提供方需与实际安装的推理运行库匹配。若使用 [ONNX 编码器与 GGUF 解码器](https://github.com/HaujetZhao/Qwen3-ASR-GGUF)，可以在「GGUF」设置中指定已有的 Python 解释器，由 Voice 直接运行混合推理组件。解释器需能导入 `qwen_asr_gguf.inference` 及对应推理依赖，也可以用当前环境。无需启动 CapsWriter 客户端。此兼容接口沿用 `ASREngineConfig` 与 `QwenASREngine`，未随包分发第三方混合推理库。只有 GGUF 文件时不能代替 ONNX 编码器。
+
+## 右 Alt、长录音和文件
+
+- 在「设置」里可以关闭右 Alt，或改为「按住说话」。默认单击切换，键盘自动重复不会重复开关。启用后右 Alt 由听写使用，左 Alt 仍可正常使用。如果已有其他听写软件，请让同一时刻只有一个软件处理右 Alt。
+- 普通窗口默认使用 Windows Unicode 输入，保留剪贴板。对只接收粘贴的编辑器，可在「听写文字和输入方式」选择 Ctrl+V，或每行填一个进程名。临时粘贴使用 [Windows 剪贴板历史排除标记](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats)。如果剪贴板中有文件或富文本则使用直接输入。粘贴过程中若复制了新内容，以新内容为准。第三方剪贴板工具可能另有记录。
+- 面板录音和 WAV 文件只返回转录。内置识别器接收单声道或双声道 16 位 PCM WAV。分段接口使用 16 kHz 单声道 PCM，长段会优先在安静处切分。支持上下文的引擎能收到前一段的提示。识别中断时可以复制已经完成的前段。
+- 在「设置 → 设备、断句和称呼」里从列表选择麦克风和扬声器，或手填设备名。选择「系统默认」可跟随 Windows。同名设备会附编号，拔插后若编号对应的设备变了，请重新选择。若设备不接受 16 kHz 单声道，Voice 会尝试按设备默认采样率打开，必要时接收立体声，然后连续转换。Windows 隐私设置需要允许桌面应用访问麦克风。
+- 可分别开启「启动时加载语音识别」「启动时加载语音合成」。需要手动预热时也可以点「加载」。「卸载」释放当前桌面使用的模型。若已连接的渠道仍在使用同一模型，最后一个使用方断开时才会释放。不会删除磁盘上的模型。
+
+## 另两种识别方式
+
+**Qwen3-Omni-30B** 支持音频和分段 JSON 返回，可识别语气和停顿。识别器产生的语气元数据只用于对话理解。听写、复制、重试、T3 正文和可见的 Discord 转录按正文处理，保留用户实际输入的括号。已有兼容的本机服务时，只填本机端口，默认 28090，程序路径留空。服务需提供 `/health` 和支持 `input_audio`、`response_format=json_schema` 的 `/v1/chat/completions`。如果要由 Voice 管理服务，选择兼容的 `llama-server.exe`、GGUF 模型和音频投影文件，再根据显存调整 GPU 层数和放在 CPU 上的 MoE 层数。不同构建的音频支持及命令参数可能不同，详见[适配器](../voice/local_asr.py)。Voice 自己处理右 Alt 与录音。
+
+**CapsWriter** 是已有识别服务的兼容选项。可指定 WebSocket 端口，默认 6016。程序留空表示连接已启动的服务，也可选择服务端程序。只需服务端，不要另开处理右 Alt 的客户端。Voice 不会关闭由其他程序启动的服务。
+
+## 朗读和试听
+
+Windows 系统语音使用本机 SAPI 音色。如果中文或英文发音不合适，请在「设置 → 语音合成 → 配置」切换支持该语言的音色。试听文字可以改。点「试听并保存」会先播放，只有播放完成才保存新选项。单击「保存」则直接保存。音量即时生效，语速变化会影响后续生成的声音。
+
+Breeze TTS 2 需要独立的[推理程序](https://github.com/HoppouAI/Breeze-TTS-2.cpp/releases/tag/v0.1.7)、适配权重和有权使用的参考声音。按下列步骤配置。
+
+1. 选择程序和模型文件，或选一个含 `runtime/breeze-tts-2-v0.1.7-windows-x64-vulkan/breeze-server.exe` 及 `models/breeze-tts-2-q8_0.gguf` 的安装目录。
+2. 想用已有服务时勾选「连接已有本机服务」。HTTP 端口默认 28088。WebSocket 填 0 会选择 HTTP 端口加一，填 −1 使用 HTTP 流。不要让两个程序管理同一端口。
+3. 选择参考 WAV 并填入和录音完全对应的文字。可调整随机种子、温度、CFG、Top K 和 Top P。试听通过后保存。参考声音会交给本机 Breeze 服务注册并缓存。由 Voice 启动时，声音缓存和服务日志位于 `%LOCALAPPDATA%\VoiceFramework\Breeze`。使用独立的 `Voice.profile` 时存入下面的 `Voice-配置名` 目录。
+4. 切换不同参考音频后重新试听。停止只取消当前播放。卸载会释放由 Voice 启动的服务。
+
+[Breeze 模型许可](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/main/LICENSE)对研究、非商业用途及商业授权有单独约定。Voice 的 MIT 许可不覆盖这些权重。请在使用前自行核对适用许可和参考音频授权。
+
+## 实时对话的断句
+
+「设备、断句和称呼」中可指定输入、输出设备。留空使用系统默认。没有辅助模型时按声音能量判断起止。嘈杂环境可调整阈值或启用户外模式。可选模型均在 CPU 运行。
+
+- [Silero VAD](https://k2-fsa.github.io/sherpa/onnx/vad/silero-vad.html) 用于判断是否有人声，选择兼容 16 kHz 输入的 `silero_vad.onnx`。
+- [中英文流式 Paraformer](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-paraformer/paraformer-models.html) 用于预识别、判断句意是否说完和区分插话与附和。选择含 `tokens.txt`、`encoder.onnx` 及 `decoder.onnx` 的目录，也支持对应的 INT8 文件。最终转录仍由选定的识别引擎完成。
+
+戴耳机可减少播报被麦克风重复收录。要暂时保留输入和文字回复，点「静音」。要在朗读中结束当前回复，点「打断」。

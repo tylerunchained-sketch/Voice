@@ -1,0 +1,218 @@
+"""Local Qwen3-ASR. Run inference in the Voice worker, without a dictation client or server."""
+import asyncio
+import base64
+from contextlib import AsyncExitStack
+from pathlib import Path
+import re
+
+from . import qwen_hybrid
+from .audio import floats, read_wav
+from .asr_chunks import format_segments, split_pcm_chunks
+
+
+class QwenRecognizer:
+    def __init__(self):
+        self.configure({})
+
+    @property
+    def model(self):
+        return self.engine.child if isinstance(self.engine, _Isolated) else self.engine.model
+
+    @property
+    def options(self):
+        return self.engine.options
+
+    @property
+    def gguf(self):
+        return self.options.get("backend") == "gguf"
+
+    @staticmethod
+    def fields():
+        return [
+            dict(key="model", section="模型", type="directory", label="Qwen3-ASR 模型目录"),
+            dict(key="backend", type="choice", label="推理方式", default="onnx",
+                 choices=[("Sherpa ONNX", "onnx"), ("ONNX 编码器 + GGUF 解码器", "gguf")]),
+            dict(key="provider", label="编码器设备", default="cpu"),
+            dict(key="threads", type="int", label="CPU 线程数", min=1, max=256, default=4),
+            dict(key="vocabulary", type="text", label="术语及热词"),
+            dict(key="language", section="GGUF", label="GGUF 语言（留空自动识别）"),
+            dict(key="gpu", type="bool", label="GGUF 解码器使用 GPU", default=True),
+            dict(key="gguf_python", type="file", label="GGUF 独立环境的 python.exe（可选）",
+                 hint="留空时使用 Voice 自带的 Python。独立环境需安装 qwen_asr_gguf 及相应推理库。"),
+            dict(key="temperature", type="float", label="GGUF 解码温度", min=0, max=5, default=0.4),
+            dict(key="gguf_timeout", type="int", label="独立 GGUF 单段推理超时（秒，0 自动）",
+                 hint="自动模式按分段时长留出慢速推理时间。超时会回收卡住的进程，下一次识别会重新加载。",
+                 min=0, max=2147483647, default=0),
+            dict(key="n_ctx", type="int", label="GGUF 上下文长度", min=1, max=2147483647, default=2048),
+            dict(key="chunk_size", type="float", label="GGUF 每段最长秒数", min=0.01, max=2147483647, default=40),
+            dict(key="memory_num", type="int", label="GGUF 分段记忆数", min=0, max=2147483647, default=1),
+            dict(key="dml_pad_to", type="int", label="DirectML 填充秒数", min=0, max=2147483647, default=40),
+            dict(key="frontend", section="自选文件", type="file", label="自选前端 ONNX"),
+            dict(key="encoder", type="file", label="自选编码器 ONNX"),
+            dict(key="decoder", type="file", label="自选解码器 ONNX 或 GGUF"),
+        ]
+
+    def configure(self, options):
+        # Keep the synchronous SDK for local recognition. Bind the async
+        # lifecycle directly when a different Python ABI is needed.
+        previous = getattr(self, "engine", None)
+        if isinstance(previous, _Isolated) and previous.child is not None:
+            raise RuntimeError("请先关闭正在运行的 GGUF 引擎。")
+        if isinstance(previous, _Native):
+            previous.close()
+        options = dict(options)
+        for key in ("model", "frontend", "encoder", "decoder", "gguf_python", "provider", "language"):
+            if isinstance(options.get(key), str):
+                options[key] = options[key].strip()
+        engine = (_Isolated(options) if options.get("backend") == "gguf" and options.get("gguf_python")
+                  else _Native(options))
+        self.engine = engine
+        self.start = engine.start
+        self.transcribe, self.transcribe_chunk = engine.transcribe, engine.transcribe_chunk
+
+    def close(self):
+        # A cleanup callback may have been captured before configure().
+        return self.engine.close()
+
+
+class _Native:
+    def __init__(self, options):
+        self.options = options
+        self.model = None
+
+    def start(self):
+        if self.model is not None:
+            return
+        opts = self.options
+        if not opts.get("model") or not Path(opts["model"]).is_dir():
+            raise ValueError("请先选择解压后的 Qwen3-ASR 模型目录")
+        root = Path(opts["model"]).resolve()
+        self.gguf = opts.get("backend") == "gguf"
+
+        def find(key, *names):
+            if opts.get(key):
+                choices = [Path(opts[key])]
+            else:
+                choices = [root / name for name in names]
+            for path in choices:
+                if path.is_file():
+                    return str(path.resolve())
+            raise FileNotFoundError(f"模型目录中缺少 {names[0]}，也可以单独选择对应文件")
+
+        provider = opts.get("provider") or "cpu"
+        if self.gguf:
+            self.model = qwen_hybrid.load(qwen_hybrid.configuration(opts))
+        else:
+            frontend = find("frontend", "conv_frontend.onnx", "conv_frontend.int8.onnx")
+            encoder = find("encoder", "encoder.int8.onnx", "encoder.onnx")
+            decoder = find("decoder", "decoder.int8.onnx", "decoder.onnx")
+            tokenizer = root / "tokenizer"
+            for name in ("vocab.json", "merges.txt", "tokenizer_config.json"):
+                if not (tokenizer / name).is_file():
+                    raise FileNotFoundError(f"缺少 tokenizer/{name}")
+            from sherpa_onnx import OfflineRecognizer
+
+            self.model = OfflineRecognizer.from_qwen3_asr(
+                conv_frontend=frontend, encoder=encoder, decoder=decoder, tokenizer=str(tokenizer),
+                num_threads=int(opts.get("threads", 4)), provider=provider.lower(),
+                max_total_len=1024, max_new_tokens=512, hotwords=opts.get("vocabulary", ""),
+            )
+
+    def transcribe_chunk(self, pcm: bytes, context: str):
+        self.start()
+        audio = floats(pcm)
+        if self.gguf:
+            text = qwen_hybrid.recognize(self.model, audio, self.options)
+            return [("", text)] if text else []
+        else:
+            stream = self.model.create_stream()
+            stream.accept_waveform(16000, audio)
+            self.model.decode_stream(stream)
+            result = stream.result
+        text = re.sub(r"^(?:language\s+[^<]+)?<asr_text>", "", result.text.strip()).strip()
+        return [("", text)] if text else []
+
+    def transcribe(self, wav):
+        return format_segments([s for chunk in split_pcm_chunks(read_wav(wav), sample_width=2)
+                                for s in self.transcribe_chunk(chunk, "")])
+
+    def close(self):
+        if self.model is not None and self.gguf:
+            self.model.shutdown()
+        self.model = None
+
+
+class _Isolated:
+    """All engine calls are serialized by the ASR bank. Never reuse a cancelled pipe."""
+
+    def __init__(self, options):
+        self.options = options
+        self.child = None
+        self._stack = AsyncExitStack()
+
+    async def _request(self, message):
+        from .agents import read_message, write_message
+
+        try:
+            await write_message(self.child, message)
+            response = await read_message(self.child)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError("GGUF 推理进程已退出，请检查 Python、模型和推理依赖。") from error
+        if "error" in response:
+            raise RuntimeError("GGUF 推理失败。" + str(response["error"]))
+        return response
+
+    async def start(self):
+        from .agents import pipe_process
+
+        if self.child and self.child.returncode is None:
+            return
+        await self.close()
+        config = qwen_hybrid.configuration(self.options)
+        python = Path(self.options["gguf_python"]).resolve()
+        if not python.is_file():
+            raise FileNotFoundError("找不到 GGUF 推理环境的 python.exe")
+        command = [str(python), "-B", "-I", "-X", "utf8", "-u", str(Path(qwen_hybrid.__file__).resolve())]
+        options = {k: self.options[k] for k in ("vocabulary", "language", "temperature", "chunk_size", "memory_num")
+                   if k in self.options}
+        try:
+            async with asyncio.timeout(180):
+                self.child = await self._stack.enter_async_context(pipe_process(command, python.parent))
+                if (await self._request(dict(config=config, options=options))).get("ready") is not True:
+                    raise RuntimeError("GGUF 推理进程初始化失败")
+        except TimeoutError as error:
+            await self.close()
+            raise RuntimeError("GGUF 推理进程启动超时，请检查模型和运行环境后重试。") from error
+        except BaseException:
+            await self.close()
+            raise
+
+    def _timeout(self, pcm):
+        return self.options.get("gguf_timeout") or max(90.0, len(pcm) / 32000 * 4 + 60)
+
+    async def transcribe_chunk(self, pcm, context):
+        await self.start()
+        try:
+            try:
+                async with asyncio.timeout(self._timeout(pcm)):
+                    response = await self._request(dict(pcm=base64.b64encode(pcm).decode("ascii")))
+            except TimeoutError as error:
+                raise RuntimeError("GGUF 单段识别超时，已停止本次推理。可调整超时秒数后重试。") from error
+            text = response.get("text")
+            if not isinstance(text, str):
+                raise RuntimeError("GGUF 未返回转录文字")
+            return [("", text)] if text else []
+        except BaseException:
+            await self.close()
+            raise
+
+    async def transcribe(self, wav):
+        segments = []
+        data = await asyncio.to_thread(read_wav, wav)
+        for chunk in split_pcm_chunks(data, sample_width=2):
+            segments.extend(await self.transcribe_chunk(chunk, ""))
+        return format_segments(segments)
+
+    async def close(self):
+        self.child = None
+        await self._stack.aclose()

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-demo-plugins"
+version = "0.1.0"
+description = "Offline Zipformer ASR, Piper TTS, streaming text counter and in-memory Voice channel"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26", "sherpa-onnx>=2.0.4,<3"]
+
+[project.entry-points."voice.v1.asr"]
+demo-zipformer = "voice_demo:Zipformer"
+
+[project.entry-points."voice.v1.tts"]
+demo-piper = "voice_demo:Piper"
+
+[project.entry-points."voice.v1.agent"]
+demo-count = "voice_demo:CounterAgent"
+
+[project.entry-points."voice.v1.channel"]
+demo-loopback = "voice_demo:Loopback"
+
+[tool.setuptools]
+py-modules = ["voice_demo"]
