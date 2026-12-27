@@ -77,6 +77,7 @@ class Conversation:
                 if provider in ("codex", "agy", "claude", "custom") and isinstance(saved, dict):
                     self._presets["desktop", provider] = dict(saved)
         self.speech = Speech(self.bank, None, lambda: self.runtime.speed)
+        self.speech.set_skill(request.get("tts", {}).get("name"), request.get("tts_skill"))
         self.profiles = {"desktop": ProfileConfig("desktop", "")}
         self.agents = {"desktop": self.bank}
         self.needs_voice = request["action"] == "live"
@@ -531,7 +532,7 @@ class Conversation:
         self.emit("notice", text="语音合成卸载未确认，已暂停播报。请点击加载后重试。")
         self._announce()
 
-    async def set_channel_tts(self, spec, *, engine=None):
+    async def set_channel_tts(self, spec, *, engine=None, skill=None):
         """An explicit panel unload lasts until Load, independently of mute."""
         if spec is None:
             self.tts_unloaded = True
@@ -541,6 +542,7 @@ class Conversation:
                 raise RuntimeError("频道连接已变化，请重试语音合成操作。")
             if (spec is not None and not self.tts_unloaded and self.request.get("tts") == spec
                     and self.tts is not None and (engine is None or self.tts is engine)):
+                self.speech.set_skill(spec["name"], skill)
                 return  # Loading the current selection must not cut off a reply.
             if spec is None or self.tts is not None or "tts" in self.bank.slots:
                 self.tts_unloaded = True
@@ -558,6 +560,7 @@ class Conversation:
                     raise
             if spec is not None:
                 self.request["tts"] = spec
+                self.speech.set_skill(spec["name"], skill)
                 self.speech.breeze_options = None
                 self.tts_unloaded = False
                 try:

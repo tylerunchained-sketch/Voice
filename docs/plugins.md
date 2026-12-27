@@ -117,7 +117,9 @@ Voice 按真实对话会话身份（频道、陪伴会话标识与对话引擎�
 
 ## 语音合成
 
-- **完整 WAV**。`synthesize(text, *, volume, rate)` 接收纯文本，音量范围 0–100，相对语速 −10 至 10，返回完整的 16 位单声道或双声道 PCM WAV 字节。实时播放路径按分句请求原速、标准音量，再由主程序统一转换采样率、调整速度和播放音量。
+要给尚未适配的 TTS 制作可离线安装的独立 wheel，请先看[从官方接口制作独立 TTS 插件](tts-plugin.md)。便携版的 `VoiceCtl.exe tts-plugin` 可以直接生成本机 HTTP 适配器，也可以打入你编写的 SDK 适配器。它会同步生成 `tts_protocol()`、`SKILL.md` 和 `compact_prompt`。[Kokoro 基础朗读映射](tts-kokoro.json)可直接用于 check 和 build。安装后用 `setup 组名 --verify-only --expression "带注释的短句"` 比较可见文字与朗读内容。
+
+- **完整 WAV**。`synthesize(text, *, volume, rate)` 接收纯文本，音量范围 0–100，相对语速 −10 至 10，返回完整的 16 位单声道或双声道 PCM WAV 字节。实时播放路径按分句请求原速、标准音量，再由主程序统一转换采样率、调整速度和播放音量。这个接口无法接收独立的语气参数。声明预设或自由语气时，请实现 `stream_pcm` 或 `stream_turn`，否则插件检查和带语气的试读会报错。
 - **逐包 PCM**。`stream_pcm(piece)` 对每个 `SpeechPiece` 逐包产出 24 kHz 单声道有符号 16 位小端 PCM `bytes`。每包字节数必须是偶数，每个分句要有音频。`piece.text` 是要朗读的文字。网络分包和分句彼此独立，避免在每包末尾加停顿。
 - **整回合流**。`stream_turn(turn, first, rest, *, direction=None)` 先处理 `first`，随后用 `async for` 读取 `rest`。按每句 `SPEAKING`、一个或多个 `PCM`、`PIECE_DONE` 的顺序产出 `StreamEvent`，整轮以一次 `TTS_DONE` 结束。使用 `StreamEvent.for_turn(turn, EventKind.SPEAKING, piece=piece)` 等方法保留主程序传来的回合与播放编号。PCM 格式同上。需要主动停止底层请求时实现 `cancel_and_retire(gen_id)`，按收到的播放编号取消，返回是否已处理。
 
@@ -143,7 +145,30 @@ async def stream_pcm(self, piece):
   - `max_direction_chars`（可选，默认 `160`）、`max_tone_sentences`（可选，默认 `2`）、`compact_prompt`（可选，供无工具会话使用的精简提示）。
 - `tts_skill()`：同步返回随包附带的 `SKILL.md` 路径（`Path`）或 UTF-8 Markdown 字符串（上限 64 KiB），或返回 `None`。未显式实现 `tts_skill()` 的第三方插件包，若在模块同级目录提供 `SKILL.md`，Voice 也会自动发现。
 
-在陪伴扩展等具备工具调用能力的会话中，Voice 只在系统上下文注入 1–2 行当前启用引擎的极简索引和内容哈希版本，由模型按需通过 `recall_context(topic='语音：{"action":"skill"}')` 读取完整原生 Skill 并按 `known` 去重；切换 TTS 引擎后索引与版本自动刷新。参见 [Ming 插件接入](engines.md#可选的-ming-30-tts-tiny)和 [Ming Skill 与协议示例](tts-skills/ming-tiny-SKILL.md)。`tools/check_plugin.py tts <名称>` 会一并校验 `tts_protocol()` 与 `tts_skill()`。
+### 给自己的 TTS 配一份 Skill
+
+**协议告诉 Voice 能传什么，Skill 告诉 Agent 什么时候用、怎么写。** 语音模型、插件和表达规则可以分别提供。用户可在「设置 → 语音合成 → 表达规则（TTS Skill）」[导入或恢复规则](settings.md#表达规则tts-skill)。自定义内容只覆盖当前配置中该引擎的表达指引，不会修改协议，也不会从模型权重猜测标签。
+
+**先查现有插件。** 在便携版目录运行 `.\VoiceCtl.exe tts-skill`。如果已经返回 `skill`，直接用这份说明。如果插件只有协议，先看 `protocol` 和 `fallback`。纯文本朗读无需额外文件。
+
+**如果你维护插件，或想让 Agent 帮你适配**，可以把下面这段话连同引擎的官方文档和插件源码交给它。
+
+> 请按这个引擎当前版本和模式的文档，检查插件能否把语气指令传给模型、原生标签能否发声。把已支持的能力写入 `tts_protocol()`，为对话模型写一份中文 `SKILL.md` 和一段 `compact_prompt`。写清何时用自然文本、每个标签的准确拼写和位置、语气作用几句、哪些模式会忽略指令。每种能力给一个最短例子。没有依据的功能请留空。把规则打进插件，检查安装后的查询结果，给我一组能对比试听的句子。
+
+1. **核对传参。** `stream_pcm(piece)` 或 `stream_turn(...)` 需要把 `piece.direction` 交给模型对应的风格参数，并正确处理 `piece.text` 中的原生标签。只实现 `synthesize(text, *, volume, rate)` 的插件收不到单独的方向参数。只增加 Markdown 不会让模型多出一种能力。
+2. **随插件分发。** 对第三方插件，若没有实现 `tts_skill()`，把文件放在定义引擎类的 Python 模块旁，或该目录的 `skills/引擎入口名/SKILL.md`。把它列入打包工具的资源清单并检查 wheel 里确实有该文件。若已实现 `tts_skill()`，以返回值为准，返回 `None` 会跳过自动发现。可参考 [Ming 的完整示例](tts-skills/ming-tiny-SKILL.md)。
+3. **验证安装结果。** 在便携版中安装可信的新版插件，完全退出并重开 Voice。把下面的 `my-tts` 替换成真实入口名。核对协议与正文，再用相同音色和句子分别试听普通文本、单个语气指令、单个副语言标签。检查可见回复是否干净，下一句能否恢复自然读法。
+
+```powershell
+.\runtime\python.exe -B .\tools\check_plugin.py tts my-tts
+.\VoiceCtl.exe tts-skill my-tts
+```
+
+**对话模型如何拿到规则**
+
+- 在 Voice 发起的可播报对话中，普通会话直接附上自定义规则全文和当前协议限制。长文会占用更多上下文，建议写短。未自定义时优先使用插件的 `compact_prompt`，没有这段提示时内联不超过 2,400 个字符的插件 Skill，或按协议生成简短用法。更新标签时记得同步修改精简提示。
+- 陪伴会话在支持动态工具且提供 `recall_context` 时，可收到当前引擎的索引和 Skill 版本，按需调用 `recall_context(topic='语音：{"action":"skill"}')` 取全文。换引擎后按当前版本重新核对。
+- 外部 Agent 独立生成的回复，例如 T3 项目自动朗读，生成时不经过上述提示流程。请让那个 Agent 在生成可朗读的回复前运行 `VoiceCtl.exe tts-skill`，或把相应规则加入它自己的项目指令。只想朗读原文时无需加标签。
 
 ## 对话引擎
 

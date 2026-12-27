@@ -27,10 +27,12 @@ from voice.tts_skill import (
     TTS_SKILL_PREFIX,
     TTSProtocol,
     TTSSkill,
+    custom_skill,
     handle_recall_topic,
     inline_guidance,
     protocol_for,
     skill_for,
+    skill_key,
     tool_guidance,
 )
 from voice.voice_protocol import CONTINUOUS_DELIVERY_CONTEXT, VoiceProtocolParser, plan_chat_pieces
@@ -499,6 +501,35 @@ class PluginContractAndAutoDiscoveryTests(unittest.TestCase):
 
 
 class ControllerDynamicRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_custom_document_overrides_compact_prompt_only_for_its_spoken_engine(self):
+        bank = Engines()
+        self.addAsyncCleanup(bank.close)
+        speech = Speech(bank, FakeMingTTS(), lambda: 1., name="ming-tiny")
+        body = "# 自定义\n" + "一" * 2500 + "结尾也要生效"
+        speech.set_skill("ming-tiny", body)
+        driver = FakeDriver(["答复。"], ["仅文字。"])
+        output = RecordingOutput()
+        sink = PlaybackSink.DISCORD
+        controller = SessionController(asr=lambda _: asyncio.sleep(0, result=""), drivers={"casual": driver},
+                                       tts=speech, output=output,
+                                       text_sink=lambda: sink)
+        self.addAsyncCleanup(controller.close)
+        turn = await controller.submit_text("casual", "你好")
+        await eventually(lambda: any(c[0] == "drain" for c in output.calls))
+        self.assertIn(body, driver.calls[0][2])
+        self.assertNotIn(MING_COMPACT, driver.calls[0][2])
+        await controller.handle_event(StreamEvent.for_turn(turn, EventKind.PLAYBACK_DONE))
+        await eventually(lambda: controller.active_turn is None)
+        sink = PlaybackSink.NONE
+        await controller.submit_text("casual", "不读")
+        await eventually(lambda: len(driver.calls) == 2)
+        self.assertNotIn(body, driver.calls[1][2] or "")
+        speech.engine, speech.engine_name = SystemVoice(), "windows"
+        self.assertIsNone(speech.skill)
+        speech.set_skill("windows", "使用短句")
+        self.assertIn("只用自然文本", inline_guidance(speech.protocol, speech.skill))
+        self.assertFalse(speech.protocol.has_expressive_controls())
+
     async def test_controller_injects_only_active_engine_prompt_and_routes_native_ming(self):
         # 1. Plain engine (no tts_protocol): zero Breeze prompt injected.
         plain_driver = FakeDriver(["普通回复。"])
@@ -650,6 +681,36 @@ class FakePlainTTS(SystemVoice):
 
 @unittest.skipIf(COMPANION_SKIP, COMPANION_SKIP)
 class CompanionDynamicSkillTests(SessionTest):
+    async def test_profile_skill_updates_next_turn_without_changing_inflight_tool_results(self):
+        await self.connect(discord=dict(DISCORD, mode="both", voice=VOICE_CHANNEL))
+        self.transport.voice_enabled = self.transport.voice_active = self.bridge.can_play = True
+        self.bridge.tts = self.bridge.speech.engine = FakeBreezeTTS()
+        self.bridge.speech.engine_name = self.bridge.request["tts"]["name"] = "breeze"
+        seen = []
+
+        async def update(body, name="breeze"):
+            await self.runtime.receive(dict(id=1, action="tts_skill", engine=name, body=body))
+
+        async def step(turn, text, prompt, ctx):
+            if not seen:
+                await update("第二版")
+                await update("无关", "other")
+            seen.append(await ctx.tool("recall_context", {"topic": '语音：{"action":"skill"}'}))
+            return "好。"
+
+        self.step = step
+        await update("第一版")
+        for expected in ("第一版", "第二版"):
+            await self.respond("本轮规则。")
+            await self._finish_audio()
+            self.assertEqual(seen[-1]["skill"], expected)
+            self.assertEqual(seen[-1]["source"], "custom")
+            self.assertIn(seen[-1]["revision"], self.calls[-1][2])
+            self.assertNotIn(expected, self.calls[-1][2])
+        await update(None)
+        self.assertEqual(self.bridge.controller.active_tts_skill(), skill_for(self.bridge.tts, name="breeze",
+                                                                              label="Breeze TTS 2"))
+
     async def _finish_audio(self):
         turn = self.bridge.controller.active_turn
         if turn is None:
@@ -833,6 +894,27 @@ class SkillQueryTests(unittest.TestCase):
 
 
 class VoiceCtlTTSSkillTests(unittest.TestCase):
+    def test_known_is_compared_after_profile_override_including_external_plugins(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = QSettings(str(Path(folder) / "test.ini"), QSettings.Format.IniFormat)
+            settings.setValue("tts", "breeze")
+            _, original = self._run_cli(settings, "tts-skill")
+            for name in ("breeze", "example"):
+                with patch("voice.settings_cli._inspect", return_value=original):
+                    settings.setValue(skill_key(name), json.dumps("一个新规则"))
+                    code, updated = self._run_cli(settings, "tts-skill", name, "--known", original["revision"])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(updated["source"], "custom")
+                    self.assertEqual(updated["skill"], "一个新规则")
+                    self.assertEqual(updated["revision"], custom_skill(name, "一个新规则").revision)
+                    _, unchanged = self._run_cli(settings, "tts-skill", name, "--known", updated["revision"])
+                    self.assertTrue(unchanged["unchanged"])
+                    self.assertNotIn("skill", unchanged)
+                    settings.setValue(skill_key(name), "bad-json")
+                    _, fallback = self._run_cli(settings, "tts-skill", name, "--known", updated["revision"])
+                    self.assertIn("warning", fallback)
+                    self.assertEqual(fallback["skill"], original["skill"])
+
     def _run_cli(self, settings, *argv):
         buf = bytearray()
 

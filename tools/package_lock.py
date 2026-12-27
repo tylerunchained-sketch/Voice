@@ -126,19 +126,19 @@ QT_SOURCES = {
 # Only application modules and documentation listed here enter a portable release.
 # Private local experiments, profiles and auxiliary files stay out of the archive.
 APPLICATION = (
-    "__init__", "__main__", "addons", "afterimage_ui", "agent_protocol", "agents", "asr_chunks", "asr_skill", "attachments", "audio", "audio_frontend",
+    "__init__", "__main__", "addons", "afterimage_ui", "agent_protocol", "agents", "asr_chunks", "asr_skill", "asr_terms", "attachments", "audio", "audio_frontend",
     "background", "barge_evidence", "breeze", "breeze_client", "breeze_protocol", "breeze_ws", "capture", "channel",
     "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings",
     "engines", "environment", "extension_host", "hotkeys", "local_asr", "model_catalog", "model_discovery", "model_guide", "model_source", "model_ui", "models", "onboarding", "onnx_models", "output", "playback", "plugins",
     "preferences", "probe", "qwen_asr", "qwen_hybrid", "runtime", "service", "session_ui", "settings_cli", "speech_pacing", "stretch", "t3_integration",
-    "t3_replies", "text_input", "tts_skill", "voice_protocol", "widgets", "windows", "win_process", "worker",
+    "t3_replies", "text_input", "tts_http", "tts_plugin", "tts_skill", "tts_skill_ui", "voice_protocol", "widgets", "windows", "win_process", "worker",
 )
 SKILLS = ("breeze/SKILL.md", "omni_30b/SKILL.md")
 BRIDGE = ("package.json", "package-lock.json", "audio.cjs", "media.cjs", "bridge.cjs", "text.cjs")
 DOCUMENTATION = ("packaging.md", "plugins.md", "discord.md", "dictation-text.md", "engines.md",
                  "agents.md", "roadmap.md", "release.md", "settings.md", "agent-quickstart.md",
                  "companion.md", "companion-books.md", "companion-memory.md", "companion-solitude.md",
-                 "tts-skills/ming-tiny-SKILL.md")
+                 "tts-skills/ming-tiny-SKILL.md", "tts-plugin.md", "tts-kokoro.json")
 
 # Shipped, never loaded or installed by a clean Voice runtime.
 MING_TINY_FILES = ("__init__.py", "client.py", "protocol.py", "server.py", "SKILL.md")

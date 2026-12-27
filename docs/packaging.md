@@ -30,6 +30,8 @@ Voice.exe 启动时如果没有找到可选 DLL，会在自己的子进程中使
 
 ## 安装和恢复插件
 
+要接入没有现成插件的语音合成引擎，可把具体型号交给 Agent，按[随包指南](tts-plugin.md)使用 `VoiceCtl.exe tts-plugin` 生成普通 wheel。无需另装打包工具。构建自检也会使用[示例映射](tts-kokoro.json)离线生成、安装、读取规则并移除一个纯文本插件。
+
 双击同目录的 Plugins.exe。可以选择含 pyproject.toml 的本地文件夹、已有的 .voiceaddon 或 .whl 文件，或从 PyPI 按包名安装。安装同名发行包会更新插件，也可以指定 `包名==版本`。点「PyPI…」会按包名查找，即使解压目录中有同名文件夹。命令行使用 `install 包名 --index` 指定这一行为。插件需要兼容包内 CPython 3.15 x64 和随附依赖，并按 [插件约定](plugins.md) 注册入口。
 
 安装陪伴扩展时点「插件文件…」，选择下载的 `.voiceaddon`。也可以让 Agent 运行 `.\VoiceCtl.exe plugins list`，根据 `standalone.companion` 核对文件名和摘要，再执行 `.\VoiceCtl.exe plugins install "文件路径.voiceaddon" --offline`。此格式只接受主包清单内的完整文件，始终离线安装。安装器在临时目录准备所有依赖和网页阅读组件，成功后一起切换。首次安装默认关闭，重开 Voice 后在「设置」中配置。

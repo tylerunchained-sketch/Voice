@@ -407,8 +407,13 @@ def companion(target, cache, work, offline):
     return archive, dict(version=version, sha256=sha(archive))
 
 
-def stage(target, cache, work, offline, version):
-    print("Preparing clean runtime and application", flush=True)
+def agent_instructions(docs):
+    """Rebase local document links when moving the quickstart up to the app root."""
+    guide = (docs / "agent-quickstart.md").read_text(encoding="utf-8")
+    return re.sub(r"\]\((?=[\w.-]+\.md(?:[#)]))", "](docs/", guide)
+
+
+def stage_application(target):
     source = PROJECT / "voice"
     package = target / "app/voice"
     package.mkdir(parents=True)
@@ -431,9 +436,14 @@ def stage(target, cache, work, offline, version):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(guide.replace("](../voice/", "](../app/voice/"), encoding="utf-8", newline="\n")
     # End users and their agents need operating instructions, not repository development rules.
-    shutil.copyfile(docs / "agent-quickstart.md", target / "AGENTS.md")
+    (target / "AGENTS.md").write_text(agent_instructions(docs), encoding="utf-8", newline="\n")
     (target / "tools").mkdir()
     shutil.copyfile(TOOLS / "check_plugin.py", target / "tools" / "check_plugin.py")
+
+
+def stage(target, cache, work, offline, version):
+    print("Preparing clean runtime and application", flush=True)
+    stage_application(target)
     fetch_wheels(cache, work, offline, extensions=True)
     wheels = python_runtime(target, cache, offline)
     launchers(target, work, version)
@@ -574,7 +584,7 @@ def check_controller(target, home, addon):
         return data
 
     try:
-        if (target / "AGENTS.md").read_bytes() != (target / "docs/agent-quickstart.md").read_bytes():
+        if (target / "AGENTS.md").read_text(encoding="utf-8") != agent_instructions(target / "docs"):
             raise RuntimeError("Agent instructions were not included")
         first = control("list")
         defaults = {
@@ -623,6 +633,12 @@ def check_controller(target, home, addon):
                 raise RuntimeError(f"Missing or inconsistent {engine} skill")
         package = home / "独立 扩展.voiceaddon"
         shutil.copyfile(addon, package)
+        author = control("guide", "--tts", "kokoro-http")["tts_plugin"]
+        plugin = control("tts-plugin", "build", target / author["example"], "--out", home / "tts wheel")
+        control(*plugin["install"])
+        if control(*plugin["tts_skill"])["protocol"]["direction_mode"] != "none":
+            raise RuntimeError("Generated plain TTS wheel advertised unsupported controls")
+        control(*plugin["remove"])
         control("plugins", "install", package, "--offline")
         if "extension.companion" not in control("list")["groups"]:
             raise RuntimeError("Official extension was not registered")

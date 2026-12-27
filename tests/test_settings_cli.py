@@ -96,6 +96,28 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("undo", result["undo_id"])
 
+    def test_qwen_relisten_is_optional_and_has_selective_undo(self):
+        group = "asr.qwen3_asr"
+        fields = self.call("schema", group)["fields"]
+        self.assertFalse(fields["relisten"]["default"])
+        self.assertEqual(fields["relisten_words"]["default"], "")
+        self.call("set", group, "backend=gguf", "vocabulary=固定提示")
+        before = revision(self.settings)
+        words = "海兰|海蓝 ~~~ 画室\nCloudPad|克劳德派"
+        change = ("set", group, "relisten=true", "relisten_words=" + words)
+        self.call(*change, "--dry-run")
+        self.assertEqual(revision(self.settings), before)
+        with self.assertRaises(ValueError):
+            self.call("set", group, "relisten=true", "relisten_words=|别名")
+        self.assertEqual(revision(self.settings), before)
+        receipt = self.call(*change, "--if-revision", before)
+        self.assertEqual(self.call("get", group, "relisten", "relisten_words")["values"],
+                         {"relisten": True, "relisten_words": words})
+        self.call("set", group, "temperature=0.3")
+        self.call("undo", receipt["undo_id"])
+        self.assertEqual(config.values(self.settings, group),
+                         {"backend": "gguf", "vocabulary": "固定提示", "temperature": 0.3})
+
     def test_undo_one_sampling_parameter_keeps_later_edits_in_the_same_group(self):
         first = self.call("set", "tts.breeze", "temperature=0.65")
         self.call("set", "tts.breeze", "top_k=45")
@@ -316,6 +338,25 @@ class LiveConfigTests(unittest.TestCase):
         self.panel.show_page("settings")
         self.panel.show()
         self.app.processEvents()
+
+    def test_qwen_relisten_form_keeps_words_when_disabled_and_rejects_invalid_lines(self):
+        saved = {"backend": "gguf", "relisten": True, "relisten_words": "海兰|海蓝\nAlpha|阿尔法",
+                 "vocabulary": "普通提示"}
+        dialog = OptionsDialog(self.panel, "asr", "qwen3_asr", saved, schema=config.fields("asr.qwen3_asr"))
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.fields["relisten"].isChecked())
+        dialog.fields["relisten"].setChecked(False)
+        self.assertFalse(dialog.options()["relisten"])
+        self.assertEqual(dialog.options()["relisten_words"], saved["relisten_words"])
+        self.assertEqual(dialog.options()["vocabulary"], "普通提示")
+        dialog.fields["relisten"].setChecked(True)
+        dialog.fields["relisten_words"].setPlainText("|坏数据")
+        dialog.accept()
+        self.assertFalse(dialog.result())
+        self.assertIn("目标词", dialog.hint.text())
+        dialog.fields["relisten_words"].setPlainText(saved["relisten_words"])
+        dialog.accept()
+        self.assertTrue(dialog.result())
 
     def cli(self, *args, data=None, success=True):
         script = ("import sys;from PySide6.QtCore import QSettings;from voice.settings_cli import main;"

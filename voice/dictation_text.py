@@ -23,6 +23,7 @@ _CONVERSIONS = {
 }
 _UNIT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[a-zA-Z]+|\d+")
 _TONE = re.compile(r"([a-zv]+)([1-5])")
+_INITIAL = re.compile(r"^(?:zh|ch|sh|[bpmfdtnlgkhjqxrzcswy])")
 _DEFAULT_THRESHOLD = 0.85
 _DEFAULT_LENGTH = 10
 
@@ -84,8 +85,8 @@ def _rules(value):
     return tuple(result)
 
 
-@lru_cache(maxsize=1)
-def _words(value):
+@lru_cache(maxsize=2)
+def parse_hotwords(value):
     entries = {}
     for number, line in _lines(value):
         terms, _, blocked = line.partition("~~~")
@@ -113,7 +114,7 @@ def validate(options):
     limit = options.get("max_units", _DEFAULT_LENGTH)
     if type(limit) is not int or limit < 0:
         raise ValueError("去标点的长度上限应为非负整数")
-    _words(options.get("hotwords", ""))
+    parse_hotwords(options.get("hotwords", ""))
     _rules(options.get("rules", ""))
 
 
@@ -158,10 +159,10 @@ def _sounds(text):
             yield pos, _Sound(letter, "", "=" + letter)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def _vocabulary(value):
     groups = defaultdict(list)
-    for order, (target, (aliases, blocked)) in enumerate(_words(value).items()):
+    for order, (target, (aliases, blocked)) in enumerate(parse_hotwords(value).items()):
         for alias in aliases:
             word = tuple(sound for _, sound in _sounds(alias))
             marks = frozenset(sound.letter for sound in word if not sound.letter.isalnum())
@@ -169,11 +170,18 @@ def _vocabulary(value):
     return groups
 
 
-def _distance(a, b):
+def _distance(a, b, partial=False):
     # Hundredths of an edit. Exact spelling also covers polyphonic words in a new context.
     if a.letter == b.letter or (a.reading and a.reading == b.reading):
         return 0
     if a.family != b.family:
+        if partial and a.reading and b.reading:
+            # A shared initial or final can suggest a word for an acoustic
+            # check. It is never sufficient for a direct text replacement.
+            x, y = a.reading[:-1], b.reading[:-1]
+            left, right = _INITIAL.match(x), _INITIAL.match(y)
+            if (left and right and left[0] == right[0]) or _INITIAL.sub("", x, 1) == _INITIAL.sub("", y, 1):
+                return 60
         return 100
     return 10 * (a.reading[-1] != b.reading[-1]) + 20 * (a.reading[:-1] != b.reading[:-1])
 
@@ -196,7 +204,7 @@ def _starts(word, positions, size, edits):
     return starts
 
 
-def _matches(word, source, start, budget):
+def _matches(word, source, start, budget, partial=False):
     length = len(word)
     edits = int(budget // 100)
     width = min(len(source) - start, length + edits)
@@ -205,7 +213,7 @@ def _matches(word, source, start, budget):
     if not edits:
         cost = 0
         for offset, wanted in enumerate(word):
-            cost += _distance(wanted, source[start + offset])
+            cost += _distance(wanted, source[start + offset], partial)
             if cost > budget:
                 return
         yield start + length, cost
@@ -217,7 +225,7 @@ def _matches(word, source, start, budget):
         row = [100 * i]
         for j in range(width):
             row.append(min(row[-1] + 100, previous[j + 1] + 100,
-                           previous[j] + _distance(wanted, source[start + j])))
+                           previous[j] + _distance(wanted, source[start + j], partial)))
         if min(row) > budget:
             return
         previous = row
@@ -244,7 +252,7 @@ def _in_word(text, pos):
             and text[pos].isascii() and text[pos].isalnum())
 
 
-def _candidates(text, source, vocabulary, marks, threshold):
+def _candidates(text, source, vocabulary, marks, threshold, acoustic):
     chars = []
     sounds = []
     positions = defaultdict(list)
@@ -261,11 +269,17 @@ def _candidates(text, source, vocabulary, marks, threshold):
     units = None
     for order, target, word, blocked in vocabulary:
         budget = (1 - threshold) * len(word) * 100 + 1e-8
-        for offset in _starts(word, positions, len(sounds), int(budget // 100)):
+        if acoustic and not any(s.reading for s in word):
+            # Spelling distance is a poor pronunciation model for Latin text.
+            # Use the listed forms, so that "code" doesn't suggest "Codex".
+            budget = 0
+        partial = acoustic and len(word) >= 3 and all(s.reading for s in word)
+        # Partial substitutions break an exact anchor at less than one edit.
+        for offset in _starts(word, positions, len(sounds), int(budget // (60 if partial else 100))):
             start = chars[offset]
             if _in_word(text, start) or (not text[start].isalnum() and sounds[offset] != word[0]):
                 continue
-            for end, cost in _matches(word, sounds, offset, budget):
+            for end, cost in _matches(word, sounds, offset, budget, partial):
                 stop = chars[end - 1] + 1
                 if _in_word(text, stop) or (not text[stop - 1].isalnum() and sounds[end - 1] != word[-1]):
                     continue
@@ -278,16 +292,22 @@ def _candidates(text, source, vocabulary, marks, threshold):
                 yield cost / len(word), start - stop, order, start, stop, target
 
 
-def _correct(text, value, threshold):
+def phonetic_matches(text, value, threshold, *, acoustic=False):
+    """Yield original-text spans, best match first, without applying substitutions."""
     source = tuple(_sounds(text))
     # An entry containing punctuation must not change how another entry treats ASR commas.
     candidates = []
     for marks, vocabulary in _vocabulary(value).items():
-        candidates.extend(_candidates(text, source, vocabulary, marks, threshold))
+        candidates.extend(_candidates(text, source, vocabulary, marks, threshold, acoustic))
+    for _, _, _, start, stop, target in sorted(candidates):
+        yield start, stop, target
+
+
+def _correct(text, value, threshold):
     # Decide overlaps on the original text. A replacement never feeds another hotword.
     used = bytearray(len(text))
     accepted = []
-    for _, _, _, start, stop, target in sorted(candidates):
+    for start, stop, target in phonetic_matches(text, value, threshold):
         if not any(used[start:stop]):
             used[start:stop] = b"\1" * (stop - start)
             accepted.append((start, stop, target))
@@ -325,7 +345,7 @@ def process(text: str, options: dict, process_name: str = "") -> str:
     if mode := options.get("conversion"):
         text = _converter(mode).convert(text)
     words = options.get("hotwords", "")
-    if text and _words(words):
+    if text and parse_hotwords(words):
         text = _correct(text, words, options.get("hot_threshold", _DEFAULT_THRESHOLD))
     if text and options.get("punctuation"):
         text = _trim(text, options, process_name)

@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "engine": "kokoro-http",
+  "version": "0.1.0",
+  "sample_text": "Hello.",
+  "source": "https://github.com/remsky/Kokoro-FastAPI#core",
+  "requirements": "单独准备并启动兼容此接口的 Kokoro-FastAPI 和 Kokoro-82M，核对可用音色与模型许可。此映射只用基本朗读接口。",
+  "protocol": {
+    "direction_mode": "none",
+    "cues": []
+  },
+  "http": {
+    "text": "input",
+    "audio": "pcm_s16le_24000_mono",
+    "options": ["voice"],
+    "constants": {"model": "kokoro", "response_format": "pcm"}
+  }
+}

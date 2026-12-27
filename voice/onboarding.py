@@ -35,7 +35,9 @@ def add_commands(commands):
         cmd.add_argument("--option", action="append", default=[], metavar="KEY=VALUE", help="可多次指定引擎参数")
         cmd.add_argument("--options", help="引擎参数 JSON 文件，- 表示标准输入")
         cmd.add_argument("--language", choices=("zh", "en"), help="合成样例的语言")
-        cmd.add_argument("--text", help="指定 TTS 测试句，不外放")
+        sample = cmd.add_mutually_exclusive_group()
+        sample.add_argument("--text", help="指定 TTS 测试句，不外放")
+        sample.add_argument("--expression", help="按 TTS 协议解析并试读一个带语气或副语言注释的短句")
         cmd.add_argument("--wav", type=Path, help="指定 ASR 测试 WAV，默认在内存中生成测试语音")
         cmd.add_argument("--expect", help="要求 ASR 结果包含该文字")
         cmd.add_argument("--timeout", type=int, default=300, help="试运行超时秒数")
@@ -89,8 +91,8 @@ def _target(settings, args):
     kind, _, name = group.partition(".")
     if kind not in ("asr", "tts") or name not in plugins.names(kind):
         raise ValueError("未找到该语音引擎或安装项，请使用 catalog 查看名称。")
-    if (kind == "asr" and args.text) or (kind == "tts" and (args.wav or args.expect)):
-        raise ValueError("ASR 可指定 --wav 和 --expect，TTS 可指定 --text。")
+    if (kind == "asr" and (args.text or args.expression is not None)) or (kind == "tts" and (args.wav or args.expect)):
+        raise ValueError("ASR 可指定 --wav 和 --expect，TTS 可指定 --text 或 --expression。")
     if args.timeout <= 0:
         raise ValueError("超时秒数应大于零。")
     if args.wav and not args.wav.is_file():
@@ -212,9 +214,14 @@ def run(settings, args, *, describe, schemas, parse, assignment):
         transact(settings, dict(command, dry_run=True))
     if preparing and args.dry_run:
         result = dict(planned, dry_run=True, selecting=not args.keep_selection, fields=sorted(edits))
+        missing = [key for key, field in fields.items() if field.get("required") is True
+                   and field["type"] in ("string", "text", "file", "directory")
+                   and not (options.get(key) or "").strip()]
         if (group in ("asr.qwen3_asr", "asr.transducer", "tts.vits") and planned["source"] == "settings"
-                and not options.get("model")):
-            result["missing"] = ["model"]
+                and not options.get("model") and "model" not in missing):
+            missing.append("model")
+        if missing:
+            result["missing"] = missing
         return result
     language = _sample_language(args, group, recipe)
     if group == "tts.breeze" and not args.language:
@@ -222,6 +229,8 @@ def run(settings, args, *, describe, schemas, parse, assignment):
     check = dict(kind=kind, spec=dict(name=name, options=options),
                  language=language, text=args.text, expect=args.expect,
                  wav=str(args.wav.resolve()) if args.wav else "")
+    if args.expression is not None:
+        check["expression"] = args.expression
     report = None
     if name in plugins.BUILTINS[kind]:
         response = transact(settings, dict(action="probe", check=check, expected=revision, timeout=args.timeout))

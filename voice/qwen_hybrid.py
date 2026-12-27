@@ -52,15 +52,18 @@ def load(config):
     return QwenASREngine(ASREngineConfig(**config))
 
 
-def recognize(engine, samples, options):
+def recognize(engine, samples, options, *, hint=""):
     # The library pads the last chunk to chunk_size_sec. Avoid generating 40 s
     # of zeros for a short utterance. Round up by less than one input sample.
     if not len(samples):
         return ""
     duration = min(options.get("chunk_size", 40), (len(samples) + 0.25) / 16000)
-    result = engine.asr(audio=samples, context=options.get("vocabulary", ""),
+    context = options.get("vocabulary", "")
+    if hint:
+        context = (context + "\n" if context else "") + hint
+    result = engine.asr(audio=samples, context=context,
                         language=options.get("language") or None,
-                        temperature=options.get("temperature", 0.4),
+                        temperature=0.0 if hint else options.get("temperature", 0.4),
                         chunk_size_sec=duration, memory_chunks=options.get("memory_num", 1))
     return re.sub(r"^(?:language\s+[^<]+)?<asr_text>", "", (result.text or "").strip()).strip()
 
@@ -82,7 +85,7 @@ def main():
                 else:
                     raw = base64.b64decode(message["pcm"], validate=True)
                     samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
-                    response = {"text": recognize(model, samples, options)}
+                    response = {"text": recognize(model, samples, options, hint=message.get("hint", ""))}
                 output.write(json.dumps(response).encode("ascii") + b"\n")
                 output.flush()
         except Exception as error:

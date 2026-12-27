@@ -2,12 +2,15 @@
 import asyncio
 import base64
 from contextlib import AsyncExitStack
+import logging
 from pathlib import Path
 import re
 
-from . import qwen_hybrid
+from . import asr_terms, qwen_hybrid
 from .audio import floats, read_wav
 from .asr_chunks import format_segments, split_pcm_chunks
+
+log = logging.getLogger(__name__)
 
 
 class QwenRecognizer:
@@ -53,6 +56,10 @@ class QwenRecognizer:
             dict(key="threads", type="int", label="CPU 线程数", min=1, max=256, default=4),
             dict(key="vocabulary", type="text", label="术语及热词"),
             dict(key="language", section="GGUF", label="GGUF 语言（留空自动识别）"),
+            dict(key="relisten", type="bool", label="按读音复听专名", default=False,
+                 hint="仅用于 GGUF。首遍发现近音词时，用同一模型重听一次。未确认的改动保留原文。"),
+            dict(key="relisten_words", type="text", label="复听词表（每行一个）",
+                 hint="写成 目标词|读音别名 ~~~ 排除词。只提示本段匹配的词，留空不复听。"),
             dict(key="gpu", type="bool", label="GGUF 解码器使用 GPU", default=True),
             dict(key="gguf_python", type="file", label="GGUF 独立环境的 python.exe（可选）",
                  hint="留空时使用 Voice 自带的 Python。独立环境需安装 qwen_asr_gguf 及相应推理库。"),
@@ -78,6 +85,8 @@ class QwenRecognizer:
         if isinstance(previous, _Native):
             previous.close()
         options = dict(options)
+        if options.get("backend") == "gguf" and options.get("relisten"):
+            asr_terms.validate_words(options.get("relisten_words", ""))
         for key in ("model", "frontend", "encoder", "decoder", "gguf_python", "provider", "language"):
             if isinstance(options.get(key), str):
                 options[key] = options[key].strip()
@@ -145,6 +154,14 @@ class _Native:
         audio = floats(pcm)
         if self.gguf:
             text = qwen_hybrid.recognize(self.model, audio, self.options)
+            if text and self.options.get("relisten") and self.options.get("relisten_words"):
+                try:
+                    check = asr_terms.select(text, self.options["relisten_words"])
+                    if check:
+                        second = qwen_hybrid.recognize(self.model, audio, self.options, hint=check.hint)
+                        text = check.confirmed(second)
+                except Exception as error:
+                    log.warning("Qwen 复听失败，保留首遍结果 (%s)", type(error).__name__)
             return [("", text)] if text else []
         else:
             stream = self.model.create_stream()
@@ -212,21 +229,41 @@ class _Isolated:
     def _timeout(self, pcm):
         return self.options.get("gguf_timeout") or max(90.0, len(pcm) / 32000 * 4 + 60)
 
-    async def transcribe_chunk(self, pcm, context):
-        await self.start()
+    async def _decode(self, message, timeout):
         try:
             try:
-                async with asyncio.timeout(self._timeout(pcm)):
-                    response = await self._request(dict(pcm=base64.b64encode(pcm).decode("ascii")))
+                async with asyncio.timeout(timeout):
+                    response = await self._request(message)
             except TimeoutError as error:
                 raise RuntimeError("GGUF 单段识别超时，已停止本次推理。可调整超时秒数后重试。") from error
             text = response.get("text")
             if not isinstance(text, str):
                 raise RuntimeError("GGUF 未返回转录文字")
-            return [("", text)] if text else []
+            return text
         except BaseException:
             await self.close()
             raise
+
+    async def transcribe_chunk(self, pcm, context):
+        await self.start()
+        encoded = base64.b64encode(pcm).decode("ascii")
+        clock = asyncio.get_running_loop().time
+        timeout = self._timeout(pcm)
+        started = clock()
+        text = await self._decode(dict(pcm=encoded), timeout)
+        if text and self.options.get("relisten") and self.options.get("relisten_words"):
+            try:
+                # Pinyin belongs to Voice, not the user's standalone GGUF environment.
+                check = await asyncio.to_thread(asr_terms.select, text, self.options["relisten_words"])
+                elapsed = clock() - started
+                if check and elapsed < timeout:
+                    budget = min(timeout - elapsed, max(2.0, 3 * elapsed))
+                    second = await self._decode(dict(pcm=encoded, hint=check.hint), budget)
+                    text = check.confirmed(second)
+            except Exception as error:
+                # Cancellation propagates, unlike failures of the optional second pass.
+                log.warning("Qwen 复听失败，保留首遍结果 (%s)", type(error).__name__)
+        return [("", text)] if text else []
 
     async def transcribe(self, wav):
         segments = []

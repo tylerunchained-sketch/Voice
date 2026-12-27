@@ -294,6 +294,20 @@ class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.trace, [("start", "slow"), ("close", "slow"), ("start", "quick")])
         self.assertIs(self.host.bank.slots["tts"][2], self.host.bridge.tts)
 
+    async def test_channel_uses_only_the_loaded_engine_expression_document(self):
+        await self.host.receive(dict(request(), tts=dict(name="first"), tts_skill="甲规则"))
+        await self.ready()
+        session = self.host.bridge
+        self.assertEqual(session.speech.skill.body, "甲规则")
+        await self.host.receive(dict(id=1, action="tts_skill", engine="second", body="乙规则"))
+        self.assertEqual(session.speech.skill.body, "甲规则")
+        await self.host.receive(dict(id=2, action="load", manual_tts=True, kind="tts", channel_id=1,
+                                     tts=dict(name="second"), tts_skill="乙规则"))
+        await asyncio.wait_for(self.host.task, 2)
+        self.assertEqual(session.speech.skill.body, "乙规则")
+        self.assertEqual((await self.change("tts", "third"))["event"], "done")
+        self.assertIsNone(session.speech.skill)
+
     async def test_failed_asr_release_prevents_overlap_and_is_retried(self):
         session = await self.connected()
         close = session.asr.close = AsyncMock(side_effect=RuntimeError("still exiting"))

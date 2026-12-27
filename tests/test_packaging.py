@@ -64,6 +64,16 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(output.with_suffix(".voiceaddon.sha256").read_text(encoding="ascii"),
                          f'{entry["sha256"]}  {output.name}\n')
 
+    def test_agent_links_work_in_both_the_manual_and_the_portable_root(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        package.stage_application(root)
+        for base, file in ((root, "AGENTS.md"), (root / "docs", "agent-quickstart.md")):
+            text = (base / file).read_text(encoding="utf-8")
+            for name in ("tts-plugin.md", "settings.md#表达规则tts-skill"):
+                link = ("docs/" if base == root else "") + name
+                self.assertIn("](" + link + ")", text)
+                self.assertTrue((base / link.partition("#")[0]).is_file())
+
     def test_standalone_archive_rejects_unsafe_names_even_if_catalog_matches(self):
         for name in ("../outside", "Voice-Companion/../outside", "Voice-Companion/C:/x",
                      "Voice-Companion/browser\\outside", "Voice-Companion/browser/NUL.txt",

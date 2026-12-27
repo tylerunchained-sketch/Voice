@@ -1,4 +1,13 @@
-# Voice Framework 1.0.0 版本说明
+# Voice Framework 1.1.0 版本说明
+
+## 从 1.0.0 升级
+
+- **让 Qwen 复听专名**。使用 ONNX 编码器和 GGUF 解码器时，可在「语音识别 → 配置 → GGUF」打开「按读音复听专名」。只在命中疑似专名时重听，失败保留首遍结果。默认关闭。[词表和适用范围](engines.md#让-qwen-按读音复听专名)
+- **按引擎管理表达规则**。在「语音合成 → 表达规则（TTS Skill）」查看支持的语气和声音标签，预览并导入本机 Markdown，或恢复插件默认。换引擎时各自的规则会保留。普通朗读无需安装 Skill。[表达规则](settings.md#表达规则tts-skill)
+- **制作独立 TTS 插件**。让本机 Agent 用 `VoiceCtl.exe guide --tts 引擎名` 查询接入方法，按实际接口生成并检查插件，用 `--expression` 试读。支持的语气和标签取决于引擎。随附 Kokoro 基础朗读映射示例，需自备服务与模型。[插件制作和验证](tts-plugin.md)
+- **陪伴扩展 0.3.1**。同一轮对话查询表达规则时使用本轮提示对应的版本。需要陪伴功能时请下载本次配套的独立文件，原有设置和资料可沿用。
+
+## 1.0.0 正式版
 
 这是 Voice Framework 的首个 1.0 正式版，支持 Windows x64。只需要听写时，可以单独接入识别模型。需要朗读时可直接选用 Windows 系统语音。陪伴扩展单独下载。
 
@@ -48,7 +57,7 @@
 
 ## 文件与更新
 
-- 使用名称以 `Voice-1.0.0-windows-x64-` 开头的 ZIP。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同目录的 `.sha256` 对照。整个包解压后再运行 `Voice.exe`，插件管理器为 `Plugins.exe`。启动器没有代码签名。
+- 使用名称以 `Voice-1.1.0-windows-x64-` 开头的 ZIP。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同目录的 `.sha256` 对照。整个包解压后再运行 `Voice.exe`，插件管理器为 `Plugins.exe`。启动器没有代码签名。
 - 对应的 `Voice-Qt-sources-` 源码归档供需要检查或替换 Qt 组件的使用者获取。发行时请与程序包及各自的校验文件一同提供。归档内容和许可路径见[构建说明](packaging.md)。
 - 先备份本机设置与陪伴资料，保留旧目录，完全退出旧版后从新目录启动。插件在各版本的目录中单独管理。按需执行 `VoiceCtl.exe plugins install "配套文件.voiceaddon" --offline` 或 `VoiceCtl.exe plugins install ming-tiny`，安装后重启 Voice。Ming 的模型、源码和推理环境需另备。
 - 回退时先退出新版，再打开保留的旧版。面板设置和同一配置下的陪伴资料由新旧版本共享，切换程序目录不会自动撤销数据变更。使用自定义配置名时，请在新目录设置相同的 `Voice.profile`。

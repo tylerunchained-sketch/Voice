@@ -144,7 +144,7 @@ def guide(args, listed, registry, catalog):
     if companion.get("filename"):
         companion.update(install=["plugins", "install", companion["filename"], "--offline"],
                          restart_after_install=True)
-    return dict(
+    result = dict(
         guide_version=1, saved=False, portable=registry["portable"], profile=listed["profile"],
         selected=listed["selected"], revision=listed["revision"], plans=plans,
         engines=catalog["engines"], recipes={slug: data["title"] for slug, data in catalog["recipes"].items()},
@@ -158,3 +158,27 @@ def guide(args, listed, registry, catalog):
                         "每步保留 undo_id。新装插件后请重开面板。",
                   asr="无需启用 TTS。无可用系统音色时，给 setup 或 verify 加 --wav 指定同语言的测试 WAV。"),
     )
+    if not plans or "tts" in plans:
+        from .tts_plugin import guidance
+        plan = plans.get("tts")
+        if not plan or plan["status"] == "unknown" or (not plan.get("group") and plan["status"] == "needs_input"):
+            result["tts_plugin"] = guidance()
+            if plan:
+                plan.setdefault("missing", result["tts_plugin"]["missing"])
+                plan.update(plugin=result["tts_plugin"]["init"],
+                            note=plan["note"] + " 如需新增适配器，请查看 tts_plugin 和 docs/tts-plugin.md。")
+        else:
+            result["help"]["tts_plugin"] = "已装插件缺少原生能力时，先查 tts-skill，再按 docs/tts-plugin.md 补适配。"
+        current = listed["selected"]["tts"]
+        target = plans.get("tts", {}).get("group")
+        after_setup = ["tts-skill"] if not plans else None
+        if target:
+            after_setup = ["tts-skill", target.split(".", 1)[1]]
+        result["tts_skill"] = dict(
+            current=["tts-skill"] if current else None,
+            after_setup=after_setup,
+            note="只听写时跳过。需要语气或声音标签时，让生成回复的外部 Agent 查询当前引擎。"
+                 "目标引擎安装配置后用 after_setup 查询，换引擎时重查。以 protocol 为准，"
+                 "读取 skill 或 fallback。普通朗读无需安装 Skill，Voice 内部可播报对话会自动提供指引。",
+        )
+    return result

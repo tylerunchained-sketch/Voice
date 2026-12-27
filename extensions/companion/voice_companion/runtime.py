@@ -562,8 +562,8 @@ class CompanionRuntime:
                 return {"ok": False}
             topic = arguments.get("topic")
             if name == "recall_context" and isinstance(topic, str) and topic.startswith(TTS_SKILL_PREFIX):
-                live_protocol, live_skill = tts_ctx() if callable(tts_ctx) else (tts_protocol, tts_skill)
-                return await asyncio.to_thread(handle_recall_topic, topic, live_protocol, live_skill)
+                # Keep the version advertised in this turn paired with its document.
+                return await asyncio.to_thread(handle_recall_topic, topic, tts_protocol, tts_skill)
             if name == "recall_context" and isinstance(topic, str) and topic.startswith(ASR_SKILL_PREFIX):
                 asr_ctx = getattr(self.host, "asr_context", None)
                 live_asr_protocol, live_asr_skill, next_asr_protocol = PLAIN_ASR_PROTOCOL, None, None

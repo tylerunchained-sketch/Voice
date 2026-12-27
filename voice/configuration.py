@@ -233,6 +233,9 @@ def validate_group(group, options):
             if configured and missing_reference(options):
                 label = "英文" if language == "en" else "中文"
                 raise ValueError(f"请补齐{label}参考音频和对应的逐字稿。")
+    elif group == "asr.qwen3_asr" and options.get("relisten"):
+        from .asr_terms import validate_words
+        validate_words(options.get("relisten_words", ""))
     elif group == "dictation":
         dictation_text.validate(options)
     elif group == "channel.discord" and options.get("mode") != "voice":

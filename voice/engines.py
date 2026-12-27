@@ -14,7 +14,7 @@ from .models import EventKind, StreamEvent
 from .environment import selected_access
 from .speech_pacing import SentencePause
 from .stretch import WSOLAStreamer
-from .tts_skill import protocol_for, skill_for
+from .tts_skill import custom_skill, protocol_for, skill_for
 
 
 async def invoke(fn, *args, **kwargs):
@@ -339,6 +339,7 @@ class Speech:
         self.bank = bank
         self.engine = engine
         self.engine_name = name
+        self._custom_skill = None
         self.speed = speed
         self.breeze_options = None
         self._leases = {}
@@ -352,11 +353,17 @@ class Speech:
             name = self.bank.slots["tts"][0]
         return protocol_for(self.engine, name=name, label=plugins.label("tts", name) if name else "")
 
+    def set_skill(self, name, body):
+        # Keep this on the session, never on the shared synthesizer.
+        self._custom_skill = custom_skill(name, body) if body is not None else None
+
     @property
     def skill(self):
         name = self.engine_name
         if not name and self.bank and "tts" in self.bank.slots and self.bank.slots["tts"][2] is self.engine:
             name = self.bank.slots["tts"][0]
+        if self.engine is not None and self._custom_skill and self._custom_skill.engine == name:
+            return self._custom_skill
         return skill_for(self.engine, name=name, label=plugins.label("tts", name) if name else "")
 
     @staticmethod

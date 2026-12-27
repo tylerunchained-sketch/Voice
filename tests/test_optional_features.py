@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
 from voice import configuration, control, plugins
 from voice.desktop import VoicePanel
+from voice.tts_skill import MAX_SKILL_BYTES, import_document, saved_skill, skill_key
+from voice.tts_skill_ui import SkillDialog
 
 
 class OptionalFeaturesTests(unittest.TestCase):
@@ -54,6 +56,7 @@ class OptionalFeaturesTests(unittest.TestCase):
         self.assertEqual(panel.pages.currentIndex(), panel._page_keys.index("home"))
         panel.show_page("settings")
         self.assertTrue(panel.asr.isVisible() and panel.add_features.isVisible() and panel.copy_guide.isVisible())
+        self.assertFalse(panel.skill_button.isVisible() or panel.skill_hint.isVisible())
         self.assertTrue(panel.t3_launcher.isVisible())
         self.assertTrue(all(not field.isVisible() for field in (
             panel.tts, panel.narration, panel.barge, panel.global_stop, panel.preload_tts)))
@@ -191,4 +194,138 @@ class OptionalFeaturesTests(unittest.TestCase):
         prompt = clipboard.return_value.setText.call_args.args[0]
         self.assertIn("含空格 '' Voice", prompt)
         self.assertIn("VoiceCtl.exe' guide", prompt)
+        self.assertIn("VoiceCtl.exe' tts-skill", prompt)
+        self.assertIn("只听写时跳过", prompt)
         self.assertNotIn("private-launcher", prompt)
+
+    def skill_dialog(self, panel):
+        dialog = SkillDialog(panel, panel.tts.currentData(), panel._ctl_command())
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.assertTrue(dialog.process.waitForFinished(15000), dialog.note.text())
+        self.app.processEvents()
+        self.assertTrue(dialog.load.isEnabled(), dialog.note.text())
+        return dialog
+
+    def test_skill_timeout_and_invalid_output_preserve_helpful_message(self):
+        from PySide6.QtCore import QProcess
+
+        panel = self.panel(tts="windows")
+        with patch("voice.tts_skill_ui.QProcess.start"):
+            dialog = SkillDialog(panel, "windows", "VoiceCtl")
+        self.addCleanup(dialog.close)
+        for payload in (b"", b"not json"):
+            with patch.object(dialog.process, "readAllStandardOutput", return_value=payload):
+                dialog._loaded(0, QProcess.ExitStatus.NormalExit)
+                self.assertIn("检查插件", dialog.note.text())
+                self.assertFalse(dialog.save.isEnabled())
+        with patch.object(dialog.process, "state", return_value=QProcess.ProcessState.Running), \
+                patch.object(dialog.process, "kill"):
+            dialog._timeout()
+            dialog._loaded(1, QProcess.ExitStatus.CrashExit)
+        self.assertIn("超时", dialog.note.text())
+
+    def test_skill_import_review_cancel_retry_live_update_reopen_switch_and_reset(self):
+        panel = self.panel(tts="breeze")
+        panel.show_page("settings")
+        self.assertTrue(panel.skill_button.isVisible())
+        self.assertIn("Breeze", panel.skill_hint.text())
+        path = self.root / "说话方式.md"
+        body = "# 慢一点\n[示例](file:///ignore)\n<!-- cue: [笑] -->"
+        path.write_bytes(body.replace("\n", "\r\n").encode("utf-8-sig"))
+        self.enterContext(patch("voice.tts_skill_ui.QFileDialog.getOpenFileName", return_value=(str(path), "")))
+        dialog = self.skill_dialog(panel)
+        self.assertIn("轻快", dialog.capabilities.text())
+        self.assertIn("[笑]", dialog.capabilities.text())
+        original = dialog.body.toPlainText()
+        self.assertIn("Breeze", original)
+        dialog.load.click()
+        self.assertIn("breeze", dialog.target.text())
+        self.assertEqual(dialog.body.toPlainText(), body)
+        self.assertFalse(dialog.copy.isEnabled())
+        dialog.reject()
+        self.assertIsNone(saved_skill(self.settings, "breeze"))
+
+        def review(dialog):
+            dialog.show()
+            dialog.process.waitForFinished(15000)
+            dialog.load.click()
+            path.write_text("文件后来被修改", encoding="utf-8")
+            with patch("voice.desktop.write_fields", side_effect=OSError):
+                dialog.save.click()
+            self.assertIn("无法保存", dialog.note.text())
+            self.assertIsNone(saved_skill(panel.settings, "breeze"))
+            dialog.save.click()
+            return dialog.result()
+
+        with patch.object(SkillDialog, "exec", review), patch.object(panel.service, "bridge_control") as send:
+            panel.skill_button.click()
+            send.assert_called_once_with("tts_skill", engine="breeze", body=body)
+        self.assertEqual(saved_skill(panel.settings, "breeze").body, body)
+        self.assertIn("自定义", panel.skill_hint.text())
+        with patch.object(panel.service, "request") as run:
+            panel._request("chat", text="你好")
+            self.assertEqual(run.call_args.kwargs["tts_skill"], body)
+            self.assertNotIn("tts_skill", run.call_args.kwargs["tts"]["options"])
+            panel._event(dict(id=1, event="done"))
+
+        other = QSettings(str(self.root / "other.ini"), QSettings.Format.IniFormat)
+        self.assertIsNone(saved_skill(other, "breeze"))
+        self.assertIsNone(saved_skill(panel.settings, "Breeze"))
+        panel.close()
+        self.settings = QSettings(self.settings.fileName(), QSettings.Format.IniFormat)
+        panel = self.panel()
+        panel.show_page("settings")
+        self.change(panel, "windows")
+        self.assertIn("Windows", panel.skill_hint.text())
+        dialog = self.skill_dialog(panel)
+        self.assertIn("自然文本", dialog.body.toPlainText())
+        self.assertNotIn(body, dialog.body.toPlainText())
+        dialog.reject()
+        self.change(panel, "breeze")
+        dialog = self.skill_dialog(panel)
+        self.assertEqual(dialog.body.toPlainText(), body)
+        with patch("voice.tts_skill_ui.QApplication.clipboard") as copy:
+            dialog.copy.click()
+        prompt = copy.return_value.setText.call_args.args[0]
+        self.assertIn("tts-skill", prompt)
+        self.assertNotIn(body, prompt)
+        dialog.load.click()
+        dialog.save.click()
+        self.assertEqual(saved_skill(panel.settings, "breeze").body, "文件后来被修改")
+        dialog = self.skill_dialog(panel)
+        dialog.restore.click()
+        self.assertEqual(dialog.body.toPlainText(), original)
+        self.assertTrue(panel.settings.contains(skill_key("breeze")))
+        dialog.save.click()
+        self.assertFalse(panel.settings.contains(skill_key("breeze")))
+        self.change(panel, "")
+        self.assertFalse(panel.skill_button.isVisible())
+
+    def test_skill_invalid_files_and_dialog_cancel_do_not_replace_saved_document(self):
+        panel = self.panel(tts="windows")
+        panel._store({skill_key("windows"): json.dumps("原规则")})
+        dialog = self.skill_dialog(panel)
+        path = self.root / "规则.markdown"
+        with patch("voice.tts_skill_ui.QFileDialog.getOpenFileName") as choose:
+            choose.return_value = ("", "")
+            dialog.load.click()
+            self.assertFalse(dialog.save.isEnabled())
+            path.write_bytes(b"# Preview")
+            choose.return_value = (str(path), "")
+            dialog.load.click()
+            self.assertTrue(dialog.save.isEnabled())
+            for raw in (b"", b"\xff", b"a\x00b", b"  ", b"x" * (MAX_SKILL_BYTES + 1)):
+                path.write_bytes(raw)
+                choose.return_value = (str(path), "")
+                dialog.load.click()
+                self.assertIn("未导入", dialog.note.text())
+                self.assertEqual(dialog.body.toPlainText(), "原规则")
+                self.assertFalse(dialog.save.isEnabled())
+            path.write_bytes(b"x" * MAX_SKILL_BYTES)
+            self.assertEqual(len(import_document(path, "windows").body), MAX_SKILL_BYTES)
+            with self.assertRaises(ValueError):
+                import_document(self.root / "optional.ini", "windows")
+        dialog.restore.click()
+        dialog.reject()
+        self.assertEqual(saved_skill(panel.settings, "windows").body, "原规则")

@@ -110,6 +110,8 @@ def check_contract(kind, name):
 
         display = plugins.label("tts", name)
         protocol = protocol_for(engine, name=name, label=display)
+        if protocol.direction_mode != "none" and not {"stream_turn", "stream_pcm"}.intersection(methods):
+            raise ValueError("声明语气控制的插件需要实现 stream_pcm 或 stream_turn，synthesize 只能接收正文。")
         skill = skill_for(engine, name=name, label=display, strict=True)
         report["tts_protocol"] = protocol.to_dict()
         if skill is not None:

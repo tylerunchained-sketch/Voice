@@ -217,10 +217,13 @@ class Runtime:
             for kind in ("asr", "tts"):
                 if kind in message:
                     self._supersede(kind, message[kind])
-        if action in ("adjust", "breeze_reference"):
+        if action in ("adjust", "breeze_reference", "tts_skill"):
             session = self.bridge if key is not None and key == self.bridge_id else (
                 self.live if key is not None and key == self.current else None)
-            if session and action == "breeze_reference":
+            if session and action == "tts_skill":
+                if session.request.get("tts", {}).get("name") == message["engine"]:
+                    session.speech.set_skill(message["engine"], message["body"])
+            elif session and action == "breeze_reference":
                 session.update_breeze_reference(message["options"])
             elif session:
                 await session.adjust(message.get("scope"), message.get("field"), message.get("value"))
@@ -465,7 +468,7 @@ class Runtime:
         try:
             check_channel()
             if session:
-                await session.set_channel_tts(spec, engine=engine)
+                await session.set_channel_tts(spec, engine=engine, skill=request.get("tts_skill"))
             check_channel()
         except BaseException:
             released = False

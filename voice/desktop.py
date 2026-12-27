@@ -22,6 +22,8 @@ from .dictation_ui import DictationUI
 from .preferences import OptionsDialog, cli_presets, option_key, read_json, save_cli, specification
 from .service import Service, interpreter, isolate_access
 from .session_ui import AgentChoices, SessionControls
+from .tts_skill import saved_skill
+from .tts_skill_ui import SkillDialog
 from .widgets import (
     STYLE, _ElidedLabel, _SnippetRow, _Switch, _shorten, _Segmented, _Slider, _button, _caption, _combo, _fill_combo, _label,
     _row, apply_app_theme, make_icon,
@@ -344,7 +346,7 @@ class VoicePanel(QMainWindow):
         self.has_manager = self.plugin_manager.is_file()
         self.add_features = _button("添加功能…", self._add_features)
         self.copy_guide = _button("复制给 Agent", self._copy_guide)
-        self.copy_guide.setToolTip("复制本机 Voice 的路径和接入命令，粘贴给你的 Agent 后补充想用的模型或插件。")
+        self.copy_guide.setToolTip("复制本机路径和接入命令。也可以请 Agent 按官方接口制作新的语音合成插件。")
         _row(page, self.add_features, self.copy_guide)
         for kind, label in (("asr", "语音识别"), ("tts", "语音合成"), ("agent", "对话引擎"), ("channel", "渠道")):
             card = self._card(page, label)
@@ -387,6 +389,12 @@ class VoicePanel(QMainWindow):
                 card.addWidget(self.t3_launcher)
             if kind == "tts":
                 self.tts_card = card.parentWidget()
+                self.skill_button = _button("表达规则（TTS Skill）", self._edit_skill)
+                self.skill_hint = _caption()
+                card.addWidget(self.skill_button)
+                card.addWidget(self.skill_hint)
+                picker.currentIndexChanged.connect(self._skill_summary)
+                self._skill_summary()
                 self.global_stop = self._switch("global_stop", "全局停止", True)
                 self._switch_row(card, "全局停止", "Alt + 反引号", self.global_stop)
             if kind == "agent":
@@ -417,17 +425,59 @@ class VoicePanel(QMainWindow):
         self._extensions(page)
         page.addStretch()
 
-    def _copy_guide(self):
+    @staticmethod
+    def _ctl_command():
         # Include the exact executable, never the user's settings, keys, or conversation.
         cli = Path(sys.executable).resolve().parent.parent / "VoiceCtl.exe"
-        portable = cli.is_file()
-        executable = str(cli if portable else interpreter()).replace("'", "''")
-        command = f"& '{executable}'" + ("" if portable else " -B -m voice.settings_cli")
+        if cli.is_file():
+            return "& '" + str(cli).replace("'", "''") + "'"
+        root = str(Path(__file__).resolve().parents[1]).replace("'", "''")
+        executable = interpreter().replace("'", "''")
+        return (f"& {{ Push-Location -LiteralPath '{root}' -ErrorAction Stop\n"
+                f"try {{ & '{executable}' -B -m voice.settings_cli @args }} finally {{ Pop-Location }} }}")
+
+    def _copy_guide(self):
+        command = self._ctl_command()
         prompt = ("请帮我配置这份 Voice。先在本机 PowerShell 运行下面的查询命令。\n"
                   f"{command} guide\n"
-                  "根据接入指引，只配置我指定的模型或扩展。请先检查再安装，验证结果并告诉我如何撤销。\n")
+                  "根据接入指引，只配置我指定的模型或扩展。请先检查再安装，验证结果并告诉我如何撤销。\n"
+                  "如需接入尚未适配的 TTS，运行 guide --tts 加引擎名，按 tts_plugin 和官方文档制作独立插件，"
+                  "逐项验证支持的语气和副语言。\n"
+                  "只听写时跳过以下步骤。若要语音回复，请在配置好目标 TTS 后按 guide 的 tts_skill.after_setup "
+                  "查询目标引擎。让生成回复的外部 Agent 在播报前查询当前引擎，切换后重查：\n"
+                  f"{command} tts-skill\n"
+                  "Voice 内部会自动提供表达指引，读原文无需安装 Skill。")
         QApplication.clipboard().setText(prompt)
         self._notify("已复制接入说明。粘贴给 Agent，再写上想用的模型或扩展。")
+
+    def _skill_summary(self):
+        name = self.tts.currentData()
+        self.skill_button.setVisible(bool(name))
+        self.skill_hint.setVisible(bool(name))
+        if name:
+            try:
+                source = "自定义" if saved_skill(self.settings, name) else "插件默认"
+            except ValueError:
+                source = "规则损坏，使用插件默认"
+            self.skill_hint.setText(f"{self.tts.currentText()} · {source}。教 Agent 怎么用语气和声音标签。读原文无需另装。")
+
+    def _edit_skill(self):
+        name = self.tts.currentData()
+        if not name:
+            return
+        with self._editing("engines"):
+            dialog = SkillDialog(self, name, self._ctl_command())
+            try:
+                if not dialog.exec():
+                    return
+                body = dialog.pending.body if dialog.pending else None
+            finally:
+                dialog.deleteLater()
+        self._skill_summary()
+        self.service.bridge_control("tts_skill", engine=name, body=body)
+        if self.action in ("live", "chat"):
+            self.service.control("tts_skill", engine=name, body=body)
+        self._notify("已保存。使用此引擎的 Voice 对话从下一轮回复生效，外部 Agent 请重新查询。")
 
     def _add_features(self):
         if self.tts.currentData():
@@ -1226,6 +1276,13 @@ class VoicePanel(QMainWindow):
                 if self.settings.contains(option_key("asr", name)) or name == self.asr.currentData()
             }
         settings.update(params)
+        if (action in ("chat", "live", "connect") or params.get("manual_tts")) and (
+                name := settings.get("tts", {}).get("name")):
+            try:
+                if skill := saved_skill(self.settings, name):
+                    settings["tts_skill"] = skill.body
+            except ValueError as error:
+                self._notify(str(error))
         if action in ("chat", "live", "connect"):
             settings["tts_unloaded"] = self._tts_unloaded
             settings["tts_unconfirmed"] = self._tts_unconfirmed
@@ -1576,6 +1633,7 @@ class VoicePanel(QMainWindow):
         self.nav.buttons["reader"].setVisible(speech)
         self.playback_card.setVisible(speech)
         self.tts_card.setVisible(speech or self._tts_unconfirmed)
+        self.skill_button.setEnabled(speech and self._manual_model != "tts" and "tts" not in self._deferred_config)
         self.narration_card.setVisible(speech)
         self.barge_row.setVisible(speech)
         self.cancel_task.setVisible(not speech and (busy or pending))

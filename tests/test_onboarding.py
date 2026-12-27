@@ -44,6 +44,8 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(result["revision"], initial)
             self.assertFalse(result["saved"])
             self.assertFalse(result["selected"]["tts"])
+            self.assertIsNone(result["tts_skill"]["current"])
+            self.assertEqual(result["tts_skill"]["after_setup"], ["tts-skill", "vits"])
             for kind, slug in (("asr", "qwen3-asr"), ("tts", "melo-zh-en")):
                 plan = result["plans"][kind]
                 self.assertEqual(plan["status"], "planned")
@@ -59,6 +61,23 @@ class OnboardingTests(unittest.TestCase):
             self.assertTrue(dry["dry_run"])
             self.assertEqual(dry["group"], plan["group"])
         self.assertFalse((self.root / "Voice Models").exists())
+        self.assertEqual(revision(self.settings), initial)
+
+    def test_expression_queries_are_optional_read_only_and_target_the_entry_point(self):
+        fresh = self.call("guide")["tts_skill"]
+        self.assertIsNone(fresh["current"])
+        self.assertEqual(fresh["after_setup"], ["tts-skill"])
+        self.settings.setValue("tts", "windows")
+        initial = revision(self.settings)
+        with patch("voice.plugins.load") as load, patch("voice.settings_cli._inspect") as inspect:
+            self.assertNotIn("tts_skill", self.call("guide", "--asr", "Qwen3-ASR"))
+            self.assertIsNone(self.call("guide", "--tts", "unknown")["tts_skill"]["after_setup"])
+            self.assertEqual(self.call("guide")["tts_skill"]["current"], ["tts-skill"])
+            commands = self.call("guide", "--tts", "Breeze")["tts_skill"]
+            load.assert_not_called()
+            inspect.assert_not_called()
+        self.assertEqual(self.call(*commands["current"])["entry_point"], "windows")
+        self.assertEqual(self.call(*commands["after_setup"])["entry_point"], "breeze")
         self.assertEqual(revision(self.settings), initial)
 
     def test_matching_never_substitutes_another_version_kind_or_plugin(self):
@@ -86,11 +105,14 @@ class OnboardingTests(unittest.TestCase):
             self.assertFalse(result["companion"]["registration_pending"])
             self.assertTrue(result["companion"]["restart_after_install"])
             self.assertEqual(result["plans"]["tts"]["install"], ["plugins", "install", "ming-tiny"])
+            self.assertEqual(result["tts_skill"]["after_setup"], ["tts-skill", "ming-tiny"])
             match = self.call("guide", "--tts", "MeloTTS")["plans"]["tts"]
             self.assertEqual(match["status"], "ambiguous")
             self.assertCountEqual(match["candidates"], ["melo-zh-en", "tts.melo_tts"])
             explicit = self.call("guide", "--tts", "tts.custom-voice")["plans"]["tts"]
             self.assertEqual(explicit["schema"], ["schema", "tts.custom-voice"])
+            self.assertEqual(self.call("guide", "--tts", "tts.custom-voice")["tts_skill"]["after_setup"],
+                             ["tts-skill", "custom-voice"])
             load.assert_not_called()
 
     def test_guide_distinguishes_an_installed_companion_from_an_older_open_panel(self):
@@ -328,6 +350,14 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.call("get", "desktop", "volume")["values"]["volume"], 61)
         self.assertFalse(configuration.values(self.settings, "tts.windows"))
 
+    def test_adapter_dry_run_reports_missing_paths_and_multiline_fields(self):
+        fields = [dict(key=k, type=k, required=True) for k in ("file", "directory", "text", "string")]
+        with patch("voice.plugins.names", return_value=["fixture"]), \
+                patch("voice.settings_cli._inspect", return_value={"fields": fields}):
+            plan = self.call("setup", "tts.fixture", "--dry-run", "--option", "string=chosen")
+            self.assertCountEqual(plan["missing"], ["file", "directory", "text"])
+            self.assertFalse(plan["saved"])
+
     def test_plugins_with_directory_models_use_the_same_setup_flow(self):
         schema = [dict(key="model", type="directory"), dict(key="language", type="string")]
         with patch("voice.plugins.names", return_value=["fixture"]), \
@@ -413,6 +443,41 @@ class ProbeIsolationTests(unittest.IsolatedAsyncioTestCase):
             launch.assert_not_called()
             self.assertEqual(events, [dict(id=5, event="done", probe=None)])
             self.assertFalse(runtime.bank._active)
+
+    async def test_tone_probe_requires_direction_delivery_and_matches_chat(self):
+        from tools.check_plugin import check_contract
+        from voice.engines import piece_events
+        from voice.probe import run
+
+        class Plain:
+            def tts_protocol(self):
+                return dict(direction_mode="presets", tone_presets={"轻声": "softly"})
+
+            def synthesize(self, text, *, volume, rate):
+                raise AssertionError("plain synthesize cannot receive the direction")
+
+        request = dict(kind="tts", spec={"name": "demo"}, expression="<!-- tone: 轻声 -->你好。")
+        with patch("voice.plugins.load", return_value=Plain()):
+            with self.assertRaisesRegex(ValueError, "stream_pcm"):
+                await run(request)
+            with self.assertRaisesRegex(ValueError, "stream_turn"):
+                check_contract("tts", "demo")
+
+        received = []
+
+        class Directed(Plain):
+            def stream_turn(self, turn, first, rest, *, direction=None):
+                received.append((first.direction, direction))
+
+                async def audio(piece):
+                    yield b"\x00\x20\x00\xe0" * 2400
+
+                return piece_events(turn, first, rest, audio)
+
+        with patch("voice.plugins.load", return_value=Directed()):
+            result = await run(request)
+        self.assertEqual(result["direction"], "softly")
+        self.assertEqual(received, [("softly", "softly")])
 
     async def test_a_silent_engine_is_not_a_successful_setup(self):
         from types import SimpleNamespace
