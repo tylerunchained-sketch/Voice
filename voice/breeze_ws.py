@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable
 from dataclasses import dataclass, replace
@@ -14,8 +15,8 @@ from websockets.protocol import State
 
 from .breeze_client import BreezeTTSClient, CHAT_SAMPLING, CHAT_SPLIT_CHARS, HOST, SAMPLE_RATE
 
+from .breeze_protocol import breeze_delivery_label
 from .models import EventKind, SpeechPiece, StreamEvent, TurnEnvelope
-from .voice_protocol import delivery_label
 
 
 @dataclass(slots=True)
@@ -155,7 +156,7 @@ class BreezeWSClient:
             raise RuntimeError("Breeze generation is already streaming")
         lease.streaming = True
         sender: asyncio.Task[None] | None = None
-        pending: deque[SpeechPiece] = deque()
+        pending: deque[tuple[SpeechPiece, float]] = deque()
         slot = asyncio.Semaphore(1)
         offset = 0
         index = 0
@@ -173,10 +174,10 @@ class BreezeWSClient:
             if self._connection is not lease:
                 raise asyncio.CancelledError
             # Breeze snapshots the current instruction on flush, even while prior PCM is playing.
-            if piece.direction != active_direction and delivery_label(piece.direction):
+            if piece.direction != active_direction and breeze_delivery_label(piece.direction):
                 await send(type="instruction", instruction=piece.direction)
                 active_direction = piece.direction
-            pending.append(replace(piece, text=text))
+            pending.append((replace(piece, text=text), time.monotonic()))
             await send(type="flush", text=text)
 
         async def send_text() -> None:
@@ -242,14 +243,14 @@ class BreezeWSClient:
                         lease.clean_done = True
                         yield StreamEvent.for_turn(turn, EventKind.TTS_DONE)
                         return
-                    if not pending or pending[0].text.strip() != message.get("text"):
+                    if not pending or pending[0][0].text.strip() != message.get("text"):
                         raise RuntimeError(f"Unexpected Breeze piece: {message}")
-                    piece = pending.popleft()
+                    piece, submitted_at = pending.popleft()
                     active = replace(piece, index=index if piece.index == -1 else piece.index,
                                      start_byte=offset, end_byte=None)
                     slot.release()
                     index += 1
-                    yield StreamEvent.for_turn(turn, EventKind.SPEAKING, piece=active)
+                    yield StreamEvent.for_turn(turn, EventKind.SPEAKING, piece=active, submitted_at=submitted_at)
                 else:
                     raise RuntimeError(f"Unexpected Breeze event: {message}")
         except ConnectionClosed:

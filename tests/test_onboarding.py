@@ -152,6 +152,16 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.call("list")["selected"]["tts"], "windows")
         self.assertGreater(self.call("verify", "tts")["verification"]["samples"], 0)
 
+    def test_breeze_verification_uses_selected_pair_and_sample_language(self):
+        plan = self.call("setup", "tts.breeze", "--option", "ref_language=en", "--dry-run")
+        self.assertEqual(plan["missing"], ["ref_audio_en", "ref_text_en"])
+        self.call("set", "tts.breeze", "ref_language=en", "ref_audio_en=voice.wav", "ref_text_en=Hello.")
+        with patch("voice.onboarding.isolated", new=AsyncMock(return_value={"samples": 12})) as probe:
+            self.call("verify", "tts.breeze")
+            self.assertEqual(probe.await_args.args[0]["language"], "en")
+            self.call("verify", "tts.breeze", "--language", "zh")
+            self.assertEqual(probe.await_args.args[0]["language"], "zh")
+
     def test_user_edit_during_probe_wins_without_losing_either_settings_group(self):
         async def probe(*args, **kwargs):
             self.call("set", "desktop", "volume=61")

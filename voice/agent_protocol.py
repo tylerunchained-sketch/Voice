@@ -94,6 +94,8 @@ def tool_failure(message="本次会话未允许这个工具或当前请求已失
 async def invoke_tool(context, name, arguments):
     if not context:
         return tool_failure()
+    if context.wait_for_input:
+        await context.wait_for_input()
     context.validate()
     if (not context.tool or not isinstance(arguments, dict)
             or not any(t["name"] == name for t in context.tools)):

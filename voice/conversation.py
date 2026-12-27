@@ -1,12 +1,15 @@
 """Live and typed conversations. The desktop and each external channel have separate agent histories."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
+from copy import deepcopy
 import re
 
+from . import plugins
+from .asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_for
 from .attachments import prepare as prepare_attachments
 from .audio_frontend import CPUAudioFrontend, EnergyVAD, ParaformerSherpaStreamingASR, SileroSherpaVAD
 from .controller import OutdoorWindow, SessionController
-from .discord_settings import EFFORTS, PROVIDERS, asr_name, provider_name
+from .discord_settings import EFFORTS, PROVIDERS, asr_command_targets, asr_name, provider_name
 from .engines import Driver, Engines, Speech
 from .models import CaptureSource, PlaybackSink, ProfileConfig, TurnEnvelope, VoiceState
 from .voice_protocol import VoiceControlResult
@@ -48,6 +51,10 @@ class Conversation:
         self.controller = self.frontend = self.mic = None
         self.extensions = None
         self.muted = request.get("muted", False)
+        self.tts_unloaded = request.get("tts_unloaded", False)
+        self.tts_unconfirmed = request.get("tts_unconfirmed", False)
+        self._tts_change = asyncio.Lock()
+        self._closing = False
         self.tts = self.asr = None
         self.audio = request.get("audio", {})
         try:
@@ -61,6 +68,7 @@ class Conversation:
         self._control_revision = 0
         self._controllable = False
         self._presets = {}
+        self._asr_aliases: dict[str, tuple[str, ...]] = {}
         self.discord_panel = None
         if not self.external and request.get("agent", {}).get("name") == "cli":
             for provider, saved in request.get("cli_presets", {}).items():
@@ -93,6 +101,24 @@ class Conversation:
                 options = dict(self._presets.get((key, provider), {}), provider=provider, cwd=options.get("cwd", ""))
         return dict(spec, options=panel.scoped(key, provider, options))
 
+    def update_breeze_reference(self, options):
+        """Change the next utterance without replacing the shared server."""
+        from .breeze import REFERENCES, missing_reference, same_server
+
+        current = self.request.get("tts", {})
+        if current.get("name") != "breeze" or missing_reference(options):
+            return
+        previous = current.get("options", {})
+        if not same_server(previous, options):
+            self.emit("notice", text="Breeze 服务配置已更改，请重新连接会话以使用新音色。")
+            return
+        updated = dict(previous, ref_language=options.get("ref_language", "zh"))
+        for keys in REFERENCES.values():
+            for key in keys:
+                updated[key] = options.get(key, "")
+        self.request["tts"] = dict(current, options=updated)
+        self.speech.breeze_options = updated
+
     async def prepare(self):
         for key, group in self.agents.items():
             spec = self._initial_agent(key)
@@ -100,14 +126,17 @@ class Conversation:
                       if spec.get("name") else _TranscriptOnly())
             self.drivers[key] = Driver(engine)
             self.agent_specs[key] = spec
-        if self.can_play and self.request.get("tts", {}).get("name") and not self.muted:
-            self.tts = await self.bank.get("tts", self.request["tts"])
+        async with self._tts_change:
+            if not self.muted:
+                await self._attach_tts()
         if self.needs_voice:
             self.asr = await self.bank.get("asr", self.request["asr"])
-        self.speech.engine = self.tts
+        self._asr_aliases = await asyncio.to_thread(self._load_asr_aliases)
         aliases = tuple(s.strip() for s in re.split("[,，、]", self.audio.get("aliases", "")) if s.strip())
         self.controller = SessionController(
-            chunk_asr=self._decode, asr_engine_token=lambda: id(self.asr), profiles=self.profiles,
+            chunk_asr=self._decode, asr_engine_token=lambda: id(self.asr),
+            asr_protocol=self._asr_protocol, asr_skill=self._asr_skill,
+            profiles=self.profiles,
             drivers=self.drivers, driver_for_profile=self.drivers.__getitem__,
             tts=self.speech, output=self.output, sample_cursor=self.output.position,
             speech_available=lambda: bool(self.tts and not self.muted and (
@@ -137,11 +166,34 @@ class Conversation:
         self.frontend = frontend
         self.needs_voice = True
 
+    def _asr_protocol(self):
+        if self.asr is None:
+            return None
+        name = self.request.get("asr", {}).get("name", "")
+        return asr_protocol_for(self.asr, name=name, label=plugins.label("asr", name) if name else "")
+
+    def _asr_skill(self):
+        if self.asr is None:
+            return None
+        name = self.request.get("asr", {}).get("name", "")
+        return asr_skill_for(self.asr, name=name, label=plugins.label("asr", name) if name else "")
+
+    def _load_asr_aliases(self) -> dict[str, tuple[str, ...]]:
+        table: dict[str, tuple[str, ...]] = {}
+        active_name = self.request.get("asr", {}).get("name", "")
+        for name in self.request.get("asr_choices", {}):
+            try:
+                engine = self.asr if self.asr is not None and name == active_name else plugins.load("asr", name)
+                proto = asr_protocol_for(engine, name=name, label=plugins.label("asr", name))
+            except Exception:
+                continue
+            if proto.aliases:
+                table[name] = proto.aliases
+        return table
+
     def _targets(self, profile):
         options = self.agent_specs[profile].get("options", {})
-        targets = []
-        for name in self.request.get("asr_choices", {}):
-            targets.append((name, {"asr_engine": name}))
+        targets = asr_command_targets(self.request.get("asr_choices", {}), self._asr_aliases)
         if self.external:
             for name, row in self.profiles.items():
                 for alias in dict.fromkeys((name, row.label.lstrip("#"), row.command.lstrip("!"))):
@@ -436,20 +488,74 @@ class Conversation:
         if changed and not self.external:
             self.request.update(changed)
             self.emit("settings", options=changed)
+        elif self.external and isinstance(changed.get("barge"), bool):
+            self.emit("settings", options={"barge": changed["barge"]})
         return VoiceControlResult("已新开对话。" if patch.get("new_session") else "已切换。", key,
                                   reset_context=switching or bool(patch.get("new_session")))
 
+    async def _attach_tts(self):
+        spec = self.request.get("tts", {})
+        if self.can_play and not self.tts_unloaded and not self.tts and spec.get("name"):
+            self.tts = await self.bank.get("tts", spec)
+            self.speech.engine = self.tts
+            self.speech.engine_name = spec["name"]
+
+    def tts_release_failed(self):
+        if self.tts_unconfirmed:
+            return
+        self.tts_unconfirmed = True
+        self.emit("notice", text="语音合成卸载未确认，已暂停播报。请点击加载后重试。")
+        self._announce()
+
+    async def set_channel_tts(self, spec, *, engine=None):
+        """An explicit panel unload lasts until Load, independently of mute."""
+        async with self._tts_change:
+            if self._closing:
+                raise RuntimeError("频道连接已变化，请重试语音合成操作。")
+            if (spec is not None and not self.tts_unloaded and self.request.get("tts") == spec
+                    and self.tts is not None and (engine is None or self.tts is engine)):
+                return  # Loading the current selection must not cut off a reply.
+            if spec is None or self.tts is not None or "tts" in self.bank.slots:
+                self.tts_unloaded = True
+                self.tts = self.speech.engine = None
+                self.speech.engine_name = ""
+                if self.extensions:
+                    self.extensions.note_mute()
+                if self.controller:
+                    await self.controller.stop_session_output("unload")
+                    await self.controller.wait_for_tts_retirement()
+                try:
+                    await self.bank.unload("tts")
+                except Exception:
+                    self.tts_release_failed()
+                    raise
+            if spec is not None:
+                self.request["tts"] = spec
+                self.speech.breeze_options = None
+                self.tts_unloaded = False
+                try:
+                    if not self.muted:
+                        await self._attach_tts()
+                except BaseException:
+                    self.tts_unloaded = True
+                    raise
+                self.tts_unconfirmed = False
+            self._announce()
+
     async def mute(self, muted):
+        async with self._tts_change:
+            if not self._closing:
+                await self._set_mute(muted)
+
+    async def _set_mute(self, muted):
         if self.extensions and self.muted != muted:
-            self.extensions.voice_epoch += 1
+            self.extensions.note_mute()
         if muted:
             self.muted = True
-            if self.controller and (turn := self.controller.active_turn):
-                await self.controller.stop_output(turn, "mute")
+            if self.controller:
+                await self.controller.stop_session_output("mute")
         else:
-            if self.can_play and not self.tts and self.request["tts"].get("name"):
-                self.tts = await self.bank.get("tts", self.request["tts"])
-                self.speech.engine = self.tts
+            await self._attach_tts()
             self.muted = False
         self._announce()
 
@@ -497,6 +603,7 @@ class Conversation:
             status = asyncio.create_task(self._status())
             return await self.interact()
         finally:
+            self._closing = True
             self._controllable = False
             if status:
                 status.cancel()
@@ -515,6 +622,11 @@ class Conversation:
 
 class ChannelSession(Conversation):
     external = True
+
+    async def close_engines(self):
+        self._closing = True
+        async with self._tts_change:
+            await self.bank.close()
 
     def __init__(self, runtime, request, *, access=None):
         super().__init__(runtime, request, access=access)
@@ -580,7 +692,7 @@ class ChannelSession(Conversation):
                 return
             if self.request.get("extensions") == specs and not (host and host.failure):
                 return
-            self.request["extensions"] = specs
+            self.request["extensions"] = deepcopy(specs)
             if not host or not self.controller:
                 return  # prepare() reads the latest snapshot
             await host.reconfigure(specs)
@@ -699,7 +811,7 @@ class ChannelSession(Conversation):
                     if kind in ("text", "reaction", "interrupt"):
                         self.extensions.activity(channel, owner=kind == "text")
                     elif kind == "voice":
-                        self.extensions.voice_epoch += 1
+                        self.extensions.note_voice(bool(event.get("active")), event.get("voiceReason"))
                 if kind == "text":
                     self.texts.put_nowait((self._epoch, channel, event))
                 elif kind == "sent":
@@ -765,6 +877,8 @@ class ChannelSession(Conversation):
                               active or "未启用识别"))
         if self.discord_panel and self.discord_panel.shared:
             summary += "\n模型和后端共用，思考等级按频道记住。"
+        if self.tts_unconfirmed:
+            summary += "\n语音合成卸载未确认，已暂停播报。"
         other = ""
         if origin != selected:
             local = self.agent_specs[origin].get("options", {})
@@ -773,7 +887,7 @@ class ChannelSession(Conversation):
         from .plugins import label
         state = dict(agent=spec["name"], shared=bool(self.discord_panel and self.discord_panel.shared),
                      voice=bool(getattr(self.channel, "voice_enabled", False)),
-                     listening=self.frontend is not None, muted=self.muted, origin=other,
+                     listening=self.frontend is not None, muted=self.muted or self.tts_unloaded, origin=other,
                      asrLabel=label("asr", active) if active else "",
                      synthesizer=label("tts", self.request["tts"]["name"]) if self.tts else "",
                      outdoor=self.frontend.outdoor_status() if self.frontend else None)
@@ -806,7 +920,7 @@ class ChannelSession(Conversation):
             return {"model": "" if lower in ("default", "默认") else value}
         if command == "asr":
             choices = self.request.get("asr_choices", {})
-            key = asr_name(value, choices)
+            key = asr_name(value, choices, aliases=self._asr_aliases)
             if key in choices:
                 return {"asr_engine": key}
         if not value and name in self.profiles:

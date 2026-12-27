@@ -313,36 +313,52 @@ def demo_plugin(target, cache, work):
     shutil.copyfile(wheel, example / wheel.name)
 
 
-def companion(target, cache, work, offline):
-    """Ship the optional package independently of the active Python search path."""
-    source = PROJECT / "extensions/companion"
-    staged = work / "companion-source"
+def addon_wheel(target, work, slug, files, *, readme=False):
+    """Build only reviewed sources, outside the default Python search path."""
+    module = "voice_" + slug.replace("-", "_")
+    source = PROJECT / "extensions" / slug.replace("-", "_")
+    staged = work / (slug + "-source")
     staged.mkdir()
-    output = target / "addons/companion"
+    output = target / "addons" / slug
     output.mkdir(parents=True)
     for name in ("pyproject.toml", "LICENSE"):
         shutil.copyfile(source / name, staged / name)
-    for name in lock.COMPANION_FILES:
-        path = staged / "voice_companion" / name
+    if readme:
+        for dest in (staged, output):
+            shutil.copyfile(source / "README.md", dest / "README.md")
+    for name in files:
+        path = staged / module / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / "voice_companion" / name, path)
+        shutil.copyfile(source / module / name, path)
     runtime = target / "runtime"
+    built = work / ("built-" + slug)
     env = plugins.build_env(work, runtime)
     env["SOURCE_DATE_EPOCH"] = "1704067200"
     subprocess.run([
         runtime / "uv.exe", "--no-config", "--no-cache", "--no-python-downloads", "--offline",
         "build", "--wheel", "--no-index", "--find-links", work / "build-backend", "--no-build-logs",
-        "--python", runtime / "python.exe", "--out-dir", work / "built-companion", staged,
+        "--python", runtime / "python.exe", "--out-dir", built, staged,
     ], cwd=work, env=env, check=True)
-    wheel, = (work / "built-companion").glob("voice_companion-*-py3-none-any.whl")
+    wheel, = built.glob(f"{module}-*-py3-none-any.whl")
     with ZipFile(wheel) as package:
-        names = {name.removeprefix("voice_companion/") for name in package.namelist()
-                 if name.startswith("voice_companion/")}
-        if names != set(lock.COMPANION_FILES):
-            raise RuntimeError("Unexpected companion wheel contents")
+        expected = {f"{module}/{name}" for name in files}
+        info = wheel.name.removesuffix("-py3-none-any.whl") + ".dist-info/"
+        names = [name for name in package.namelist() if not name.startswith(info)]
+        if set(names) != expected or len(names) != len(expected):
+            raise RuntimeError(f"Unexpected {slug} wheel contents")
         for name in package.namelist():
-            audit_member(name, package.read(name), [str(work).encode(), str(PROJECT).encode()])
+            data = package.read(name)
+            audit_member(name, data, [str(work).encode(), str(PROJECT).encode()])
+            if name in expected and data != (source / name).read_bytes():
+                raise RuntimeError(f"Changed {slug} wheel file: {name}")
     shutil.copyfile(wheel, output / wheel.name)
+    return output / wheel.name
+
+
+def companion(target, cache, work, offline):
+    wheel = addon_wheel(target, work, "companion", lock.COMPANION_FILES)
+    source = PROJECT / "extensions/companion"
+    output = wheel.parent
     licenses = target / "licenses/companion"
     licenses.mkdir()
     for name, checksum in lock.EXTENSION_WHEELS.items():
@@ -389,6 +405,10 @@ def stage(target, cache, work, offline, version):
     for module in lock.APPLICATION:
         file = source / (module + ".py")
         shutil.copyfile(file, package / file.name)
+    for skill in lock.SKILLS:
+        dest = package / "skills" / skill
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / "skills" / skill, dest)
     for name in ("package_plugins.py", "package_check.py"):
         shutil.copyfile(TOOLS / name, target / "app" / name)
     for name in ("LICENSE", "README.md"):
@@ -397,7 +417,9 @@ def stage(target, cache, work, offline, version):
     docs.mkdir()
     for name in lock.DOCUMENTATION:
         guide = (PROJECT / "docs" / name).read_text(encoding="utf-8")
-        (docs / name).write_text(guide.replace("](../voice/", "](../app/voice/"), encoding="utf-8", newline="\n")
+        dest = docs / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(guide.replace("](../voice/", "](../app/voice/"), encoding="utf-8", newline="\n")
     # End users and their agents need operating instructions, not repository development rules.
     shutil.copyfile(docs / "agent-quickstart.md", target / "AGENTS.md")
     (target / "tools").mkdir()
@@ -410,8 +432,10 @@ def stage(target, cache, work, offline, version):
     notices(target, cache, offline)
     npm = discord_bridge(target, cache, work, offline)
     addon = companion(target, cache, work, offline)
+    ming = addon_wheel(target, work, "ming-tiny", lock.MING_TINY_FILES, readme=True)
     manifest = {
         "optional_companion": addon,
+        "optional_ming_tiny": dict(package=ming.name, sha256=sha(ming), license="MIT"),
         "Voice": {"version": version, "license": "MIT"},
         "CPython": {"version": PY_VERSION, "url": PY_URL, "sha256": PY_DIGEST},
         "Node.js": {"version": NODE_VERSION, "url": NODE_URL, "sha256": NODE_DIGEST},
@@ -433,7 +457,8 @@ def audit_member(name, data, private):
     path = safe_name(name)
     if (path.suffix.lower() in BANNED and name != "runtime/Lib/site-packages/certifi/cacert.pem"
             or path.name.lower().startswith(".env")
-            or path.name.lower() in {"config.json", ".npmrc", "pip.ini", "direct_url.json"}
+            or ".log." in path.name.lower()
+            or path.name.lower() in {"config.json", ".npmrc", "pip.ini", "direct_url.json", "voice.profile"}
             or {".git", ".venv", "__pycache__", "recordings", "models", ".cache"} & {s.lower() for s in path.parts}):
         raise ValueError(f"Unexpected file in the portable distribution: {name}")
     folded = data.lower()
@@ -565,8 +590,13 @@ def check_controller(target, home):
         location = home / "VoiceFramework/Profiles/Voice-packaging-check.ini"
         if not location.is_file() or control("get", "tts.breeze", "top_k")["values"]["top_k"] != 50:
             raise RuntimeError("VoiceCtl rollback or profile isolation failed")
-        if "extension.companion" in first["groups"] or control("plugins", "list")["bundled"] != ["companion"]:
+        if ({"extension.companion", "tts.ming-tiny"}.intersection(first["groups"])
+                or control("plugins", "list")["bundled"] != ["companion", "ming-tiny"]):
             raise RuntimeError("Unexpected extension in the default profile")
+        for command, engine in (("tts-skill", "breeze"), ("asr-skill", "omni_30b")):
+            skill = control(command, engine)
+            if not skill.get("skill") or not control(command, engine, "--known", skill["revision"]).get("unchanged"):
+                raise RuntimeError(f"Missing or inconsistent {engine} skill")
         control("plugins", "install", "companion")
         if "extension.companion" not in control("list")["groups"]:
             raise RuntimeError("Official extension was not registered")
@@ -582,7 +612,26 @@ def check_controller(target, home):
         run_python(target, home, "-c", "import pypdfium2, PIL, tzdata, voice_companion.runtime")
         control("plugins", "rollback")
         if "extension.companion" in control("list")["groups"]:
-            raise RuntimeError("Optional extension is still active after rollback")
+            raise RuntimeError("Companion is still active after rollback")
+        control("plugins", "rollback")
+        control("plugins", "install", "ming-tiny")
+        if not control("schema", "tts.ming-tiny")["fields"].get("model"):
+            raise RuntimeError("Ming settings not discoverable")
+        skill = control("tts-skill", "ming-tiny")
+        if ("[Laughter]" not in skill.get("skill", "")
+                or not control("tts-skill", "ming-tiny", "--known", skill["revision"]).get("unchanged")
+                or control("get", "engines", "tts")["values"]["tts"] != "windows"):
+            raise RuntimeError("Ming skill or default engine mismatch")
+        control("plugins", "remove", "voice-ming-tiny")
+        if "tts.ming-tiny" in control("list")["groups"]:
+            raise RuntimeError("Ming still active after removal")
+        control("plugins", "rollback")
+        if not {"extension.companion", "tts.ming-tiny"}.issubset(control("list")["groups"]):
+            raise RuntimeError("Optional plugin rollback failed")
+        control("plugins", "remove", "voice-ming-tiny")
+        control("plugins", "remove", "voice-companion")
+        if {"extension.companion", "tts.ming-tiny"}.intersection(control("list")["groups"]):
+            raise RuntimeError("Optional plugin is still active after removal")
     finally:
         marker.unlink()
 
@@ -643,6 +692,8 @@ def main():
     validate_lock(project["dependencies"])
     extra = tomllib.loads((PROJECT / "extensions/companion/pyproject.toml").read_text(encoding="utf-8"))["project"]
     validate_lock(extra["dependencies"], packages=lock.EXTENSION_WHEELS)
+    ming = tomllib.loads((PROJECT / "extensions/ming_tiny/pyproject.toml").read_text(encoding="utf-8"))["project"]
+    validate_lock(ming["dependencies"])
     cache, output = args.cache.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="voice-dist-") as folder:

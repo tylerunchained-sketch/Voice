@@ -15,8 +15,8 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from .breeze_protocol import BREEZE_CHAT_DELIVERY
 from .environment import profile_name
-from .models import CHAT_DELIVERY
 from .win_process import ABOVE_NORMAL_PRIORITY_CLASS, ManagedProcess, WindowsJob
 
 DEFAULT_BREEZE_PORT = 28088
@@ -354,13 +354,13 @@ class BreezeTTSClient:
 
     def stream_piece(self, piece, ref_audio, ref_text, *, seed=42, **options):
         return self.stream_speech(
-            piece.text, ref_audio, ref_text, direction=piece.direction or CHAT_DELIVERY,
+            piece.text, ref_audio, ref_text, direction=piece.direction or BREEZE_CHAT_DELIVERY,
             seed=piece.cue_seed if piece.cue_seed is not None else seed + max(0, piece.index),
             **options,
         )
 
     def stream_speech(
-        self, text: str, ref_audio: str, ref_text: str, *, seed: int = 42, direction: str = CHAT_DELIVERY,
+        self, text: str, ref_audio: str, ref_text: str, *, seed: int = 42, direction: str = BREEZE_CHAT_DELIVERY,
         cancelled: Callable[[], bool] | None = None, request_tag: object | None = None,
     ) -> Iterator[tuple[np.ndarray, int, dict]]:
         """Stream a single parser-delimited piece with the same profile as the WebSocket."""

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-ming-tiny"
+version = "0.2.3"
+description = "Ming-3.0-tts-tiny (Q8GB / BF16) streaming TTS plugin for Voice Framework"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26", "scipy>=1.11"]
+
+[project.entry-points."voice.v1.tts"]
+ming-tiny = "voice_ming_tiny:MingTiny"
+
+[tool.setuptools.package-data]
+voice_ming_tiny = ["SKILL.md"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["voice_ming_tiny*"]

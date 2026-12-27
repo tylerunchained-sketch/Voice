@@ -430,9 +430,13 @@ class LivePanelControlsTests(unittest.IsolatedAsyncioTestCase):
         await self.change("barge", False)
         self.assertFalse(transport.barge)
         self.assertEqual(await asyncio.wait_for(transport.sent.get(), 1), dict(type="barge", enabled=False))
+        barge_saved = [e for e in self.events if e["event"] == "settings"]
+        self.assertTrue(barge_saved)
+        self.assertEqual(barge_saved[-1]["options"], {"barge": False})
         transport.ready.clear()
         await self.change("barge", True)
         self.assertTrue(transport.barge)
+        self.assertEqual([e for e in self.events if e["event"] == "settings"][-1]["options"], {"barge": True})
         await asyncio.sleep(0)
         self.assertTrue(transport.sent.empty())
         self.assertFalse(self.runtime.channel_task.done())

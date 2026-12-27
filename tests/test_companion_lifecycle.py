@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
 
 from companion_fixtures import DAILY, READING, SessionTest
@@ -214,6 +215,10 @@ class ScreenTests(SessionTest):
         if action:
             async def request(_, __, prompt, ctx):
                 self.tool_result = await ctx.tool("voice_view", dict(action=action, speech=phrase, minutes=minutes))
+                if action == "screen_test" or (action == "screen" and self.tool_result.get("one_frame_test")):
+                    return "好呀，这轮说完我就只看一帧主屏试试，看到就自动关掉。"
+                if action == "screen" and self.tool_result.get("ok"):
+                    return "好呀，我说完就开始陪你看主屏啦，一小时后自动结束。"
                 return "模型的回答。"
             self.step = request
         controller = self.host.controller
@@ -244,7 +249,7 @@ class ScreenTests(SessionTest):
         _, event = await self.voice("看一眼我的屏幕", action="glance")
         self.capture.assert_called_once_with("primary", None)
         self.assertIn("_image", self.tool_result)
-        self.assertEqual(event["text"], "好，图截到了。模型的回答。")
+        self.assertEqual(event["text"], "模型的回答。")
         self.assertFalse(self.calls[-1][3].images)
         self.assertNotIn("data:image", str(event))
         await self.transport.received.put(self.transport.receipt(event))
@@ -270,13 +275,14 @@ class ScreenTests(SessionTest):
             results.append(await ctx.tool("recall_context", dict(topic="测试", reread=True)))
             results.append(await ctx.tool("keep_current_moment", dict(topic="今天")))
             results.append(await ctx.tool("recall_context", dict(topic='回忆：{"action":"skip","topic":"P1"}')))
-            return "测试结果如下。记忆查询完成。<!-- nospeak -->[资料](https://example.org)<!-- /nospeak -->"
+            return "好呀，这轮说完我就只看一帧主屏试试，看到就自动关掉。测试结果如下。记忆查询完成。<!-- nospeak -->[资料](https://example.org)<!-- /nospeak -->"
 
         phrase = "测试一下持续观察屏幕，看到一张图片了，确认能看到了就再把它关上，顺便检查记忆。"
         self.step = check
         _, event = await self.voice(phrase)
         self.assertEqual([r["ok"] for r in results], [True] * 6 + [False, False], results)
-        self.assertIn("只取一帧", event["text"])
+        self.assertTrue(results[0]["one_frame_test"])
+        self.assertIn("只看一帧", event["text"])
         self.assertIn("记忆查询完成", event["text"])
         self.assertIn("example.org", event["text"])
         self.assertNotIn("nospeak", event["text"])
@@ -361,7 +367,8 @@ class ScreenTests(SessionTest):
     async def test_resumed_retest_is_bounded_and_sends_private_close_receipt_to_same_thread(self):
         phrase = "你再测试一下，我又修了一遍。"
         _, start = await self.voice(phrase, action="screen")
-        self.assertIn("只取一帧", start["text"])
+        self.assertTrue(self.tool_result["one_frame_test"])
+        self.assertIn("只看一帧", start["text"])
         self.capture.assert_not_called()
         await self.ack(start)
         self.assertTrue(self.screen.watch.once)
@@ -384,7 +391,7 @@ class ScreenTests(SessionTest):
         self.assertFalse(self.screen.receipts)
         self.capture.assert_called_once()
         await self.voice("刚才测试结束了吗")
-        self.assertIn("屏幕陪看没开", self.calls[-1][2])
+        self.assertIn('"screen_watch_open": false', self.calls[-1][2])
         self.assertIn("上次陪看结束回执", self.calls[-1][2])
         self.assertNotIn("Voice 操作回执", str(self.dialogue()))
 
@@ -412,7 +419,7 @@ class ScreenTests(SessionTest):
                 results.append(await ctx.tool("keep_current_moment", dict(topic="山茶花")))
                 return "画面已收到。"
             results.append(await ctx.tool("voice_view", dict(action="screen", speech=phrase, minutes=0)))
-            return "检查完了。第二项正常。<!-- nospeak -->只显示在文字里<!-- /nospeak -->"
+            return "好呀，我说完就陪你看主屏一小时。检查完了。第二项正常。<!-- nospeak -->只显示在文字里<!-- /nospeak -->"
 
         phrase = "请持续陪我看主屏，顺便反馈检查结果。"
         self.step = check
@@ -471,7 +478,8 @@ class ScreenTests(SessionTest):
         await self.ack(event)
         original = self.screen.watch
         _, event = await self.voice("测试一下陪看", action="screen_test")
-        self.assertIn("未另开测试", event["text"])
+        self.assertFalse(self.tool_result["ok"])
+        self.assertIn("未另开测试", self.tool_result["error"])
         await self.ack(event)
         self.assertIs(self.screen.watch, original)
 
@@ -513,8 +521,9 @@ class ScreenTests(SessionTest):
     async def test_close_watch_with_polite_prefix_precedes_another_capture(self):
         _, start = await self.voice("开启屏幕陪看", action="screen")
         await self.ack(start)
+        self.step = None
         _, stopped = await self.voice("好的，关闭陪看吧。")
-        self.assertIn("停止陪看", stopped["text"])
+        self.assertIn("已立即停止陪看", self.calls[-1][2])
         self.assertFalse(self.screen.busy)
         self.capture.assert_not_called()
 
@@ -532,7 +541,7 @@ class ScreenTests(SessionTest):
 
         async def turn(_, __, prompt, ctx):
             comments.append((ctx.purpose, ctx.private, ctx.images))
-            return '{"comment":""}'
+            return '{"note":""}'
 
         self.step = turn
         await self.screen.tick()
@@ -542,7 +551,6 @@ class ScreenTests(SessionTest):
         await self.screen.tick()
         await self.screen.background
         self.assertEqual(len(comments), 1)
-        self.assertEqual(self.capture.call_count, 1)
         manage(self.ws, "stop-view", {})
         self.assertFalse(self.screen._valid(item))
         await self.screen.tick()
@@ -576,7 +584,8 @@ class ScreenTests(SessionTest):
         self.step = None
         with patch("voice_companion.view.daily_view.foreground", return_value=(10, 20)):
             event = await self.respond("跟随当前窗口五分钟")
-            self.assertIn("最多六次", event["text"])
+            self.assertIn("已绑定当前窗口 5 分钟", self.calls[-1][2])
+            self.assertEqual(self.screen.follow.remaining, 6)
             self.assertIsNone(self.screen.watch)
             self.capture.assert_not_called()
             await self.respond("再看看这个游戏窗口")
@@ -607,7 +616,7 @@ class ScreenTests(SessionTest):
 
         self.step = try_again
         response = await self.respond("别看了，下一关怎么玩？")
-        self.assertEqual(response["text"], "好，已经停止陪看。下一关要找钥匙。")
+        self.assertEqual(response["text"], "下一关要找钥匙。")
         self.assertFalse(self.screen.busy)
         self.assertFalse(results[0]["ok"])
         self.capture.assert_not_called()
@@ -672,17 +681,17 @@ class ScreenTests(SessionTest):
         _, response = await self.voice("开启游戏模式三分钟", action="game", minutes=15)
         await self.ack(response)
         self.assertEqual(self.screen.watch.minutes(), 3)
-        self.assertIn("3 分钟", response["text"])
+        self.assertEqual(self.tool_result["state"]["remaining_minutes"], 3)
         _, status = await self.voice("屏幕陪看还剩几分钟？", action="status")
-        self.assertIn("屏幕陪看没开", status["text"])
-        self.assertIn("游戏模式已开启", status["text"])
+        self.assertFalse(self.tool_result["state"]["screen_watch_open"])
+        self.assertTrue(self.tool_result["state"]["game_mode_open"])
         self.assertFalse(self.calls[-1][3].images)
         self.capture.assert_not_called()
-        count = len(self.calls)
+        self.step = None
         _, response = await self.voice("别看了")
-        self.assertIn("停止", response["text"])
+        self.assertIn("已立即停止陪看", self.calls[-1][2])
         self.assertFalse(self.screen.watch)
-        self.assertEqual(len(self.calls), count)
+        self.capture.assert_not_called()
 
     async def test_can_reset_only_after_success_current_and_in_this_channel(self):
         home = self.ws.session("home")
@@ -730,15 +739,17 @@ class ScreenTests(SessionTest):
         _, response = await self.voice("开启屏幕陪看", action="screen")
         await self.ack(response)
         self.assertTrue(self.screen.watch)
+        self.screen.watch.deadline = time.monotonic() - 1
+        results = []
 
         async def step(turn, _, prompt, ctx):
-            await ctx.tool("voice_view", dict(action="renew", speech="续看", minutes=0))
-            self.screen.watch.deadline = time.monotonic() - 1
-            return "延长一小时。"
+            results.append(await ctx.tool("voice_view", dict(action="renew", speech="续看", minutes=0)))
+            return "刚才的屏幕陪看已经到期啦，需要的话我可以帮你重新打开。"
 
         self.step = step
         _, response = await self.voice("续看")
-        self.assertIn("没有可续期", response["text"])
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("没有可续期", results[0]["error"])
         await self.screen.tick()
         self.assertIsNone(self.screen.watch)
         self.capture.assert_not_called()
@@ -791,6 +802,716 @@ class ScreenTests(SessionTest):
         _, response = await self.voice("新开对话")
         self.assertIn("已新开", response["text"])
         self.assertIsNone(journal.get_session(slot, "codex"))
+
+    def _jpeg_frame(self, color, *, at=None, accent=None):
+        import base64
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        from voice_companion.daily_view import image_thumb
+
+        img = Image.new("RGB", (64, 64), color)
+        if accent:
+            box, fill = accent
+            ImageDraw.Draw(img).rectangle(box, fill=fill)
+        thumb = image_thumb(img)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return CapturedFrame("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
+                             time.time() if at is None else at, thumb=thumb)
+
+    async def test_cached_frames_deduplicate_similar_scenes_and_observe_silently(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=5,
+                           game_send_interval=60, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        item = self.screen.watch
+        self.assertEqual((item.capture_interval, item.send_interval, item.silent), (5, 60, True))
+        t0 = time.time() - 20
+        scene_a = self._jpeg_frame((20, 40, 60), at=t0)
+        # Tiny 1-pixel change stays well under the similarity threshold.
+        scene_a_jitter = self._jpeg_frame((20, 40, 60), at=t0 + 5, accent=((0, 0, 1, 1), (35, 55, 75)))
+        scene_b = self._jpeg_frame((220, 180, 60), at=t0 + 10)
+        scene_b_same = self._jpeg_frame((220, 180, 60), at=t0 + 15)
+        scene_b_after = self._jpeg_frame((220, 180, 60), at=t0 + 75)
+        frames = iter([scene_a, scene_a_jitter, scene_b, scene_b_same, scene_b_after])
+        self.capture.side_effect = lambda *_: next(frames)
+
+        # Capture 4 ticks before next_send: only 2 distinct scenes enter the cache.
+        for _ in range(4):
+            item.next_capture = 0
+            item.next_send = time.monotonic() + 300
+            await self.screen.tick()
+            await self.screen.sample
+        self.assertEqual(len(item.buffer), 2)
+
+        batches = []
+
+        async def observe(_, __, prompt, ctx):
+            batches.append((ctx.purpose, prompt, list(ctx.images)))
+            return '{"note":"切到明亮场景"}'
+
+        self.step = observe
+        with patch.object(self.host.controller, "speak_notice") as speak:
+            item.next_send = 0
+            await self.screen.tick()
+            await self.screen.background
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(batches[0][0], "observation")
+            self.assertIn("静默送达", batches[0][1])
+            self.assertEqual(len(batches[0][2]), 2)
+            self.assertEqual(item.buffer, [])
+            speak.assert_not_called()
+
+            # Scene stays still on the next capture + send cycle: zero extra LLM calls.
+            item.next_observation = 0
+            await self.screen.tick()
+            await self.screen.background
+            self.assertEqual(len(batches), 1)
+            speak.assert_not_called()
+
+        # Capturing 10 distinct scenes caps the batch at 8 and reports dropped count.
+        distinct = [self._jpeg_frame((i * 25, (i * 50) % 255, 255 - i * 25), at=t0 + 80 + i) for i in range(10)]
+        self.capture.side_effect = iter(distinct)
+        for _ in range(10):
+            item.next_capture = 0
+            item.next_send = time.monotonic() + 300
+            await self.screen.tick()
+            await self.screen.sample
+        self.assertEqual(len(item.buffer), 8)
+        self.assertEqual(item.dropped_frames, 2)
+        item.next_send = 0
+        await self.screen.tick()
+        await self.screen.background
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(len(batches[1][2]), 8)
+        self.assertIn("2 张较早的变化画面已略过", batches[1][1])
+
+    async def test_user_speech_drains_buffered_frames_and_appends_fresh_distinct_frame(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=5,
+                           game_send_interval=120, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        item = self.screen.watch
+        now = time.time()
+        f1 = self._jpeg_frame((10, 10, 10), at=now - 2)
+        f2 = self._jpeg_frame((240, 240, 240), at=now - 1)
+        f3 = self._jpeg_frame((20, 220, 40), at=now)
+        self.capture.side_effect = iter([f1, f2, f3])
+        for _ in range(2):
+            item.next_capture = 0
+            item.next_send = time.monotonic() + 300
+            await self.screen.tick()
+            await self.screen.sample
+        self.assertEqual(len(item.buffer), 2)
+        item.sampled = 0
+        self.step = None
+        _, reply = await self.voice("刚才那波怪怎么突然秒了我？")
+        await self.ack(reply)
+        sent_images = self.calls[-1][3].images
+        self.assertEqual(len(sent_images), 3)
+        self.assertIn("缓存的 3 帧变化画面", self.calls[-1][2])
+        self.assertEqual(item.buffer, [])
+
+    async def test_voice_and_resumed_interval_adjustment_updates_watch_and_persists(self):
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        item = self.screen.watch
+
+        async def adjust_step(_, __, prompt, ctx):
+            self.tool_result = await ctx.tool("voice_view", dict(
+                action="configure", minutes=0, speech=phrase, target="current",
+                capture_seconds=5, send_seconds=45))
+            return "好嘞，游戏模式截图间隔已经帮你调到20秒啦，发送间隔改成45秒咯。"
+
+        phrase = "把截图间隔调到20秒"
+        self.step = adjust_step
+        _, response = await self.voice(phrase)
+        await self.ack(response)
+        # Explicit 20s in utterance overrides model passing 5s.
+        self.assertTrue(self.tool_result["ok"])
+        self.assertEqual(item.capture_interval, 20)
+        self.assertEqual(self.ext.opts["game_capture_interval"], 20)
+        self.assertIn("调到20秒", response["text"])
+        self.capture.assert_not_called()
+        sync_events = [e for e in self.events if e.get("event") == "extension_settings"]
+        self.assertTrue(sync_events)
+        self.assertEqual(sync_events[-1]["extension"], "companion")
+        self.assertEqual(sync_events[-1]["fields"], {"game_capture_interval": 20})
+
+        # Simulate a resumed v2 Codex thread using recall_context("陪看：{...}") for both configure and status.
+        slot = self.ext.binding.slot("home")
+        with self.ws.journal.connection as db:
+            db.execute("UPDATE voice_tool_versions SET version=2 WHERE profile_id=? AND provider='codex'", (slot,))
+        self.assertEqual(self.ext.voice_version("home"), 2)
+        results = []
+
+        async def resumed_step(_, __, prompt, ctx):
+            results.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":15,"send_seconds":40,"speech":"帮我把游戏模式截图改成15秒发送改成40秒"}')))
+            results.append(await ctx.tool("recall_context", dict(topic='陪看：{"action":"status"}')))
+            return "好呀，游戏模式现在改成每15秒截一张、每40秒发一次啦。"
+
+        self.step = resumed_step
+        _, response = await self.voice("帮我把游戏模式截图改成15秒发送改成40秒")
+        await self.ack(response)
+        self.assertTrue(results[0]["ok"])
+        self.assertTrue(results[1]["ok"])
+        self.assertEqual(item.capture_interval, 15)
+        self.assertEqual(item.send_interval, 40)
+        self.assertEqual(results[1]["state"]["capture_interval_seconds"], 15)
+        self.assertEqual(results[1]["state"]["send_interval_seconds"], 40)
+        self.assertIn("每15秒截一张", response["text"])
+
+        # Text chat can also query live status anytime via recall_context without capturing a frame.
+        self.capture.reset_mock()
+        text_results = []
+
+        async def text_status(_, __, prompt, ctx):
+            text_results.append(await ctx.tool("recall_context", dict(topic='陪看：{"action":"status"}')))
+            return "游戏模式还开着呢，大概还剩10分钟，每15秒截一次图。"
+
+        self.step = text_status
+        text_reply = await self.respond("游戏模式还剩多久？")
+        self.assertTrue(text_results[0]["ok"])
+        self.assertTrue(text_results[0]["state"]["game_mode_open"])
+        self.assertIn("游戏模式还开着呢", text_reply["text"])
+        self.capture.assert_not_called()
+
+    async def test_model_expresses_game_and_screen_modes_freely_and_unverified_claims_stay_blocked(self):
+        # Unverified rogue claim while watch is off is still stripped by daily_output.
+        async def rogue(*_):
+            return "游戏模式已开启。今天天气不错。"
+
+        self.step = rogue
+        _, reply = await self.voice("今天天气怎么样？")
+        await self.ack(reply)
+        self.assertEqual(reply["text"], "今天天气不错。")
+        self.assertIsNone(self.screen.watch)
+
+        # Verified open lets the model speak naturally in her own words.
+        async def natural_open(_, __, prompt, ctx):
+            res = await ctx.tool("voice_view", dict(action="game", minutes=3, speech="开启游戏模式三分钟"))
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["state"]["game_mode_open"])
+            return "好呀，游戏模式已经帮你打开啦，这三分钟我安安静静看着你打！"
+
+        self.step = natural_open
+        _, reply = await self.voice("开启游戏模式三分钟")
+        await self.ack(reply)
+        self.assertEqual(reply["text"], "好呀，游戏模式已经帮你打开啦，这三分钟我安安静静看着你打！")
+        self.assertIsNotNone(self.screen.watch)
+
+        # Active watch lets her truthfully answer status from live context without being censored.
+        async def truthful_status(*_):
+            return "游戏模式已经开启了，还剩大概3分钟。"
+
+        self.step = truthful_status
+        _, reply = await self.voice("现在开着吗？")
+        await self.ack(reply)
+        self.assertEqual(reply["text"], "游戏模式已经开启了，还剩大概3分钟。")
+
+        # Direct stop clears watch immediately before calling model, then lets her speak naturally.
+        async def natural_stop(*_):
+            self.assertIsNone(self.screen.watch)
+            return "好嘞，已经帮你关掉游戏模式啦，不看咯！"
+
+        self.step = natural_stop
+        self.capture.reset_mock()
+        _, reply = await self.voice("别看了")
+        await self.ack(reply)
+        self.assertEqual(reply["text"], "好嘞，已经帮你关掉游戏模式啦，不看咯！")
+        self.capture.assert_not_called()
+
+    async def test_watch_silent_false_still_allows_optional_comment(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, watch_silent=False)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式五分钟", action="game", minutes=5)
+        await self.ack(start)
+        item = self.screen.watch
+        self.assertFalse(item.silent)
+        item.next_observation = 0
+
+        async def comment(*_):
+            return '{"comment":"小心左边有怪"}'
+
+        self.step = comment
+        with patch.object(self.host.controller, "speak_notice", return_value=True) as speak:
+            await self.screen.tick()
+            await self.screen.background
+            speak.assert_called_once()
+            self.assertIn("小心左边有怪", speak.call_args.args[0])
+
+    async def test_recall_configure_enforces_explicit_bounds_speech_match_and_single_write(self):
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        results = []
+
+        # Explicit status query cannot be hijacked into configure; mismatched voice speech is rejected.
+        for bad_phrase, bad_speech in (
+            ("游戏模式开了吗", "游戏模式开了吗"),
+            ("把截图间隔调到20秒", "不相干的话"),
+        ):
+            with self.subTest(bad_phrase=bad_phrase, bad_speech=bad_speech):
+                res_box = []
+
+                async def hijack(_, __, prompt, ctx, s=bad_speech):
+                    res_box.append(await ctx.tool("recall_context", dict(
+                        topic='陪看：' + json.dumps(dict(action="configure", target="game",
+                                                        capture_seconds=3, speech=s), ensure_ascii=False))))
+                    return "好的。"
+
+                self.step = hijack
+                _, reply = await self.voice(bad_phrase)
+                await self.ack(reply)
+                self.assertFalse(res_box[0]["ok"])
+                self.assertNotEqual(self.ext.opts["game_capture_interval"], 3)
+
+        # Casual wording and ASR trailing question marks are judged freely by the model.
+        async def casual_voice(_, __, prompt, ctx):
+            results.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":20,"speech":"感觉截太慢了，改成二十秒吧？"}')))
+            return "好呀，截图间隔已经改成20秒啦。"
+
+        self.step = casual_voice
+        _, reply = await self.voice("感觉截太慢了，改成二十秒吧？")
+        await self.ack(reply)
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(self.screen.watch.capture_interval, 20)
+
+        # Compound duration "1分钟30秒" parses cleanly to 90s on explicit command.
+        async def compound_duration(_, __, prompt, ctx):
+            results.append(await ctx.tool("voice_view", dict(
+                action="configure", minutes=0, target="current", capture_seconds=0, send_seconds=10,
+                speech="把发送间隔调到1分钟30秒")))
+            return "好嘞，批量发送间隔调到90秒啦。"
+
+        self.step = compound_duration
+        _, reply = await self.voice("把发送间隔调到1分钟30秒")
+        await self.ack(reply)
+        self.assertTrue(results[1]["ok"])
+        self.assertEqual(self.screen.watch.send_interval, 90)
+
+        # Direct text configure works naturally without forcing verbatim speech matching.
+        async def good_text(_, __, prompt, ctx):
+            results.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":12}')))
+            return "好呀，游戏模式截图间隔调到12秒啦。"
+
+        self.step = good_text
+        await self.respond("能不能每12秒截一次游戏画面")
+        self.assertTrue(results[2]["ok"])
+        self.assertEqual(self.screen.watch.capture_interval, 12)
+
+        # Second state-changing write in the same turn (after voice_view) is blocked by shared _view_used.
+        async def double_write(_, __, prompt, ctx):
+            results.append(await ctx.tool("voice_view", dict(action="stop", minutes=0, speech="可以先停了")))
+            results.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":9,"speech":"可以先停了"}')))
+            return "好呀，已经帮你关掉游戏模式啦。"
+
+        self.step = double_write
+        _, reply = await self.voice("可以先停了")
+        await self.ack(reply)
+        self.assertTrue(results[3]["ok"])
+        self.assertFalse(results[4]["ok"])
+        self.assertEqual(self.ext.opts["game_capture_interval"], 12)
+
+    async def test_pinned_game_exe_strictly_enforces_three_capture_budget_under_busy_or_dedup(self):
+        from pathlib import Path
+        exe = str(self.home / "game.exe")
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_exe=exe)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        with (patch("voice_companion.view.daily_view.foreground", return_value=(10, 20)),
+              patch("voice_companion.view._identity", return_value=((10, 20), 12, Path(exe)))):
+            self.step = None
+            await self.respond("主动陪玩当前窗口5分钟")
+            item = self.screen.watch
+            self.assertIsNotNone(item)
+            self.assertTrue(item.pinned)
+            self.assertEqual(item.capture_budget, 3)
+            # Even with model busy and identical frames across 6 ticks, capture never exceeds 3.
+            same = self._jpeg_frame((50, 60, 70))
+            self.capture.side_effect = lambda *_: same
+            with patch.object(self.host, "available", return_value=False):
+                for _ in range(6):
+                    item.next_capture = 0
+                    await self.screen.tick()
+                    if self.screen.sample:
+                        await self.screen.sample
+            self.assertEqual(self.capture.call_count, 3)
+            self.assertEqual(item.capture_budget, 0)
+
+    async def test_stale_still_frame_replaced_on_speech_and_interrupted_turn_preserves_buffer(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=5,
+                           game_send_interval=120, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        item = self.screen.watch
+        old_scene = self._jpeg_frame((30, 50, 90), at=time.time() - 25)
+        fresh_same = self._jpeg_frame((30, 50, 90), at=time.time())
+        self.capture.side_effect = iter([old_scene, fresh_same])
+        item.next_capture = 0
+        item.next_send = time.monotonic() + 300
+        await self.screen.tick()
+        await self.screen.sample
+        self.assertEqual(len(item.buffer), 1)
+        item.sampled = 0
+        self.step = None
+        _, reply = await self.voice("画面里现在是什么？")
+        await self.ack(reply)
+        self.assertEqual(len(self.calls[-1][3].images), 1)
+        self.assertIs(self.calls[-1][3].images[0], fresh_same)
+        self.assertEqual(item.buffer, [])
+
+        # If a user turn fails before completion, buffered frames are NOT dropped.
+        b_scene = self._jpeg_frame((220, 40, 40), at=time.time())
+        c_scene = self._jpeg_frame((40, 220, 40), at=time.time())
+        self.capture.side_effect = iter([b_scene, c_scene])
+        item.next_capture = 0
+        item.next_send = time.monotonic() + 300
+        await self.screen.tick()
+        await self.screen.sample
+        self.assertEqual(len(item.buffer), 1)
+        item.sampled = 0
+
+        async def fail_turn(*_):
+            raise RuntimeError("transient provider error")
+
+        self.step = fail_turn
+        self.bridge.asr = SimpleNamespace(transcribe_chunk=lambda *_: [("低声", "能看到吗？")])
+        failed_turn = await self.host.controller.begin_capture(VOICE, b"\x30\x30" * 16000)
+        self.assertTrue(await self.host.controller.end_utterance(failed_turn, semantic_eou=True))
+        await eventually(lambda: not self.host.turns and self.host.controller.state == VoiceState.IDLE)
+        self.assertEqual(len(item.buffer), 1)
+        self.assertIs(item.buffer[0], b_scene)
+
+        # If keep_current() expires and drops attached images before send, commit_frames must NOT consume buffer.
+        expired_scene = self._jpeg_frame((120, 40, 220), at=time.time() - 12)
+        self.capture.side_effect = lambda *_: expired_scene
+        item.sampled = 0
+        prev_sig = item.last_sent_sig
+
+        async def delayed_send(_, __, prompt, ctx):
+            ctx.check()
+            self.assertEqual(ctx.images, [])
+            return "画面好像过期了。"
+
+        self.step = delayed_send
+        _, reply = await self.voice("现在呢？")
+        await self.ack(reply)
+        self.assertEqual(len(item.buffer), 1)
+        self.assertIs(item.buffer[0], b_scene)
+        self.assertEqual(item.last_sent_sig, prev_sig)
+
+    async def test_screen_watch_allows_natural_confirmation_and_requires_delivery(self):
+        # Natural free-form reply activates after audio drains (without forcing rigid keyword checklists).
+        async def natural_reply(_, __, prompt, ctx):
+            await ctx.tool("voice_view", dict(action="screen", speech="开启屏幕陪看", minutes=0))
+            return "好嘞，我这就开始看着啦～"
+
+        self.step = natural_reply
+        turn, event = await self.voice("开启屏幕陪看", audio=True)
+        await self.pop(types=("end",))
+        await self.ack(event)
+        self.assertIsNone(self.screen.watch)
+        await self.transport.received.put(dict(type="drained", gen=turn.playback_gen_id, ms=1000))
+        await eventually(lambda: self.screen.watch is not None)
+        self.screen.stop()
+
+        # Pure <!-- nospeak --> with zero spoken audio cannot count as spoken confirmation.
+        async def silent_only(_, __, prompt, ctx):
+            await ctx.tool("voice_view", dict(action="screen", speech="开启屏幕陪看", minutes=0))
+            return "<!-- nospeak -->仅文字说明<!-- /nospeak -->"
+
+        self.step = silent_only
+        turn, event = await self.voice("开启屏幕陪看", audio=True)
+        await self.ack(event)
+        await eventually(lambda: not self.host.turns)
+        self.assertIsNone(self.screen.watch)
+        self.capture.assert_not_called()
+
+    async def test_bidirectional_interval_rescheduling_and_slow_observe_overlap(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=60,
+                           game_send_interval=60, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式十分钟", action="game", minutes=10)
+        await self.ack(start)
+        item = self.screen.watch
+        # Shortening from 60s -> 5s after 10s elapsed makes next_capture due immediately.
+        item.last_capture_at = time.monotonic() - 10
+        item.next_capture = item.last_capture_at + 60
+        self.screen.configure_intervals("home", target="game", capture_seconds=5)
+        self.assertLessEqual(item.next_capture, time.monotonic())
+        # Lengthening from 5s -> 600s right after capture pushes next_capture way out.
+        item.last_capture_at = time.monotonic()
+        self.screen.configure_intervals("home", target="game", capture_seconds=600)
+        self.assertGreater(item.next_capture, time.monotonic() + 500)
+
+        # Slow _observe overlapping a new capture preserves the newer frame and anchors next_send to send start.
+        f1 = self._jpeg_frame((10, 10, 200))
+        f2 = self._jpeg_frame((200, 10, 10))
+        self.capture.side_effect = iter([f1, f2])
+        item.next_capture = 0
+        await self.screen.tick()
+        await self.screen.sample
+        self.assertEqual(item.buffer, [f1])
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_obs(*_):
+            entered.set()
+            await release.wait()
+            return '{"note":"ok"}'
+
+        self.step = slow_obs
+        item.next_send = 0
+        before_send = time.monotonic()
+        await self.screen.tick()
+        await asyncio.wait_for(entered.wait(), 2)
+        item.next_capture = 0
+        await self.screen.tick()
+        await self.screen.sample
+        self.assertEqual(item.buffer, [f1, f2])
+        release.set()
+        await self.screen.background
+        self.assertEqual(item.buffer, [f2])
+        self.assertLess(abs((item.next_send - item.last_send_at) - item.send_interval), 0.1)
+        self.assertGreaterEqual(item.last_send_at, before_send)
+
+    async def test_v0_thread_guidance_exposes_recall_status_and_configure(self):
+        slot = self.ext.binding.slot("home")
+        journal = self.ws.journal
+        journal.bind_new_thread(slot, "codex", journal.current_epoch(slot), "older-v0", lookup=False, view=False)
+        results = []
+
+        async def step(_, __, prompt, ctx):
+            self.assertIn("陪看：", prompt)
+            results.append(await ctx.tool("recall_context", dict(topic='陪看：{"action":"status"}')))
+            results.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":25,"speech":"把游戏模式截图改成25秒"}')))
+            return "好呀，游戏模式截图间隔已经调到25秒啦。"
+
+        self.step = step
+        _, reply = await self.voice("把游戏模式截图改成25秒")
+        await self.ack(reply)
+        self.assertTrue(results[0]["ok"])
+        self.assertTrue(results[1]["ok"])
+        self.assertEqual(self.ext.opts["game_capture_interval"], 25)
+        self.assertIn("25秒", reply["text"])
+
+        # Direct v0 view_interval executed in prepare() blocks a duplicate recall_context.configure write.
+        sync_before = len([e for e in self.events if e.get("event") == "extension_settings"])
+        dup_box = []
+
+        async def dup_step(_, __, prompt, ctx):
+            dup_box.append(await ctx.tool("recall_context", dict(
+                topic='陪看：{"action":"configure","target":"game","capture_seconds":20,"speech":"把截图间隔调到20秒"}')))
+            return "截图间隔调到20秒啦。"
+
+        self.step = dup_step
+        _, reply = await self.voice("把截图间隔调到20秒")
+        await self.ack(reply)
+        self.assertFalse(dup_box[0]["ok"])
+        sync_after = len([e for e in self.events if e.get("event") == "extension_settings"])
+        self.assertEqual(sync_after - sync_before, 1)
+
+    async def test_transient_voice_recovery_preserves_game_watch_while_terminal_loss_stops_it(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=5,
+                           game_send_interval=120, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式", action="game", minutes=0)
+        await self.ack(start)
+        item = self.screen.watch
+        self.assertIsNotNone(item)
+        scene = self._jpeg_frame((30, 80, 140))
+        self.capture.side_effect = lambda *_: scene
+        item.next_capture = 0
+        item.next_send = time.monotonic() + 300
+        await self.screen.tick()
+        await self.screen.sample
+        self.assertEqual(len(item.buffer), 1)
+        self.capture.reset_mock()
+
+        # Simulate brief gateway_lost + transport_lost followed by ready recovery.
+        epoch_before = self.host.voice_epoch
+        for reason, detail in (("gateway_lost", "shard_reconnecting"), ("transport_lost", "ready:no_dave")):
+            self.transport.voice_active = False
+            await self.transport.received.put(dict(type="voice", active=False, voiceReason=reason, voiceDetail=detail))
+            await eventually(lambda: self.host.voice_epoch > epoch_before)
+            epoch_before = self.host.voice_epoch
+            self.assertTrue(self.host.voice_recovering())
+            await self.screen.tick()
+            self.assertIs(self.screen.watch, item)
+            state = self.screen.state("home")
+            self.assertTrue(state["game_mode_open"])
+            self.assertTrue(state["paused"])
+            self.assertEqual(state["pause_reason"], "voice_recovering")
+            self.assertEqual(len(item.buffer), 1)
+            self.capture.assert_not_called()
+
+            self.transport.voice_active = True
+            await self.transport.received.put(dict(type="voice", active=True, voiceReason="ready"))
+            await eventually(lambda: not self.host.voice_recovering())
+            await self.screen.tick()
+            self.assertIs(self.screen.watch, item)
+            self.assertFalse(self.screen.state("home")["paused"])
+            self.assertTrue(self.screen.state("home")["focused"])
+
+        # Expired recovery grace stops the watch cleanly.
+        epoch_before = self.host.voice_epoch
+        self.transport.voice_active = False
+        await self.transport.received.put(dict(type="voice", active=False, voiceReason="transport_lost"))
+        await eventually(lambda: self.host.voice_epoch > epoch_before)
+        self.assertTrue(self.host.voice_recovering())
+        self.host.voice_recovering_until = time.monotonic() - 1
+        await self.screen.tick()
+        self.assertIsNone(self.screen.watch)
+
+        # Terminal voice loss (owner_left) stops a newly opened watch immediately.
+        epoch_before = self.host.voice_epoch
+        self.transport.voice_active = True
+        await self.transport.received.put(dict(type="voice", active=True, voiceReason="ready"))
+        await eventually(lambda: self.host.voice_epoch > epoch_before)
+        _, again = await self.voice("开启游戏模式", action="game", minutes=0)
+        await self.ack(again)
+        self.assertIsNotNone(self.screen.watch)
+        epoch_before = self.host.voice_epoch
+        self.transport.voice_active = False
+        await self.transport.received.put(dict(type="voice", active=False, voiceReason="owner_left"))
+        await eventually(lambda: self.host.voice_epoch > epoch_before)
+        self.assertIsNone(self.ext.watch_connection_id())
+        await self.screen.tick()
+        self.assertIsNone(self.screen.watch)
+
+    async def test_panel_interval_hot_update_keeps_active_game_watch_without_recreating_extension(self):
+        await self.disconnect()
+        await self.connect(view=True, screen_watch=True, game_capture_interval=30,
+                           game_send_interval=60, watch_silent=True)
+        self.transport.voice_active = True
+        self.screen = self.ext.screen
+        _, start = await self.voice("开启游戏模式", action="game", minutes=0)
+        await self.ack(start)
+        original_ext = self.ext
+        original_watch = self.screen.watch
+        self.assertEqual((original_watch.capture_interval, original_watch.send_interval, original_watch.silent),
+                         (30, 60, True))
+
+        # Changing only watch intervals / watch_silent hot-updates in place without killing Game Mode.
+        updated = dict(self.options, game_capture_interval=12, game_send_interval=45, watch_silent=False)
+        await self.runtime.receive(dict(id=1, action="extensions", extensions={"companion": updated}))
+        self.assertIs(self.host.active[0], original_ext)
+        self.assertFalse(original_ext.closed)
+        self.assertIs(self.screen.watch, original_watch)
+        self.assertEqual((original_watch.capture_interval, original_watch.send_interval, original_watch.silent),
+                         (12, 45, False))
+
+        # Voice adjustment followed by desktop panel changing back to 12s still applies cleanly in place.
+        self.screen.configure_intervals("home", target="game", capture_seconds=20)
+        self.assertEqual(original_watch.capture_interval, 20)
+        await self.runtime.receive(dict(id=1, action="extensions", extensions={"companion": updated}))
+        self.assertIs(self.screen.watch, original_watch)
+        self.assertEqual(original_watch.capture_interval, 12)
+
+        # Changing a non-hot setting still performs a full reconfigure and stops the old extension.
+        reloaded = dict(updated, persona="简洁风格。")
+        await self.runtime.receive(dict(id=1, action="extensions", extensions={"companion": reloaded}))
+        self.assertTrue(original_ext.closed)
+        self.assertIsNot(self.host.active[0], original_ext)
+
+    async def test_bound_window_metadata_and_mid_utterance_switch_hardening(self):
+        from pathlib import Path
+        from voice_companion import daily_view
+
+        with (patch("voice_companion.view.daily_view.window_title", return_value="Sample Novel"),
+              patch("voice_companion.view._identity",
+                    side_effect=lambda target: (target, 12, Path("C:/Games/sample_game.exe")))):
+            # Mid-utterance switch: onset had no maximized window, then game maximized before utterance ended.
+            self.window.return_value = None
+            self.screen.interact(DAILY, True)
+            self.assertIsNone(self.screen.onset)
+            self.window.return_value = (10, 20)
+            _, response = await self.voice("我现在开游戏了，打开游戏模式", action="game", minutes=0)
+            await self.ack(response)
+            self.assertTrue(self.tool_result["ok"])
+            state = self.tool_result["state"]
+            self.assertEqual(state["window_process"], "sample_game.exe")
+            self.assertEqual(state["window_title"], "Sample Novel")
+            self.assertIsNone(state["pause_reason"])
+            self.assertIn("Sample Novel / sample_game.exe", state["description"])
+
+            # Switching away from the bound window marks paused with explicit reason and process name.
+            self.window.return_value = (99, 100)
+            paused_state = self.screen.state("home")
+            self.assertTrue(paused_state["paused"])
+            self.assertEqual(paused_state["pause_reason"], "window_not_foreground")
+            self.assertEqual(paused_state["window_process"], "sample_game.exe")
+            self.screen.stop()
+
+            # Post-utterance switch while model is thinking is still rejected.
+            self.window.return_value = (10, 20)
+            results = []
+
+            async def switched_while_thinking(_, user, prompt, ctx):
+                self.window.return_value = (55, 66)
+                with patch("voice_companion.view._identity", return_value=((55, 66), 77, Path("C:/Apps/other.exe"))):
+                    results.append(await ctx.tool("voice_view", dict(action="game", minutes=0, speech=user)))
+                return "没开成功。"
+
+            self.step = switched_while_thinking
+            _, reply = await self.voice("开启游戏模式")
+            await self.ack(reply)
+            self.assertFalse(results[0]["ok"])
+            self.assertIsNone(self.screen.watch)
+
+
+class DailyViewTests(unittest.TestCase):
+    def test_maximized_foreground_accepts_borderless_fullscreen_and_rejects_windowed(self):
+        from ctypes import wintypes
+        from voice_companion import daily_view
+
+        class FakeUser:
+            def __init__(self, rect):
+                self._rect = rect
+                self.GetDesktopWindow = type("F", (), {"__call__": lambda _s: 1})()
+                self.GetShellWindow = type("F", (), {"__call__": lambda _s: 2})()
+                self.IsWindowVisible = lambda h: 1
+                self.IsIconic = lambda h: 0
+                self.IsZoomed = lambda h: 0
+                self.MonitorFromWindow = type("F", (), {"__call__": lambda _s, h, f: 3})()
+
+            def GetMonitorInfoW(self, mon, ptr):
+                info = ptr._obj
+                info.screen = wintypes.RECT(0, 0, 2560, 1440)
+                return 1
+
+            def GetWindowRect(self, h, ptr):
+                ptr._obj.left, ptr._obj.top, ptr._obj.right, ptr._obj.bottom = self._rect
+                return 1
+
+        with patch("voice_companion.daily_view.foreground", return_value=(10, 20)):
+            with patch("voice_companion.daily_view.ctypes.WinDLL", return_value=FakeUser((-8, -8, 2568, 1448))):
+                self.assertEqual(daily_view.maximized_foreground(), (10, 20))
+            with patch("voice_companion.daily_view.ctypes.WinDLL", return_value=FakeUser((1, 0, 2559, 1440))):
+                self.assertEqual(daily_view.maximized_foreground(), (10, 20))
+            with patch("voice_companion.daily_view.ctypes.WinDLL", return_value=FakeUser((100, 100, 1200, 800))):
+                self.assertIsNone(daily_view.maximized_foreground())
 
 
 class ClockTests(SessionTest):

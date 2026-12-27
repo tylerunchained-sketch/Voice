@@ -3,17 +3,78 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import patch
 
 from companion_fixtures import READING, SessionTest
 from tools.check_codex import environment, script
+from turn_fixtures import FakeTTS, VOICE, eventually
 from voice.agents import CommandAgent
 
 
 @unittest.skipUnless(os.environ.get("VOICE_TEST_CODEX"), "set VOICE_TEST_CODEX to codex.exe")
 class CodexExtension(SessionTest):
     response_timeout = 40
+
+    async def test_final_deltas_reach_voice_while_responses_endpoint_is_blocked(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        release = threading.Event()
+
+        def reply():
+            yield "海面起风了。接下来"
+            if release.wait(20):
+                yield "有一艘船。"
+
+        port, requests = self.enterContext(script([reply()]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd)))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home))
+        self.transport.voice_active = True
+        controller = self.host.controller
+        controller._speech_available = lambda: True
+        controller._tts = self.bridge.tts = FakeTTS()
+        self.bridge.asr = SimpleNamespace(transcribe_chunk=lambda *_: [("", "请讲讲海浪。")])
+        turn = await controller.begin_capture(VOICE, bytes(32000))
+        await controller.end_utterance(turn, semantic_eou=True)
+        try:
+            await eventually(lambda: self.bridge.tts.pieces, timeout=15)
+            self.assertEqual(self.bridge.tts.pieces[0][1].text, "海面起风了。")
+            self.assertFalse(controller._active.finished_text)
+        finally:
+            release.set()
+        self.assertEqual((await self.pop())["text"], "海面起风了。接下来有一艘船。")
+        await eventually(lambda: len(self.bridge.tts.pieces) == 2)
+        self.assertEqual(len(requests), 1)
+
+    async def test_daily_window_on_start_resume_and_revert(self):
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        port, requests = self.enterContext(script(["第一轮。", "第二轮。", "第三轮。"]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd),
+                                              model="gpt-6.3-astra"))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home), daily_astra_544k=True)
+        key = self.ws.binding.slot("home")
+        for n in range(3):
+            if n == 2:
+                await self.disconnect()
+                await self.connect(agent=agent, daily_astra_544k=False)
+            await self.respond(f"请讲第{n+1}段。")
+            if not n:
+                thread = self.ws.journal.get_session(key, "codex")
+            self.assertEqual(thread, self.ws.journal.get_session(key, "codex"))
+            events = [json.loads(line)["payload"] for path in home.rglob("rollout-*.jsonl")
+                      for line in path.read_text(encoding="utf-8").splitlines()
+                      if '"token_count"' in line and '"model_context_window"' in line]
+            window = events[-1]["info"]["model_context_window"]
+            if n < 2:
+                self.assertEqual(window, 516800)
+            else:
+                self.assertNotEqual(window, 516800)
+        self.assertEqual(len(requests), 3)
 
     def _load(self, kind, name):
         if kind == "agent":
@@ -88,9 +149,9 @@ class CodexExtension(SessionTest):
         executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
         phrase, keep = "你再测试一下我又修了一遍。", "请开启屏幕陪看"
         port, requests = self.enterContext(script([
-            "你好。", ("voice_view", dict(action="screen", minutes=0, speech=phrase)), "已申请测试。",
+            "你好。", ("voice_view", dict(action="screen", minutes=0, speech=phrase)), "好呀，这次只看一帧主屏，测完就自动关掉。",
             '{"received":true}', '{"received":true}',
-            ("voice_view", dict(action="screen", minutes=0, speech=keep)), "好的。",
+            ("voice_view", dict(action="screen", minutes=0, speech=keep)), "好嘞，我说完就开始陪你看主屏一小时。",
             ("life_memory", dict(action="dialogue", topic="再测试一下")), "看到了。", '{"received":true}',
         ]))
         cwd, home, env = environment(self.home, port)
@@ -139,7 +200,7 @@ class CodexExtension(SessionTest):
         await ScreenTests.ack(self, msg)
         last = [i["output"] for i in requests[-1]["input"] if i["type"] == "function_call_output"][-1]
         self.assertIn(phrase, str(last))
-        self.assertIn("只取一帧", str(last))
+        self.assertIn("只看一帧", str(last))
         self.assertNotIn("data:image", str(last))
         self.assertTrue(any("input_image" in json.dumps(i) for i in requests[-1]["input"][-4:]))
         _, stop = await ScreenTests.voice(self, "关闭陪看")

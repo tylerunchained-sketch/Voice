@@ -224,6 +224,15 @@ def validate_group(group, options):
         port, ws = options.get("port", 28088), options.get("ws_port", 0)
         if port == ws or (not ws and port == 65535):
             raise ValueError("Breeze 的 HTTP 与 WebSocket 端口不能相同或超出范围")
+        if "ref_language" in options:
+            from .breeze import REFERENCES, missing_reference
+            language = options["ref_language"]
+            # Keep an empty model-only setup possible. Switching presets
+            # requires a complete pair and never borrows from the other one.
+            configured = language != "zh" or any(options.get(k) for keys in REFERENCES.values() for k in keys)
+            if configured and missing_reference(options):
+                label = "英文" if language == "en" else "中文"
+                raise ValueError(f"请补齐{label}参考音频和对应的逐字稿。")
     elif group == "dictation":
         dictation_text.validate(options)
     elif group == "channel.discord" and options.get("mode") != "voice":

@@ -6,7 +6,28 @@ import threading
 
 from .audio import pcm16
 from .breeze_client import BreezeTTSClient, CHAT_SAMPLING, DEFAULT_BREEZE_PORT
+from .breeze_protocol import BREEZE_PROTOCOL, BREEZE_SKILL_PATH
 from .breeze_ws import BreezeWSClient
+
+
+REFERENCES = {"zh": ("ref_audio", "ref_text"), "en": ("ref_audio_en", "ref_text_en")}
+
+
+def reference_keys(options):
+    # Older configurations already contain the complete Chinese pair.
+    language = options.get("ref_language", "zh")
+    if language not in REFERENCES:
+        raise ValueError("请选择中文或英文参考音色")
+    return REFERENCES[language]
+
+
+def missing_reference(options):
+    return [key for key in reference_keys(options) if not options.get(key, "").strip()]
+
+
+def reference(options):
+    audio, text = reference_keys(options)
+    return options.get(audio, ""), options.get(text, "")
 
 
 def same_server(before, after):
@@ -15,7 +36,7 @@ def same_server(before, after):
         values = dict(root="", executable="", model="", external=False, cpu=False, port=DEFAULT_BREEZE_PORT)
         values.update(options)
         values["ws_port"] = values.get("ws_port") or values["port"] + 1
-        for key in ("ref_audio", "ref_text", "seed", *CHAT_SAMPLING):
+        for key in ("ref_language", *REFERENCES["zh"], *REFERENCES["en"], "seed", *CHAT_SAMPLING):
             values.pop(key, None)
         return values
 
@@ -28,6 +49,14 @@ class Breeze:
         self._cancelled = threading.Event()
 
     @staticmethod
+    def tts_protocol():
+        return BREEZE_PROTOCOL
+
+    @staticmethod
+    def tts_skill():
+        return BREEZE_SKILL_PATH
+
+    @staticmethod
     def fields():
         return [
             dict(key="external", section="模型", type="bool", label="连接已有本机服务（不启动或关闭它）"),
@@ -38,8 +67,12 @@ class Breeze:
             dict(key="port", type="int", label="HTTP 端口", default=DEFAULT_BREEZE_PORT, min=1, max=65535),
             dict(key="ws_port", type="int", label="WebSocket 端口（0 跟随，−1 使用 HTTP）",
                  default=0, min=-1, max=65535),
-            dict(key="ref_audio", section="音色", type="file", label="参考音频 WAV"),
-            dict(key="ref_text", type="text", label="参考音频逐字稿"),
+            dict(key="ref_language", section="音色", type="choice", label="参考音色", default="zh",
+                 choices=[("中文", "zh"), ("English", "en")]),
+            dict(key="ref_audio", type="file", label="中文参考音频 WAV"),
+            dict(key="ref_text", type="text", label="中文参考音频逐字稿"),
+            dict(key="ref_audio_en", type="file", label="英文参考音频 WAV"),
+            dict(key="ref_text_en", type="text", label="英文参考音频逐字稿"),
             dict(key="seed", section="调音", type="int", label="随机种子", min=0, max=2147483647, default=42),
             dict(key="temperature", type="float", label="温度", default=0.78, min=0, max=5),
             dict(key="cfg_scale", type="float", label="引导系数 CFG", default=1, min=0, max=20),
@@ -48,7 +81,7 @@ class Breeze:
         ]
 
     def configure(self, options):
-        self.reference = (options.get("ref_audio", ""), options.get("ref_text", ""))
+        self.reference = reference(options)
         self.seed = options.get("seed", 42)
         if not (options.get("external") or options.get("root") or
                 (options.get("model") and options.get("executable"))):
@@ -62,19 +95,19 @@ class Breeze:
 
     async def select_voice(self, options):
         """Called under the synthesizer's playback lock, before a new utterance."""
-        reference = (options.get("ref_audio", ""), options.get("ref_text", ""))
+        selected = reference(options)
         sampling = {k: options.get(k, default) for k, default in CHAT_SAMPLING.items()}
         if self.ws:
-            if reference != self.reference:
+            if selected != self.reference:
                 # The previous turn may have been cancelled during registration.
                 self.http.abort_active_request()
                 previous = self.ws
-                self.ws = BreezeWSClient(self.http, *reference, sampling=sampling)
-                self.reference = reference
+                self.ws = BreezeWSClient(self.http, *selected, sampling=sampling)
+                self.reference = selected
                 await previous.close()
             else:
                 self.ws.set_sampling(sampling)
-        self.reference = reference
+        self.reference = selected
         self.seed = options.get("seed", 42)
         self.http.sampling = sampling
 

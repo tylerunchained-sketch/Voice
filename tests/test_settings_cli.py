@@ -107,6 +107,23 @@ class ConfigTests(unittest.TestCase):
         self.call("undo", first["undo_id"])
         self.assertEqual(config.values(self.settings, "cli.agy"), {"effort": "medium"})
 
+    def test_breeze_reference_selection_is_atomic_and_reversible(self):
+        group = "tts.breeze"
+        self.call("set", group, "ref_audio=one.wav", "ref_text=早上好。")
+        self.assertEqual(self.call("get", group, "ref_language")["values"]["ref_language"], "zh")
+        before = revision(self.settings)
+        with self.assertRaisesRegex(ValueError, "英文"):
+            self.call("set", group, "ref_language=en", "ref_audio_en=two.wav")
+        self.assertEqual(revision(self.settings), before)
+        self.call("set", group, "ref_audio_en=two.wav", "ref_text_en=Good morning.")
+        result = self.call("set", group, "ref_language=en")
+        self.assertEqual(config.values(self.settings, group)["ref_language"], "en")
+        self.call("set", group, "top_k=38")
+        self.call("undo", result["undo_id"])
+        self.assertEqual(self.call("get", group, "ref_language")["values"]["ref_language"], "zh")
+        self.assertEqual(config.values(self.settings, group), dict(ref_audio="one.wav", ref_text="早上好。",
+                         ref_audio_en="two.wav", ref_text_en="Good morning.", top_k=38))
+
     def test_undo_rejects_provider_change_that_would_move_a_program(self):
         first = self.call("set", "agent.cli", "provider=agy", "model=branch")
         self.call("set", "agent.cli", "executable=other.exe")
@@ -229,6 +246,58 @@ class ConfigTests(unittest.TestCase):
                 self.call("undo", backup)
         self.assertEqual(self.settings.value("unrelated"), "keep")
         self.assertEqual(config.values(self.settings, "desktop")["speed"], 1.18)
+
+    def test_companion_watch_interval_settings_support_schema_set_get_and_undo(self):
+        companion_dir = str(Path(__file__).resolve().parents[1] / "extensions/companion")
+        if companion_dir not in sys.path:
+            sys.path.insert(0, companion_dir)
+        from voice_companion.settings import fields as companion_fields
+
+        def fake_names(kind):
+            return ["companion"] if kind == "extension" else []
+
+        def fake_describe(kind, name):
+            if (kind, name) == ("extension", "companion"):
+                return companion_fields()
+            raise ValueError(name)
+
+        real_fields = config.fields
+        with (patch("voice.plugins.names", side_effect=fake_names),
+              patch("voice.plugins.describe", side_effect=fake_describe),
+              patch("voice.configuration.fields",
+                    side_effect=lambda g, describe=fake_describe: real_fields(g, describe=fake_describe))):
+            schema_res = self.call("schema", "extension.companion")
+            for key in ("game_capture_interval", "game_send_interval",
+                        "screen_capture_interval", "screen_send_interval", "watch_silent"):
+                self.assertIn(key, schema_res["fields"])
+            set_res = self.call(
+                "set", "extension.companion",
+                "game_capture_interval=20", "game_send_interval=45",
+                "screen_capture_interval=15", "screen_send_interval=90", "watch_silent=false",
+            )
+            self.assertTrue(set_res["changed"])
+            undo_id = set_res["undo_id"]
+            self.assertTrue(undo_id)
+            get_res = self.call(
+                "get", "extension.companion",
+                "game_capture_interval", "game_send_interval",
+                "screen_capture_interval", "screen_send_interval", "watch_silent",
+            )
+            self.assertEqual(get_res["values"], dict(
+                game_capture_interval=20, game_send_interval=45,
+                screen_capture_interval=15, screen_send_interval=90, watch_silent=False,
+            ))
+            with self.assertRaises(ValueError):
+                self.call("set", "extension.companion", "game_capture_interval=1")
+            undo_res = self.call("undo", undo_id)
+            self.assertTrue(undo_res["changed"])
+            after_undo = self.call(
+                "get", "extension.companion",
+                "game_capture_interval", "game_send_interval", "watch_silent",
+            )
+            self.assertEqual(after_undo["values"], dict(
+                game_capture_interval=30, game_send_interval=60, watch_silent=True,
+            ))
 
 
 class LiveConfigTests(unittest.TestCase):

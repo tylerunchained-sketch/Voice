@@ -2,18 +2,181 @@
 import unittest
 
 import companion_fixtures  # noqa: F401
-from voice_companion.daily_output import daily_opening, daily_reply, looks_like_receipt
+from voice.breeze_protocol import BREEZE_PROTOCOL
+from voice_companion.daily_output import Dialogue, daily_opening, daily_reply, looks_like_receipt
 from voice.voice_protocol import VoiceProtocolParser
 
 
-def render(*deltas):
-    parser = VoiceProtocolParser()
+def render(*deltas, protocol=BREEZE_PROTOCOL):
+    parser = VoiceProtocolParser(protocol=protocol)
     chunks = [parser.feed(delta, flush_opening=True) for delta in deltas] + [parser.finish()]
     return ("".join(chunk.visible for chunk in chunks),
             "".join(piece.text for chunk in chunks for piece in chunk.pieces))
 
 
 class ReceiptAutonomy(unittest.TestCase):
+    def test_inverted_control_keeps_sentence_break_and_never_speaks_action(self):
+        prefix = "我们沿着河堤一路走到桥下"
+        for action, target in (("然后我已经帮你关闭了", "游戏模式"),
+                               ("然后我已经帮你打开了", "屏幕陪看"),
+                               ("我刚才已经帮你定好了", "闹钟")):
+            for stop, rest in (("。", "天气真好。"), ("！", ""), ("？", "我们出发吧。")):
+                raw = f"{prefix}，{action}，{target}{stop}{rest}"
+                for size in (1, 5, len(raw)):
+                    with self.subTest(raw=raw, size=size):
+                        dialogue = Dialogue(spoken=True)
+                        parts = [dialogue.feed(raw[i:i+size]) for i in range(0, len(raw), size)]
+                        parts.append(dialogue.finish())
+                        self.assertEqual("".join(parts), prefix + stop + rest)
+                        self.assertNotIn(action, render(*parts)[1])
+
+    def test_closed_fence_at_eof_survives_receipt_filter_without_being_read(self):
+        for fence, newline in (("\x60\x60\x60", "\n"), ("~~~", "\r\n")):
+            code = newline.join([fence + "python", "print(123)", fence])
+            answer = "下面是代码。" + newline + code
+            raw = "我已保存。" + answer
+            for size in (1, 7, len(raw)):
+                with self.subTest(fence=fence, size=size):
+                    dialogue = Dialogue(spoken=True)
+                    parts = [dialogue.feed(raw[i:i+size]) for i in range(0, len(raw), size)]
+                    parts.append(dialogue.finish())
+                    self.assertEqual(render(*parts), (answer, "下面是代码。"))
+            for broken in (raw[:-1], raw + " unfinished"):
+                self.assertNotIn("print", daily_reply(broken, None))
+
+    def test_inverted_english_control_keeps_period_and_following_space(self):
+        prefix = "We walked along the river to the bridge"
+        for action in ("I have turned off, game mode", "I have set, an alarm"):
+            raw = prefix + ", " + action + ". It was sunny."
+            for size in (1, 5, len(raw)):
+                with self.subTest(action=action, size=size):
+                    dialogue = Dialogue(spoken=True)
+                    text = "".join(dialogue.feed(raw[i:i+size]) for i in range(0, len(raw), size))
+                    self.assertEqual(text + dialogue.finish(), prefix + ". It was sunny.")
+
+    def test_ascii_word_reaches_tts_before_rest_of_reviewed_clause(self):
+        for word, separator in (("Python", "，"), ("Python", ", "), ("R", "；"), ("http", "; "),
+                                ("Dataset", "，"), ("offset", ", ")):
+            with self.subTest(word=word, separator=separator):
+                dialogue, parser = Dialogue(spoken=True), VoiceProtocolParser()
+                phrase = "今天我们打算一起学习 " + word
+                delta = dialogue.feed(phrase + separator)
+                first = parser.feed(delta, reviewed=True, stream_target=30, clause_end=dialogue.clause_end)
+                self.assertEqual([p.text for p in first.pieces], [phrase + separator[0]])
+                self.assertEqual(first.visible, phrase)
+                self.assertFalse(parser.pending_pieces(dialogue.pending()))
+                tail = dialogue.feed("然后练习。") + dialogue.finish()
+                second = parser.feed(tail, reviewed=True, stream_target=30)
+                self.assertEqual(first.visible + second.visible, phrase + separator + "然后练习。")
+                self.assertEqual([p.text for p in second.pieces + parser.finish().pieces], ["然后练习。"])
+
+    def test_word_lookahead_still_filters_addresses_and_ids(self):
+        for left, right in (("http", "s://example.org/path"), ("src", "/lib/example.py"),
+                            ("01234567", "89abcdef")):
+            with self.subTest(left=left):
+                parser = VoiceProtocolParser()
+                prefix = "接下来我们看看这份资料 "
+                first = parser.feed(prefix + left, reviewed=True, stream_target=30)
+                self.assertFalse(first.pieces)
+                self.assertEqual(first.visible, prefix)
+                second = parser.feed(right, reviewed=True, stream_target=30, clause_end="，")
+                last = parser.feed("，继续。", reviewed=True, stream_target=30)
+                chunks = [first, second, last, parser.finish()]
+                self.assertEqual("".join(c.visible for c in chunks), prefix + left + right + "，继续。")
+                self.assertEqual("".join(p.text for c in chunks for p in c.pieces), prefix.strip() + "，继续。")
+
+    def test_reviewed_speech_is_exact_across_arbitrary_chunks_and_late_salvage(self):
+        for raw in (
+            "河面起风了。嗯，我已保存。船快到了。",
+            "河面起风了。我已保，存了。船快到了。",
+            "河面起风了。游戏模<!-- tone: 轻快 -->式已关闭。",
+            "河面起风了。![图片](https://example.org/a)船快到了。",
+            "河面起风了。D:\\fiction\\private.txt。船快到了。",
+            "河面起风了。船快到了。<oai-mem-citation>private</oai-mem-citation>",
+            "我们沿着河堤一路走到桥下，我已保存。",
+            "我们沿着河堤一路走到桥下，我已保，存了。船快到了。",
+            "我们沿着河堤一路走到桥下，我已保<!-- nospeak -->旁白<!-- /nospeak -->存了。船快到了。",
+            "我们沿着河堤一路走到桥下，D:\\fiction\\private.txt。",
+            "我刚才帮你看了一下游戏模式，已经关闭了。天气真好。",
+        ):
+            for size in (1, 2, 5, len(raw)):
+                with self.subTest(raw=raw, size=size):
+                    dialogue = Dialogue(spoken=True)
+                    chunks = [dialogue.feed(raw[i:i+size]) for i in range(0, len(raw), size)]
+                    chunks.append(dialogue.finish())
+                    self.assertEqual("".join(chunks), daily_reply(raw, None))
+
+    def test_filtered_tail_keeps_closed_core_and_code_without_new_receipts(self):
+        for prefix in ("<!-- core -->今天天气很好。<!-- /core -->",
+                       "今天天气很好。\n\x60\x60\x60python\nprint(123)\n\x60\x60\x60\n船快到了。"):
+            dialogue = Dialogue(spoken=True)
+            text = "".join(dialogue.feed(c) for c in prefix + "我已保存。") + dialogue.finish()
+            self.assertEqual(text, prefix)
+            parser = VoiceProtocolParser()
+            pieces = parser.feed(text + "后面的话。", stream_target=30).pieces + parser.finish().pieces
+            self.assertFalse(pieces[-1].core_point)
+            self.assertNotIn("print", "".join(piece.text for piece in pieces))
+
+    def test_unclosed_markup_keeps_reviewable_pending_prose(self):
+        for prefix, partial in (("船上有一盏灯。", "<!-- tone: 轻快"), ("接下来我们去", "（公园"),
+                                ("还有三件事，第一件是", "**重点"), ("你看这个 ", "[链接](https://ex")):
+            dialogue = Dialogue(spoken=True)
+            released = dialogue.feed(prefix + partial)
+            self.assertEqual(released + dialogue.pending(), prefix)
+            self.assertEqual(released + dialogue.pending(), prefix)
+
+    def test_compound_stops_and_closing_quotes_are_chunk_invariant(self):
+        for text in ("今天真的太离谱了？！不可能吧。", "他说：“今天天气真好。”接下来我们去海边吧。",
+                     "这怎么可能？！快来看看。", "……真的吗？好像是这样。", "没想到啊！……真的吗？"):
+            for companion in (True, False):
+                for size in (1, 2, len(text)):
+                    with self.subTest(text=text, companion=companion, size=size):
+                        parser = VoiceProtocolParser()
+                        dialogue = Dialogue(spoken=True) if companion else None
+                        pieces = []
+                        for i in range(0, len(text), size):
+                            chunk = text[i:i+size]
+                            delta = dialogue.feed(chunk) if companion else chunk
+                            if delta:
+                                pieces.extend(parser.feed(delta, stream_target=30, reviewed=companion).pieces)
+                        if companion:
+                            pieces.extend(parser.feed(dialogue.finish(), stream_target=30).pieces)
+                        pieces.extend(parser.finish().pieces)
+                        self.assertEqual("".join(p.text for p in pieces), text)
+                        self.assertFalse(any(p.text.startswith(("”", "！")) for p in pieces))
+
+    def test_streamed_tones_cues_code_and_screen_only_blocks(self):
+        for prefix, expected in (
+            ("<!-- tone: 自然 2 -->你看那边。<!-- cue: [长叹] -->有一只鸟。", "你看那边。[叹气]有一只鸟。"),
+            ("你看那边。<!-- cue: [调侃笑] -->有一只鸟。", "你看那边。[笑]有一只鸟。"),
+        ):
+            raw = (prefix + "\n\x60\x60\x60python\nprint(123)\n\x60\x60\x60\n"
+                   "<!-- nospeak -->[来源](https://example.org)<!-- /nospeak -->海面起风了。船")
+            for size in (1, 4, len(raw)):
+                dialogue, parser = Dialogue(spoken=True, protocol=BREEZE_PROTOCOL), VoiceProtocolParser(protocol=BREEZE_PROTOCOL)
+                pieces = []
+                for i in range(0, len(raw), size):
+                    delta = dialogue.feed(raw[i:i+size])
+                    if delta:
+                        pieces.extend(parser.feed(delta, stream_target=30, reviewed=True).pieces)
+                self.assertEqual([p.text for p in pieces], [expected, "海面起风了。"])
+                self.assertEqual(pieces[0].cue_seed, 43)
+                self.assertEqual(pieces[0].pace_long_sigh, "长叹" in prefix)
+                self.assertEqual(dialogue.pending(), "船")
+                self.assertEqual(dialogue.finish(), "船")
+
+    def test_clause_release_and_unspoken_snapshot_leave_both_parsers_intact(self):
+        dialogue, parser = Dialogue(spoken=True), VoiceProtocolParser()
+        phrase = "我们沿着河堤一路走到桥下，"
+        delta = dialogue.feed(phrase + "下一段")
+        self.assertEqual(delta, phrase[:-1])
+        result = parser.feed(delta, stream_target=30, reviewed=True, clause_end=dialogue.clause_end)
+        self.assertEqual(result.pieces[0].text, phrase)
+        for _ in range(2):
+            self.assertEqual([p.text for p in parser.pending_pieces(dialogue.pending())], ["下一段"])
+        self.assertEqual(dialogue.feed("还没说完。继续"), "，下一段还没说完。")
+        self.assertEqual(dialogue.finish(), "继续")
+
     def test_short_openings_keep_model_punctuation_across_stream_boundaries(self):
         for lead in ("对！", "是！", "没错。", "是的!", "对啊！"):
             with self.subTest(lead=lead):
@@ -111,10 +274,10 @@ class ReceiptAutonomy(unittest.TestCase):
             "[今天阳光很好](https://example.org/weather)。",
         ):
             with self.subTest(prefix=prefix):
-                opening = daily_opening(prefix + "我已保存。")
+                opening = daily_opening(prefix + "我已保存。", protocol=BREEZE_PROTOCOL)
                 self.assertEqual(opening, prefix)
-                self.assertTrue(VoiceProtocolParser().feed(opening, flush_opening=True).pieces)
-                result = daily_reply(prefix + "我已保存。明天也不错。", None)
+                self.assertTrue(VoiceProtocolParser(protocol=BREEZE_PROTOCOL).feed(opening, flush_opening=True).pieces)
+                result = daily_reply(prefix + "我已保存。明天也不错。", None, protocol=BREEZE_PROTOCOL)
                 self.assertTrue(result.startswith(opening))
                 tail = result[len(opening):]
                 visible, spoken = render(opening, tail)
@@ -129,3 +292,53 @@ class ReceiptAutonomy(unittest.TestCase):
                      "<!-- tone: 轻快 -->游戏模式已关闭。", "[我已保存](https://example.org)。"):
             with self.subTest(text=text):
                 self.assertFalse(daily_opening(text))
+
+    def test_verified_view_actions_allow_natural_expression_but_still_block_other_claims(self):
+        self.assertEqual(
+            daily_reply("好呀，游戏模式已经帮你打开啦，陪你玩三分钟！", None, view_claims={"game_open"}),
+            "好呀，游戏模式已经帮你打开啦，陪你玩三分钟！",
+        )
+        self.assertEqual(
+            daily_reply("截图间隔已经帮你调到20秒啦，改好了！", None, view_claims={"view_interval"}),
+            "截图间隔已经帮你调到20秒啦，改好了！",
+        )
+        self.assertEqual(
+            daily_reply("已经帮你把屏幕陪看关掉啦，放心吧。", None, view_claims={"view_stop"}),
+            "已经帮你把屏幕陪看关掉啦，放心吧。",
+        )
+        self.assertEqual(
+            daily_reply("屏幕陪看已经续看一小时啦。", None, view_claims={"screen_renew"}),
+            "屏幕陪看已经续看一小时啦。",
+        )
+        dialogue = Dialogue(spoken=True, view_claims={"game_open"})
+        text = "好呀，游戏模式已经帮你打开啦，陪你玩三分钟！"
+        self.assertEqual(dialogue.feed(text) + dialogue.finish(), text)
+
+        # Fine-grained scope checks: a status query when off, wrong target mode, or unrelated edits stay blocked.
+        self.assertIn("没有确认", daily_reply("游戏模式已开启。", None, view_claims=set()))
+        self.assertIn("没有确认", daily_reply("主屏陪看已经启动了。", None, view_claims=set()))
+        self.assertIn("没有确认", daily_reply("主屏陪看正在运行。", None, view_claims=set()))
+        self.assertIn("没有确认", daily_reply("屏幕陪看已开启。", None, view_claims={"game_open"}))
+        self.assertIn("没有确认", daily_reply("主屏陪看已开启。", None, view_claims={"game_open"}))
+        self.assertIn("没有确认", daily_reply("游戏模式已开启。", None, view_claims={"screen_open"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你关闭游戏模式了。", None, view_claims={"game_open"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你修改了密码。", None, view_claims={"view_interval"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你修改了屏幕密码。", None, view_claims={"view_interval"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你修改了备份间隔。", None, view_claims={"view_interval"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你修改了刷新频率。", None, view_claims={"view_interval"}))
+        self.assertIn("没有确认", daily_reply("我已经帮你修改了密码并将截图间隔调到20秒。", None, view_claims={"view_interval"}))
+        self.assertEqual(
+            daily_reply("我已经帮你修改了密码，截图间隔是20秒。", None, view_claims={"view_interval"}),
+            "截图间隔是20秒。",
+        )
+        self.assertIn("没有确认", daily_reply("游戏模式已开启。", None, view_claims={"view_stop"}))
+
+        # Other unverified claims remain strictly blocked even when a view claim is granted.
+        self.assertEqual(daily_reply("游戏模式已经打开啦。我已经帮你记住这件事了。", None, view_claims={"game_open"}),
+                         "游戏模式已经打开啦。")
+        self.assertEqual(daily_reply("截图间隔调到20秒啦。明早的闹钟定好了。", None, view_claims={"view_interval"}),
+                         "截图间隔调到20秒啦。")
+        self.assertEqual(daily_reply("游戏模式已经打开啦。已新开日常对话。", None, view_claims={"game_open"}),
+                         "游戏模式已经打开啦。")
+        self.assertEqual(daily_reply(r"游戏模式已经打开啦。D:\secret\notes.txt。", None, view_claims={"game_open"}),
+                         "游戏模式已经打开啦。")

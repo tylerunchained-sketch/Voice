@@ -1,0 +1,394 @@
+"""Managed loopback HTTP client and child-process owner for Ming-3.0-tts-tiny."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import threading
+import time
+from typing import Callable, Iterator
+
+import numpy as np
+
+from .protocol import ContinuousResampler, MING_SAMPLE_RATE, VOICE_PLAY_RATE
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 28096
+STARTUP_TIMEOUT_SEC = 240.0
+REQUEST_TIMEOUT_SEC = 180.0
+
+# Never forward free-form errors from the model environment or an external server.
+_ERROR_HINTS = {
+    "FileNotFoundError": "请检查模型或参考音频文件",
+    "PermissionError": "请检查文件访问权限",
+    "ImportError": "请检查独立 Python 环境的依赖和源码目录",
+    "MemoryError": "请检查内存和显存余量",
+    "ValueError": "请检查合成参数和参考音频设置",
+    "FloatingPointError": "推理产生了无效数值",
+}
+
+
+def _http_error(stage: str, response: http.client.HTTPResponse) -> RuntimeError:
+    message = f"Ming {stage}失败 HTTP {response.status}"
+    try:
+        data = json.loads(response.read(4096))
+    except (OSError, http.client.HTTPException, ValueError):
+        data = None
+    code = data.get("error") if isinstance(data, dict) else None
+    if isinstance(code, str) and code in _ERROR_HINTS:
+        message += "，" + _ERROR_HINTS[code]
+    return RuntimeError(message)
+
+
+def _pcm16_to_float(raw: bytes) -> np.ndarray:
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _float_to_pcm16(samples: np.ndarray) -> bytes:
+    if not samples.size:
+        return b""
+    return np.clip(np.rint(samples * 32768.0), -32768, 32767).astype("<i2").tobytes()
+
+
+class MingServerClient:
+    """Spawn (or attach to) the local Ming-3.0-tts-tiny HTTP server and stream 24 kHz PCM."""
+
+    def __init__(
+        self,
+        *,
+        python_executable: str = "",
+        model_dir: str = "",
+        upstream_dir: str = "",
+        port: int = DEFAULT_PORT,
+        device: str = "cuda:0",
+        compile_flow: bool = True,
+        external: bool = False,
+        warmup_ref_audio: str = "",
+        warmup_ref_text: str = "",
+        log_path: str | Path | None = None,
+    ) -> None:
+        self.python_executable = str(python_executable or "").strip()
+        self.model_dir = str(model_dir or "").strip()
+        self.upstream_dir = str(upstream_dir or "").strip()
+        self.port = int(port)
+        if not 1 <= self.port <= 65535:
+            raise ValueError("Ming 端口必须在 1–65535 之间")
+        self.device = str(device or "cuda:0").strip()
+        self.compile_flow = bool(compile_flow)
+        self.external = bool(external)
+        self.warmup_ref_audio = str(warmup_ref_audio or "").strip()
+        self.warmup_ref_text = str(warmup_ref_text or "").strip()
+
+        if log_path is None:
+            from voice.environment import profile_name
+
+            storage = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceFramework" / "MingTiny"
+            if profile := profile_name():
+                storage /= "Voice-" + profile
+            log_path = storage / "ming_server.log"
+        self.log_path = Path(log_path)
+
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen | None = None
+        self._job = None
+        self._instance = self._token = ""
+        self._log_file = None
+        self._ready = False
+        self._active_lock = threading.Lock()
+        self._active_conn: http.client.HTTPConnection | None = None
+        self._active_req_id: str | None = None
+        self._active_tag: object | None = None
+
+    def is_running(self) -> bool:
+        proc = self._proc
+        return self._ready and (self.external or (proc is not None and proc.poll() is None))
+
+    def _check_managed_process(self) -> None:
+        # A stale shared owner must not send speech to a replacement on the same port.
+        if not self.external and not self.is_running():
+            raise RuntimeError("Ming 服务进程未运行，请重新加载语音合成引擎")
+
+    def _health(self, timeout: float = 3.0) -> dict | None:
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
+        try:
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            if resp.status >= 500:
+                raise _http_error("服务加载", resp)
+            data = json.loads(resp.read(4096).decode("utf-8"))
+            if not self.external and (not isinstance(data, dict) or not self._instance
+                                      or data.get("instance") != self._instance):
+                raise RuntimeError("Ming 端口不属于本次启动的服务，请检查端口设置")
+            return data if resp.status == 200 and isinstance(data, dict) else None
+        except (OSError, http.client.HTTPException, ValueError):
+            return None
+        finally:
+            conn.close()
+
+    def _post(self, conn: http.client.HTTPConnection, path: str, body: bytes) -> None:
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if not self.external:
+            # Pin the connection before checking ownership again. A replacement
+            # process on the same port must never receive a previous turn.
+            proc, token = self._proc, self._token
+            if proc is None or not token:
+                raise RuntimeError("Ming 服务进程未运行，请重新加载语音合成引擎")
+            conn.connect()
+            conn.auto_open = False
+            if self._proc is not proc or proc.poll() is not None:
+                raise RuntimeError("Ming 服务进程已退出，请重新加载语音合成引擎")
+            headers["Authorization"] = "Bearer " + token
+        conn.request("POST", path, body=body, headers=headers)
+
+    def _control(self, path: str, body: bytes) -> None:
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=2.0)
+        try:
+            self._post(conn, path, body)
+            conn.getresponse().read(4096)
+        finally:
+            conn.close()
+
+    def start(self, *, cancelled: Callable[[], bool] = lambda: False) -> None:
+        with self._lock:
+            if self.is_running():
+                return
+            self.stop()
+            if self.external:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    if cancelled():
+                        raise RuntimeError("Ming 连接已取消")
+                    info = self._health(timeout=3.0)
+                    if info and info.get("ready"):
+                        self._ready = True
+                        return
+                    time.sleep(0.25)
+                raise RuntimeError(f"无法连接外部 Ming 服务 http://{HOST}:{self.port}/health")
+
+            py = Path(self.python_executable)
+            if not py.is_file():
+                raise FileNotFoundError("找不到 Ming 专用 Python 解释器，请检查设置")
+            if not Path(self.model_dir).is_dir():
+                raise FileNotFoundError("找不到 Ming 模型目录，请检查设置")
+            if not Path(self.upstream_dir).is_dir():
+                raise FileNotFoundError("找不到 Ming-3.0-tts 源码目录，请检查设置")
+
+            # Ensure port is free before launching a managed server.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                if probe.connect_ex((HOST, self.port)) == 0:
+                    raise RuntimeError(f"端口 {self.port} 已被占用，请更换端口或勾选「连接已有本机服务」")
+
+            server_script = Path(__file__).resolve().with_name("server.py")
+            cmd = [
+                str(py),
+                "-u",
+                str(server_script),
+                "--model-dir",
+                self.model_dir,
+                "--upstream-dir",
+                self.upstream_dir,
+                "--host",
+                HOST,
+                "--port",
+                str(self.port),
+                "--device",
+                self.device,
+            ]
+            if not self.compile_flow:
+                cmd.append("--no-compile-flow")
+            from voice.environment import plain_environment
+            from voice.win_process import CREATE_NO_WINDOW, CREATE_SUSPENDED, WindowsJob
+
+            # No reference transcript, reference path or session secret in argv.
+            cmd.append("--managed")
+            self._instance = secrets.token_hex(16)
+            self._token = secrets.token_urlsafe(32)
+            startup = dict(instance=self._instance, token=self._token)
+            if self.warmup_ref_audio and Path(self.warmup_ref_audio).is_file():
+                startup.update(ref_audio=self.warmup_ref_audio, ref_text=self.warmup_ref_text)
+
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_file = self.log_path.open("ab")
+            except OSError:
+                raise RuntimeError("无法打开 Ming 服务日志，请检查配置目录的写入权限") from None
+            try:
+                self._job = WindowsJob()
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=self._log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                    env=plain_environment(),
+                )
+                try:
+                    self._job.adopt_suspended(self._proc.pid)
+                    self._proc.stdin.write(json.dumps(startup, ensure_ascii=False).encode("utf-8"))
+                finally:
+                    self._proc.stdin.close()
+            except (OSError, ValueError, RuntimeError):
+                self.stop()
+                raise RuntimeError("无法启动 Ming 服务进程，请检查 Python 解释器和执行权限") from None
+
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+            while time.monotonic() < deadline:
+                if cancelled():
+                    self.stop()
+                    raise RuntimeError("Ming 启动已取消")
+                if (code := self._proc.poll()) is not None:
+                    self.stop()
+                    raise RuntimeError(f"Ming 服务进程提前退出（退出码 {code}），请检查独立 Python 环境和模型设置")
+                try:
+                    info = self._health(timeout=2.0)
+                except RuntimeError:
+                    self.stop()
+                    raise
+                if info and info.get("ready"):
+                    self._ready = True
+                    return
+                time.sleep(0.35)
+
+            self.stop()
+            raise TimeoutError(f"等待 Ming 服务就绪超时（{int(STARTUP_TIMEOUT_SEC)}s），请检查模型加载和显存余量")
+
+    def cancel_active(self, *, request_tag: object | None = None) -> bool:
+        with self._active_lock:
+            if request_tag is not None and self._active_tag != request_tag:
+                return False
+            req_id = self._active_req_id
+            conn = self._active_conn
+        if req_id is None and conn is None:
+            return False
+        # Notify server to stop GPU decoding immediately.
+        if req_id:
+            try:
+                body = json.dumps({"request_id": req_id}).encode("utf-8")
+                self._control("/cancel", body)
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return True
+
+    def stream_pcm24k(
+        self,
+        payload: dict,
+        *,
+        request_tag: object | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> Iterator[bytes]:
+        """Request streaming 44.1 kHz PCM from the server and yield continuous 24 kHz mono s16le chunks."""
+        self._check_managed_process()
+        req_id = f"ming-{time.monotonic_ns()}"
+        body = json.dumps({**payload, "request_id": req_id}, ensure_ascii=False).encode("utf-8")
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=REQUEST_TIMEOUT_SEC)
+        with self._active_lock:
+            self._active_conn = conn
+            self._active_req_id = req_id
+            self._active_tag = request_tag
+
+        try:
+            if cancelled():
+                return
+            self._post(conn, "/synthesize_stream", body)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise _http_error("合成", resp)
+
+            src_rate = int(resp.getheader("X-Sample-Rate") or MING_SAMPLE_RATE)
+            resampler = ContinuousResampler(src_rate=src_rate, dst_rate=VOICE_PLAY_RATE)
+            carry = b""
+
+            while not cancelled():
+                raw = resp.read(16_384)
+                if not raw:
+                    break
+                buf = carry + raw
+                if len(buf) % 2:
+                    carry = buf[-1:]
+                    buf = buf[:-1]
+                else:
+                    carry = b""
+                if not buf:
+                    continue
+                out_f = resampler.process(_pcm16_to_float(buf), final=False)
+                out_b = _float_to_pcm16(out_f)
+                if out_b:
+                    yield out_b
+
+            if not cancelled():
+                tail_f = resampler.process(np.zeros(0, dtype=np.float32), final=True)
+                tail_b = _float_to_pcm16(tail_f)
+                if tail_b:
+                    yield tail_b
+        except (OSError, http.client.HTTPException):
+            if cancelled():
+                return
+            raise
+        finally:
+            with self._active_lock:
+                if self._active_conn is conn:
+                    self._active_conn = None
+                    self._active_req_id = None
+                    self._active_tag = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def synthesize_wav(self, payload: dict) -> bytes:
+        """Fetch a complete 44.1 kHz PCM WAV (for Voice worker / whole-WAV compatibility)."""
+        self._check_managed_process()
+        req_id = f"ming-wav-{time.monotonic_ns()}"
+        body = json.dumps({**payload, "request_id": req_id}, ensure_ascii=False).encode("utf-8")
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=REQUEST_TIMEOUT_SEC)
+        try:
+            self._post(conn, "/synthesize", body)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise _http_error("合成", resp)
+            return resp.read()
+        finally:
+            conn.close()
+
+    def stop(self) -> None:
+        with self._lock:
+            ready, self._ready = self._ready, False
+            self.cancel_active()
+            proc = self._proc
+            try:
+                if proc is not None and not self.external and proc.poll() is None:
+                    if ready:
+                        try:
+                            self._control("/shutdown", b"{}")
+                            proc.wait(timeout=5.0)
+                        except (OSError, RuntimeError, http.client.HTTPException, subprocess.TimeoutExpired):
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+            finally:
+                self._proc = None
+                self._instance = self._token = ""
+                if self._job is not None:
+                    self._job.close()
+                    self._job = None
+                if self._log_file is not None:
+                    try:
+                        self._log_file.close()
+                    except OSError:
+                        pass
+                    self._log_file = None

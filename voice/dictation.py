@@ -38,20 +38,49 @@ class Dictation:
         self.end = None
         self.text = ""
         self.receipt = None
+        self.last_diag = {}
         self._lock = threading.Lock()
         self.cancelled = threading.Event()
 
     def _current(self):
-        return (not self.cancelled.is_set() and self.start and self.end
-                and same_foreground(self.end, self.start)
-                and same_foreground(self.focus(self.start.hwnd), self.start)
-                and not self.cancelled.is_set())
+        if self.cancelled.is_set():
+            self.last_diag["focus_fail"] = "cancelled"
+            return False
+        if not self.start:
+            self.last_diag["focus_fail"] = "missing_start"
+            return False
+        if not self.end:
+            self.last_diag["focus_fail"] = "missing_end"
+            return False
+        if not same_foreground(self.end, self.start):
+            self.last_diag["focus_fail"] = "end_mismatch"
+            return False
+        current = self.focus(self.start.hwnd)
+        if not same_foreground(current, self.start):
+            self.last_diag["focus_fail"] = "dispatch_mismatch"
+            self.last_diag["current_proc"] = current.process_name if current else ""
+            return False
+        if self.cancelled.is_set():
+            self.last_diag["focus_fail"] = "cancelled"
+            return False
+        self.last_diag.pop("focus_fail", None)
+        return True
 
     def deliver(self, text: str, end: ForegroundWindow | None, *, limited=False):
         with self._lock:
             if self.receipt:
                 return self.receipt
             self.text, self.end = text, end
+            self.last_diag = {
+                "direct": self.direct,
+                "paste": self.paste,
+                "limited": bool(limited),
+                "start_proc": self.start.process_name if self.start else "",
+                "end_proc": end.process_name if end else "",
+                "composer": self.start.composer if self.start else "",
+                "has_url": bool(self.start and self.start.url),
+                "has_editor": bool(self.start and self.start.editor_id),
+            }
             # If an unexpected exception follows dispatch, repeat callbacks must never type or send.
             self.receipt = Receipt("unknown", "投递结果未知，请先查看原对话或输入框。")
             if limited:
@@ -62,16 +91,21 @@ class Dictation:
                 self.receipt = Receipt("held", HELD)
             elif self.direct and is_t3_process(self.start.process_name):
                 route = resolve_foreground(self.start, self.environment())
+                self.last_diag["route_status"] = route.status
+                self.last_diag["route_via"] = route.via
                 if not self.start.editor_id or not self.start.url:
+                    self.last_diag["reason"] = "missing_t3_identity"
                     self.receipt = Receipt("held", HELD)
                 elif route.status == "draft_paste":
                     self.receipt = self._type("已填入 Side Chat" if self.start.composer == "side" else "已填入草稿")
                 elif route.status == "accepted" and self.start.composer == "main":
                     self.receipt = self._send(route.target)
                 else:
+                    self.last_diag["reason"] = "unclaimed_t3_route"
                     self.receipt = Receipt("held", "无法确认当前 T3 对话，已保留转录。")
             else:
                 self.receipt = self._type("已输入")
+            self.last_diag["status"] = self.receipt.status
             return self.receipt
 
     def _type(self, note):
@@ -83,6 +117,7 @@ class Dictation:
             else:
                 self.insert(self.text, self.start.hwnd)
         except OSError:
+            self.last_diag["type_error"] = "paste_failed" if self.paste else "type_failed"
             return Receipt("held", "Windows 未能完整输入，请核对输入框，转录已保留。")
         return Receipt("inserted", note)
 

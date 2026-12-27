@@ -22,11 +22,13 @@ class Runtime:
         self.volume = self.speed = 1.0
         self._finished_capture = self._limited = False
         self.current = self.action = None
+        self._stop_state = {}
         self.bridge = self.bridge_id = self.channel_task = None
         self.dictations = {}
         self._dictation_order = asyncio.Lock()
         self._retiring = set()
         self._preloads = {}
+        self._tts_unconfirmed = False
         self._probes = {}
 
     def emit(self, event, **fields):
@@ -94,11 +96,11 @@ class Runtime:
     async def _connect(self, request):
         key = request["id"]
         try:
-            context = self.bridge.runtime
+            session = self.bridge
             try:
-                result = await self.bridge.run()
+                result = await session.run()
             finally:
-                await context.bank.close()
+                await session.close_engines()
             self.send(dict(id=key, event="done", text=result))
         except Exception as error:
             self.send(dict(id=key, event="error", text=str(error) or type(error).__name__))
@@ -212,10 +214,12 @@ class Runtime:
             for kind in ("asr", "tts"):
                 if kind in message:
                     self._supersede(kind, message[kind])
-        if action == "adjust":
+        if action in ("adjust", "breeze_reference"):
             session = self.bridge if key is not None and key == self.bridge_id else (
                 self.live if key is not None and key == self.current else None)
-            if session:
+            if session and action == "breeze_reference":
+                session.update_breeze_reference(message["options"])
+            elif session:
                 await session.adjust(message.get("scope"), message.get("field"), message.get("value"))
             return
         if action == "connect":
@@ -231,6 +235,12 @@ class Runtime:
             if action == "stop":
                 await self.close_bridge()
                 self.send(dict(id=key, event="stopped"))
+            elif action == "tts_release_failed":
+                # A second desktop worker failed after our own release. A
+                # delayed notice must not undo a later explicit reload.
+                if message.get("operation") == self.current and self.bridge.tts_unloaded:
+                    self._tts_unconfirmed = True
+                    self.bridge.tts_release_failed()
             elif action == "levels":
                 self.levels(message)
             elif action == "post":
@@ -313,7 +323,7 @@ class Runtime:
                 await self.live.interrupt()
             elif action == "stop":
                 await self.cancel()
-                self.emit("stopped")
+                self.emit("stopped", **self._stop_state)
             return
         # A channel can disappear before a queued post arrives. Only explicit
         # foreground requests may ever cancel or replace a desktop job.
@@ -321,19 +331,57 @@ class Runtime:
             return
         await self.cancel()
         self.current = message["id"]
+        self._stop_state = {}
         self.action = action
         self._finished_capture = self._limited = False
         self.levels(message)
         self.task = asyncio.create_task(self._run(message, access=access))
 
+    def _tts_failure_state(self, request):
+        if not request.get("manual_tts"):
+            return {}
+        if self._tts_unconfirmed:
+            return dict(tts_unloaded=True, tts_unconfirmed=True)
+        # A load can fail before touching the old voice, or after it has
+        # retired. Only the latter should suspend desktop/background speech.
+        if (request["action"] == "load" and self.bridge is not None
+                and self.bridge_id == request.get("channel_id") and self.bridge.tts_unloaded):
+            return dict(tts_unloaded=True)
+        return {}
+
     async def _run(self, request, *, access=None):
         try:
-            text = await self.execute(request, access=access)
-            self.emit("done", text=text or "")
+            if request.get("manual_tts") and request["action"] == "unload":
+                # Once release begins, do not leave the desktop and channel on
+                # opposite sides of the switch when Esc races engine shutdown.
+                release = asyncio.create_task(self.execute(request, access=access))
+                try:
+                    text = await asyncio.shield(release)
+                except asyncio.CancelledError:
+                    text = await release
+            else:
+                text = await self.execute(request, access=access)
+            if request.get("manual_tts"):
+                self.emit("done", text=text or "", tts_unloaded=request["action"] == "unload")
+            elif request.get("cleanup_tts"):
+                self.emit("done", text=text or "", tts_released=True)
+            else:
+                self.emit("done", text=text or "")
+        except asyncio.CancelledError:
+            # The stop command sends the single terminal receipt after joining
+            # this task. Capture the voice state before another switch can run.
+            self._stop_state = self._tts_failure_state(request)
+            raise
         except PartialTranscript as error:
             self.emit("error", text=f"已保留前段转录，未自动发送。{error}", partial=error.text)
         except Exception as error:
-            self.emit("error", text=str(error) or type(error).__name__)
+            text = str(error) or type(error).__name__
+            state = self._tts_failure_state(request)
+            if state.get("tts_unconfirmed"):
+                text = f"语音合成卸载未确认，已暂停播报。{text}"
+            elif state.get("tts_unloaded"):
+                text = f"语音合成已暂停，请点击加载重试。{text}"
+            self.emit("error", text=text, **state)
         finally:
             if self.capture:
                 self.capture.close()
@@ -346,14 +394,79 @@ class Runtime:
     def _progress(self, text):
         self.emit("partial", text=text)
 
+    async def _switch_tts(self, request):
+        session = self.bridge
+
+        def check_channel():
+            if (self.bridge_id != request.get("channel_id") or self.bridge is not session
+                    or (session and session._closing)):
+                raise RuntimeError("频道连接已变化，请重试语音合成操作。")
+
+        check_channel()
+        if request["action"] == "unload":
+            # Either bank can be the last owner. Always release both, even
+            # when a different voice in the first bank fails to close.
+            try:
+                try:
+                    if session:
+                        await session.set_channel_tts(None)
+                except BaseException:
+                    # The channel just attempted its own release. Drop our
+                    # reference too, without repeating that failed callback.
+                    await self.bank.unload("tts")
+                    raise
+                if not await self.bank.unload("tts", retry_failed=True):
+                    raise RuntimeError("请检查仍占用语音合成的会话或插件。")
+            except Exception:
+                self._tts_unconfirmed = True
+                if session:
+                    session.tts_release_failed()
+                raise
+            check_channel()
+            self._tts_unconfirmed = False
+            if session and session.tts_unconfirmed:
+                session.tts_unconfirmed = False
+                session._announce()
+            return "已卸载"
+
+        spec = request["tts"]
+        engine = await self.bank.get("tts", spec)
+        try:
+            check_channel()
+            if session:
+                await session.set_channel_tts(spec, engine=engine)
+            check_channel()
+        except BaseException:
+            released = False
+            try:
+                released = await self.bank.unload("tts")
+            finally:
+                if session and session is self.bridge and session.tts_unloaded:
+                    if not released or session.tts_unconfirmed:
+                        self._tts_unconfirmed = True
+                        session.tts_release_failed()
+                    else:
+                        session._announce()
+            raise
+        self._tts_unconfirmed = False
+        return "引擎已就绪"
+
     async def execute(self, request, *, access=None):
         action = request["action"]
         if action in ("load", "unload"):
             kind = request["kind"]
+            if kind == "tts" and request.get("manual_tts"):
+                return await self._switch_tts(request)
 
             async def change():
                 if action == "unload":
-                    await self.bank.unload(kind)
+                    released = await self.bank.unload(kind, retry_failed=bool(request.get("cleanup_tts")))
+                    if request.get("cleanup_tts") and not released:
+                        raise RuntimeError("请检查仍占用语音合成的会话或插件。")
+                    if not released:
+                        return "仍有会话使用中"
+                    if request.get("detached_channel"):
+                        return "已清理当前进程，频道保持原状"
                     return "已卸载"
                 await self.bank.get(kind, request[kind])
                 return "引擎已就绪"
@@ -390,7 +503,7 @@ class Runtime:
             self.output.player.volume = self.volume
             if action == "read":
                 engine = await self.bank.get("tts", request["tts"])
-                speech = Speech(self.bank, engine, lambda: self.speed)
+                speech = Speech(self.bank, engine, lambda: self.speed, name=request["tts"].get("name", ""))
                 return await self.output.read(request["text"], speech)
             from .conversation import Conversation
             self.live = Conversation(self, request, access=access)
@@ -429,6 +542,10 @@ def describe(kind, name):
             if kind == "devices":
                 from .audio import device_choices
                 data = device_choices()
+            elif kind == "tts_skill":
+                data = plugins.describe_tts_skill(name)
+            elif kind == "asr_skill":
+                data = plugins.describe_asr_skill(name)
             else:
                 data = {"fields": plugins.describe(kind, name)}
         output.write(json.dumps(data).encode("ascii"))

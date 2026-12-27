@@ -79,6 +79,9 @@ def _number(key):
     return int(key[1:]) if re.fullmatch(r"[MDQ][1-9][0-9]{0,17}", key) else None
 
 
+_VOICE_TRANSCRIPT_HINT = "语音转写可能有误，请结合上下文理解；如记录含识别语气标注，非本人亲手输入。"
+
+
 def dialogue(row):
     if not row or row["hidden"] or digest(row["user"]) != row["input_hash"]:
         return
@@ -90,7 +93,7 @@ def dialogue(row):
         "本人": row["user"],
     }
     if speech:
-        item["转写提示"] = "转写可能有误，语气标注不是本人说的话。"
+        item["转写提示"] = _VOICE_TRANSCRIPT_HINT
     if row["captured_at"] is not None:
         item["截图时间"] = stamp(row["captured_at"])
     if row["delivered"] == 1 and row["assistant"] and digest(row["assistant"]) == row["output_hash"]:
@@ -169,7 +172,7 @@ class View:
             args.append(number)
         elif (topic and topic.upper() == topic.lower() and not topic[0].isdigit()
               and topic not in "文字及附件语音转写截图时间未确认完整交付"
-              and topic not in "转写可能有误，语气标注不是本人说的话。"):
+              and topic not in _VOICE_TRANSCRIPT_HINT):
             # Skip unrelated literal subjects before hashing full years of dialogue.
             sql += " AND (instr(user,?) OR instr(assistant,?))"
             args.extend((topic, topic))

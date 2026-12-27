@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed
 from turn_fixtures import DEFAULT_PROFILES, VOICE
 from voice import breeze_client
 from voice.breeze_ws import BreezeWSClient
+from voice.breeze_protocol import BREEZE_PROTOCOL
 from voice.models import CHAT_DELIVERY, CHAT_TONES, EventKind, PlaybackSink, SpeechPiece, TurnEnvelope
 from voice.voice_protocol import VoiceProtocolParser, plan_chat_speech
 
@@ -457,7 +458,7 @@ class BreezeWebSocketProtocolTests(unittest.IsolatedAsyncioTestCase):
                     ("长叹", 0, 0, "又得重来。[叹气]算了，明天再弄吧。"),
                     ("叹气", None, 42, "又得重来。 [叹气] 算了，明天再弄吧。"),
                 ], 4):
-                    parser = VoiceProtocolParser()
+                    parser = VoiceProtocolParser(protocol=BREEZE_PROTOCOL)
                     before, after = ("你还真信了？", "我就随口一说。") if "笑" in cue else ("又得重来。", "算了，明天再弄吧。")
                     first, = parser.feed(f"<!-- tone: 自然 2 -->{before}<!-- cue: [{cue}] -->{after}").pieces
                     events = await collect(client.stream_turn(envelope(i), first, empty(), seed=override))
@@ -612,7 +613,7 @@ class BreezeWebSocketProtocolTests(unittest.IsolatedAsyncioTestCase):
                     elif kind == "end":
                         await ws.send(json.dumps({"type": "done"}))
 
-        parser = VoiceProtocolParser()
+        parser = VoiceProtocolParser(protocol=BREEZE_PROTOCOL)
         raw = ("平常。<!-- tone: 低落 2 -->失落。再叹口气。恢复。<!-- tone: 轻快 -->走吧。"
                "然后。<!-- tone: 自然 | 尾音放轻 -->回家吧。")
         parsed = [piece for c in raw for piece in parser.feed(c).pieces] + list(parser.finish().pieces)
@@ -623,7 +624,7 @@ class BreezeWebSocketProtocolTests(unittest.IsolatedAsyncioTestCase):
             yield SpeechPiece("Fourth.", direction="")
             for piece in parsed:
                 yield piece
-            yield SpeechPiece("接着说。")
+            yield SpeechPiece("接着说。", direction=CHAT_DELIVERY)
 
         async with serve(server, "127.0.0.1", 0) as listener:
             http = mock.Mock(ws_port=listener.sockets[0].getsockname()[1])
@@ -665,6 +666,66 @@ class BreezeWebSocketProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReuseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connected_channel_switches_next_utterance_without_restarting_or_replacing_current_voice(self):
+        from voice.breeze import Breeze, same_server
+        from voice.conversation import ChannelSession
+        from voice.runtime import BridgeContext, Runtime
+
+        starts = []
+
+        async def server(socket):
+            await socket.send('{"type":"ready","sample_rate":24000,"format":"s16le"}')
+            with suppress(ConnectionClosed):
+                async for raw in socket:
+                    msg = json.loads(raw)
+                    if msg["type"] == "start":
+                        starts.append(msg["voice_id"])
+                        await socket.send(json.dumps(dict(type="started", voice_id=msg["voice_id"])))
+                    elif msg["type"] == "flush":
+                        await socket.send(json.dumps(dict(type="speaking", text=msg["text"])))
+                        await socket.send(bytes(4800))
+                    elif msg["type"] == "end":
+                        await socket.send('{"type":"done"}')
+
+        listener = await self.enterAsyncContext(serve(server, "127.0.0.1", 0))
+        zh = dict(external=True, ws_port=listener.sockets[0].getsockname()[1],
+                  ref_audio="one.wav", ref_text="你好。")
+        en = dict(zh, ref_language="en", ref_audio_en="two.wav", ref_text_en="Hello.")
+        self.assertTrue(same_server(zh, en))
+        http = breeze_client.BreezeTTSClient
+        start = self.enterContext(mock.patch.object(http, "start"))
+        self.enterContext(mock.patch.object(http, "is_running", return_value=True))
+        register = self.enterContext(mock.patch.object(http, "ensure_voice", side_effect=lambda audio, text: audio))
+        runtime = Runtime(mock.Mock())
+        runtime.bridge_id = 8
+        spec = dict(name="breeze", options=zh)
+        session = runtime.bridge = ChannelSession(BridgeContext(runtime, 8), dict(action="connect", tts=spec))
+        self.addAsyncCleanup(session.bank.close)
+        engine = session.speech.engine = await session.bank.get("tts", spec)
+        self.assertIsInstance(engine, Breeze)
+
+        async def switch(options, key=8):
+            await runtime.receive(dict(action="breeze_reference", id=key, options=options))
+
+        async def more():
+            await switch(en)
+            self.assertEqual(engine.reference, ("one.wav", "你好。"))
+            yield SpeechPiece("还是中文。")
+
+        for i in range(1, 4):
+            if i == 2:
+                await switch(zh, key=7)
+                await switch(dict(zh, port=28099))
+            elif i == 3:
+                await switch(zh)
+            events = await collect(session.speech.stream_turn(
+                envelope(i), SpeechPiece("Hello." if i == 2 else "你好。"), more() if i == 1 else empty()))
+            self.assertEqual(events[-1].kind, EventKind.TTS_DONE)
+        self.assertEqual(starts, ["one.wav", "two.wav", "one.wav"])
+        self.assertEqual([call.args for call in register.call_args_list],
+                         [("one.wav", "你好。"), ("two.wav", "Hello."), ("one.wav", "你好。")])
+        start.assert_called_once()
+
     async def test_tuning_shared_model_keeps_per_session_voice_and_inflight_settings(self):
         from voice.breeze import Breeze, same_server
         from voice.engines import Engines

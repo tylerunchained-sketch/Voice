@@ -47,7 +47,12 @@ class Clipboard:
         return self.stamp
 
     def RegisterClipboardFormat(self, fmt):
-        return 40000
+        return {
+            "ExcludeClipboardContentFromMonitorProcessing": 40000,
+            "CanIncludeInClipboardHistory": 40001,
+            "CanUploadToCloudClipboard": 40002,
+            "CanUploadClipboardDataToCloud": 40003,
+        }.get(fmt, 40099)
 
 
 class InputTests(unittest.TestCase):
@@ -110,3 +115,137 @@ class InputTests(unittest.TestCase):
         self.assertEqual(self.clip.data, {13: "before", 980: "rich"})
         self.paste.assert_not_called()
         self.fallback.assert_called_once_with("after", 1)
+
+    def test_paste_retries_transient_clipboard_lock_and_preserves_policy_markers(self):
+        attempts = {"count": 0}
+        real_open = self.clip.OpenClipboard
+
+        def flaky_open(owner):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise OSError("clipboard busy")
+            real_open(owner)
+
+        self.clip.data[40001] = b"\x01\x00\x00\x00"
+        self.clip.data[40002] = b"\x01\x00\x00\x00"
+        self.clip.OpenClipboard = flaky_open
+        text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertGreaterEqual(attempts["count"], 3)
+        self.paste.assert_called_once_with(1)
+        self.fallback.assert_not_called()
+        self.assertEqual(self.clip.data, {
+            13: "before",
+            40001: b"\x01\x00\x00\x00",
+            40002: b"\x01\x00\x00\x00",
+        })
+
+    def test_delayed_paste_never_reads_protected_clipboard_text(self):
+        # A target may process Ctrl+V after the restoration delay. Do not queue
+        # that shortcut, read the protected text or replace any of its formats.
+        for fmt, marker in ((40000, b"any"), (40001, bytes(4)), (40002, bytes(4)),
+                            (40003, bytes(4)), (40001, b""), (40002, b"\x02\0\0\0")):
+            with self.subTest(fmt=fmt, marker=marker):
+                self.clip.data = {13: "private", fmt: marker}
+                original = self.clip.data.copy()
+                stamp = self.clip.stamp
+                self.fallback.reset_mock()
+                self.paste.reset_mock()
+                with patch.object(self.clip, "GetClipboardData", wraps=self.clip.GetClipboardData) as read:
+                    text_input.paste_text("after", 1, lambda: True, self.fallback)
+                    self.assertNotIn(13, [call.args[0] for call in read.call_args_list])
+                self.paste.assert_not_called()
+                self.fallback.assert_called_once_with("after", 1)
+                self.assertEqual(self.clip.data, original)
+                self.assertEqual(self.clip.stamp, stamp)
+        self.fallback.reset_mock()
+        with self.assertRaises(OSError):
+            text_input.paste_text("after", 1, lambda: False, self.fallback)
+        self.fallback.assert_not_called()
+
+    def test_cannot_mark_staged_text_private_falls_back_without_access(self):
+        with patch.object(self.clip, "RegisterClipboardFormat", return_value=0):
+            text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertEqual(self.clip.stamp, 5)
+        self.paste.assert_not_called()
+        self.fallback.assert_called_once_with("after", 1)
+
+    def test_stage_rollback_and_unreadable_policy_marker_preserve_clipboard(self):
+        self.clip.data[40001] = b"\x01\x00\x00\x00"
+        real_set = self.clip.SetClipboardText
+
+        def fail_once(value, fmt):
+            if value == "after":
+                raise OSError("write failed")
+            return real_set(value, fmt)
+
+        self.clip.SetClipboardText = fail_once
+        with self.assertRaises(OSError):
+            text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertEqual(self.clip.data, {13: "before", 40001: b"\x01\x00\x00\x00"})
+
+        # Consecutive transient failures during stage + first rollback attempt still restore clipboard.
+        rollback_fails = {"count": 0}
+
+        def fail_stage_and_first_rollback(value, fmt):
+            if value == "after":
+                raise OSError("stage write failed")
+            if value == "before" and rollback_fails["count"] < 1:
+                rollback_fails["count"] += 1
+                raise OSError("first rollback write failed")
+            return real_set(value, fmt)
+
+        self.clip.SetClipboardText = fail_stage_and_first_rollback
+        with self.assertRaises(OSError):
+            text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertEqual(rollback_fails["count"], 1)
+        self.assertEqual(self.clip.data, {13: "before", 40001: b"\x01\x00\x00\x00"})
+
+        # Non-bytes marker cannot be restored losslessly -> fall back without touching clipboard.
+        self.clip.SetClipboardText = real_set
+        self.clip.data[40001] = "unexpected-type"
+        text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.paste.assert_not_called()
+        self.fallback.assert_called_once_with("after", 1)
+        self.assertEqual(self.clip.data, {13: "before", 40001: "unexpected-type"})
+
+    def test_restore_retries_after_partial_write_failure_and_still_yields_to_user_copy(self):
+        self.clip.data[40001] = b"\x01\x00\x00\x00"
+        real_set_data = self.clip.SetClipboardData
+        failed = {"once": False}
+
+        def fail_first_marker_restore(fmt, value):
+            if fmt == 40001 and not failed["once"]:
+                failed["once"] = True
+                raise OSError("transient marker write failure")
+            return real_set_data(fmt, value)
+
+        self.clip.SetClipboardData = fail_first_marker_restore
+        text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertTrue(failed["once"])
+        self.assertEqual(self.clip.data, {13: "before", 40001: b"\x01\x00\x00\x00"})
+
+        # If a user copies new text between restore retries (after CloseClipboard), restore yields.
+        self.clip.SetClipboardData = real_set_data
+        interrupted = {"done": False}
+
+        def fail_once(fmt, value):
+            if fmt == 40001 and not interrupted["done"]:
+                interrupted["done"] = True
+                raise OSError("interrupted")
+            return real_set_data(fmt, value)
+
+        def user_copy_between_retries(delay):
+            if delay == 0.02 and interrupted["done"]:
+                self.clip.data = {13: "user-new"}
+                self.clip.stamp += 10
+
+        self.clip.SetClipboardData = fail_once
+        with patch("voice.text_input.time.sleep", side_effect=user_copy_between_retries):
+            text_input.paste_text("after", 1, lambda: True, self.fallback)
+        self.assertEqual(self.clip.data, {13: "user-new"})
+
+        # Persistent marker write failure must surface as OSError rather than silently returning empty.
+        self.clip.data = {13: "before", 40001: b"\x01\x00\x00\x00"}
+        self.clip.SetClipboardData = lambda fmt, value: (_ for _ in ()).throw(OSError("always")) if fmt == 40001 else real_set_data(fmt, value)
+        with self.assertRaises(OSError):
+            text_input.paste_text("after", 1, lambda: True, self.fallback)

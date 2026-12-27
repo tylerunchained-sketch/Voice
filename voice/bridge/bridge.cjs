@@ -40,8 +40,7 @@ function createClient(config) {
 
 function permissions(channel, user) {
   const permissions = channel.permissionsFor?.(user);
-  // A missing permission snapshot is inconclusive. The SDK will enforce
-  // the server's current permissions when it sends or joins.
+  // Text sends still go through the server's permission checks.
   return name => permissions?.has(name) !== false;
 }
 
@@ -49,6 +48,20 @@ function writable(channel, user) {
   if (!channel || typeof channel.send !== "function") return false;
   const allowed = permissions(channel, user);
   return allowed("ViewChannel") && allowed(channel.isThread?.() ? "SendMessagesInThreads" : "SendMessages");
+}
+
+// Always resolve the bot's effective permissions on the current guild's
+// channel. A refreshed guild can replace both the channel and its overwrites.
+function voiceAccess(guild, config, user) {
+  try {
+    const channel = guild.channels.cache.get(config.voice);
+    if (channel?.type !== 2 || channel.id !== config.voice || channel.guildId !== config.guild) return null;
+    const allowed = channel.permissionsFor(user);
+    if (allowed?.has("ViewChannel") !== true || allowed.has("Connect") !== true) return null;
+    return { canSpeak: !config.receiveOnly && allowed.has("Speak") === true };
+  } catch {
+    return null;
+  }
 }
 
 class Bridge {
@@ -115,7 +128,7 @@ class Bridge {
           this.notices.delete(event.id);
           break;
         case "cancel_text":
-          this.text.cancel(event.gen);
+          this.text.cancel(event.gen, event.completed === true);
           break;
         case "barge":
           if (this.voice) this.voice.barge = !!event.enabled;
@@ -191,7 +204,7 @@ class Bridge {
     client.on("shardReconnecting", id => {
       if (selectedShard(id)) {
         this.shardOffline = true;
-        this.suspend();
+        this.suspend("shard_reconnecting");
       }
     });
     const back = id => {
@@ -202,7 +215,7 @@ class Bridge {
     };
     client.on("shardResume", back);
     client.on("shardReady", back);
-    client.on("guildUnavailable", guild => { if (guild.id === config.guild) this.suspend(); });
+    client.on("guildUnavailable", guild => { if (guild.id === config.guild) this.suspend("guild_unavailable"); });
     client.on("guildAvailable", guild => { if (guild.id === config.guild) this.resume(); });
     client.on("guildDelete", guild => { if (guild.id === config.guild) disconnected(); });
     client.on("clientReady", () => {
@@ -211,7 +224,8 @@ class Bridge {
     });
     if (!config.sendOnly) {
       client.on("voiceStateUpdate", (before, after) => {
-        if (this.available()) this.voice?.stateChanged(before, after);
+        // Replayed departures still revoke a session while joins are suspended.
+        if (this.ready) this.voice?.stateChanged(before, after);
       });
       client.on("messageCreate", (message) => this.message(message));
       client.on("messageReactionAdd", (reaction, user) => this.reaction(reaction, user));
@@ -250,16 +264,15 @@ class Bridge {
     if (config.voice) {
       const channel = await fetch(config.voice);
       if (!current()) return;
-      const allowed = channel && permissions(channel, client.user);
-      // Discord channel type 2 is a regular guild voice channel.
-      if (channel?.type !== 2 || !allowed("ViewChannel") || !allowed("Connect")) {
+      const getAccess = currentGuild => voiceAccess(currentGuild, config, client.user);
+      const access = channel && getAccess(guild);
+      if (!access) {
         warnings.push("无法连接语音频道，请检查语音频道 ID、查看和连接权限。");
       } else {
-        const canSpeak = !config.receiveOnly && allowed("Speak");
-        if (!config.receiveOnly && !canSpeak) warnings.push("语音频道缺少说话权限，仍可接收语音。");
+        if (!config.receiveOnly && !access.canSpeak) warnings.push("语音频道缺少说话权限，仍可接收语音。");
         try {
           voice = new VoiceLink({
-            guild, userId: config.user, botId: client.user.id, voiceId: config.voice, barge: config.barge, canSpeak,
+            guild, userId: config.user, botId: client.user.id, voiceId: config.voice, barge: config.barge, getAccess,
             sdk: this.getVoiceSdk(), emit: this.emit, clock: this.clock, makeCodec: this.makeCodec,
           });
         } catch {
@@ -268,7 +281,7 @@ class Bridge {
       }
     }
     if (!current()) return;
-    if (guild.available === false) return this.suspend();
+    if (guild.available === false) return this.suspend("guild_unavailable");
     if (!channels.size && !voice) return this.fail(warnings.join(" "));
     this.voice = voice;
     this.channels = channels;
@@ -295,13 +308,13 @@ class Bridge {
     return this.ready && !this.interrupted;
   }
 
-  suspend() {
+  suspend(detail = "shard_reconnecting") {
     if (this.closed || this.interrupted) return;
     this.interrupted = true;
     this.revision++;
     this.initializing = false;
     if (!this.ready) return;
-    this.voice?.suspend();
+    this.voice?.suspend(detail);
     this.timeout = this.clock.after(15_000, () => this.fail("Discord 长时间断开，请重新连接。"));
   }
 
@@ -312,7 +325,7 @@ class Bridge {
       return this.fail("请检查 Discord 服务器与用户 ID，确认机器人已加入。");
     }
     this.shardId = guild.shardId;
-    if (guild.available === false) return this.suspend();
+    if (guild.available === false) return this.suspend("guild_unavailable");
     this.interrupted = false;
     if (!this.ready) {
       this.initializing = true;
@@ -340,10 +353,16 @@ class Bridge {
     if (!this.selected(message.guildId, message.channelId, message.author) || message.webhookId ||
         message.system || this.seen.has(message.id)) return;
     if (!this.available()) {
-      // RESUMED can follow a batch of replayed messages. Stop the REST
-      // queue now, then replay the command normally once the shard is ready.
-      if (!this.config.receiveOnly && message.reference?.type !== 1 && this.channels.has(message.channelId) && !message.attachments?.size &&
-          /^[!！]stop$/i.test(message.content?.trim())) this.text?.interrupt();
+      // RESUMED can follow a batch of replayed messages. Keep voice commands
+      // ordered with moves and removals. Only their replies wait for RESUMED.
+      if (!this.config.receiveOnly && message.reference?.type !== 1 && this.channels.has(message.channelId) && !message.attachments?.size) {
+        const action = message.content?.trim().replace(/^！/, "!").toLowerCase();
+        if (action === "!stop") this.text?.interrupt();
+        if (this.voice && (action === "!leave" || action === "!join")) {
+          this.remember(message.id);
+          return this.handleVoiceCommand(message.channelId, action);
+        }
+      }
       this.inbox.push(() => this.message(message));
       return;
     }
@@ -360,6 +379,24 @@ class Bridge {
   remember(id) {
     this.seen.add(id);
     if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value);
+  }
+
+  handleVoiceCommand(channel, action) {
+    this.lastInteraction = this.clock.now();
+    const text = this.voiceCommand(action);
+    const reply = () => this.sendText({ type: "text", channel, text });
+    if (this.available()) reply();
+    else this.inbox.push(reply);
+  }
+
+  voiceCommand(action) {
+    if (action === "!leave") {
+      this.voice?.leave();
+      return "已离开语音频道。";
+    }
+    if (!this.voice) return this.config.voice
+      ? "语音频道不可用，请检查权限和 Voice 提示。" : "请先在 Voice 中选择语音频道。";
+    return this.voice.join() ? "已请求连接所选语音频道。" : "请先进入所选语音频道，并检查机器人权限。";
   }
 
   dispatch(channel, id, text, source, attachments = [], scope) {
@@ -381,15 +418,7 @@ class Bridge {
         });
         return reply("已停止当前回复。");
       }
-      if (action === "!join") {
-        if (!this.voice) return reply(this.config.voice
-          ? "语音频道不可用，请检查权限和 Voice 提示。" : "请先在 Voice 中选择语音频道。");
-        return reply(this.voice.join() ? "已请求连接所选语音频道。" : "请先进入所选语音频道，并检查机器人权限。");
-      }
-      if (action === "!leave") {
-        this.voice?.leave();
-        return reply("已离开语音频道。");
-      }
+      if (action === "!join" || action === "!leave") return this.handleVoiceCommand(channel, action);
       if (action === "!reset") text = "!new";
     }
     this.emit({ type: "text", channel, id, text, ...(attachments.length && { attachments }),
@@ -427,13 +456,18 @@ class Bridge {
   }
 
   interaction(interaction) {
-    if (!this.available() || !this.channels.has(interaction.channelId) ||
+    const card = interaction.message;
+    if (!this.ready || !this.channels.has(interaction.channelId) ||
         !this.selected(interaction.guildId, interaction.channelId, interaction.user) ||
-        !interaction.isMessageComponent() || interaction.message?.author?.id !== this.client.user.id ||
+        !interaction.isMessageComponent() || card?.author?.id !== this.client.user.id ||
+        card.webhookId || card.reference?.type === 1 || card.guildId !== interaction.guildId ||
+        card.channelId !== interaction.channelId ||
         !interaction.customId.startsWith("voice:") || this.seen.has(interaction.id)) return;
     this.remember(interaction.id);
-    this.text.interact(interaction, (command, scope) =>
-      this.dispatch(interaction.channelId, interaction.id, command, undefined, [], scope))
+    this.text.interact(interaction, (command, scope) => {
+      if (command === "!join" || command === "!leave") return this.handleVoiceCommand(interaction.channelId, command);
+      this.dispatch(interaction.channelId, interaction.id, command, undefined, [], scope);
+    }, this.interrupted)
       .catch(error => {
         if (error?.code === 10062 || error?.code === 40060) return;
         this.emit({ type: "notice", message: "Discord 面板操作失败，请发送 !panel 刷新。" });

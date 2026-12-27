@@ -86,6 +86,8 @@ class Speaker:
 - 工作进程按需创建新实例，依次调用可选的 `configure(options)` 与 `start()`。第一次使用时配置可能为空，插件自身应处理默认值、检查必填项，并在错误中说明如何修复。设置保存在本机，凭据宜通过独立的凭据管理方式读取。避免把密钥、录音或对话写进设置、日志或异常。
 - 名称和配置不变时会复用已启动的实例。桌面和渠道可共享相同配置的识别或合成模型。切换、面板卸载或退出时，最后一个使用方释放后调用可选的 `close()`。配置或启动失败也可能调用它，清理代码要能处理尚未初始化的资源。
 - 工作进程会把阻塞式单次调用放到工作线程。若底层库需要线程初始化，请在使用它的线程内完成。取消时同步调用可能仍需等 SDK 返回。异步流应在 `finally` 中清理资源，继续传播取消，避免向下一回合发送迟到结果。
+- 需要管理子进程的 ASR 或 TTS 插件可提供无参数 `is_running()`。复用已加载的实例前，Voice 会调用它。返回假值或抛出异常时会放弃该实例，下一次正常加载可重新启动。这个检查应快速返回，不启动服务、不读取用户内容。没有该方法时仍按名称和参数复用。
+- 合成插件的 `close()` 应能安全重试。上次关闭抛出异常时，Voice 不再向该实例投递合成请求。用户再次请求释放时，Voice 会重试清理，确认成功前不会将空的引擎列表当作资源已经释放。
 - 音频设备和播放队列由 Voice 管理。识别、合成插件只处理输入与输出数据。诊断信息写标准错误流，标准输出留给工作进程通信。
 
 ## 语音识别
@@ -94,7 +96,24 @@ class Speaker:
 
 分段接口 `transcribe_chunk(pcm, context)` 接收 16 kHz 单声道有符号 16 位小端 PCM 字节，没有 WAV 头。`context` 为前文提示，可为空。只返回**本段新增**的 `[(语气提示, 文字), ...]`，没有提示用空字符串，无人声可返回空列表。识别器可在每次调用中使用独立解码流，避免会话之间串入旧内容。
 
-长音频按停顿切段，单段上限约 25 秒。分段接口下 Voice 负责将文件转为目标格式、拼接已完成片段并保留错误前的文字。如当前段内有可靠的部分结果，可在异常的 `partial_segments` 属性中提供相同格式的列表。详见 [capture.py](../voice/capture.py)。
+长音频按停顿切段，默认单段上限约 25 秒（可在 `asr_protocol()` 中按引擎能力声明 `chunk_seconds`）。分段接口下 Voice 负责将文件转为目标格式、拼接已完成片段并保留错误前的文字。如当前段内有可靠的部分结果，可在异常的 `partial_segments` 属性中提供相同格式的列表。详见 [capture.py](../voice/capture.py)。
+
+### 声明识别能力协议与 ASR Skill（可选）
+
+如果 ASR 引擎有特定输出特性（例如输出情绪/语气/副语言标注、使用自定义标签格式、指定分块时长或口语切换别名），可按需实现两个轻量的同步方法，让 Voice 动态向对话模型说明当前 ASR 的输入特征，而无需在 Voice 核心或静态提示词里写死任何模型规则。没有这两个方法时，Voice 仍可调用原有的识别接口。
+
+- `asr_protocol()`：同步返回 JSON 可序列化字典（或 `voice.asr_skill.ASRProtocol`），可声明：
+  - `produces_cues`（`bool`，默认 `False`）：是否会输出语气、情绪或副语言标注。
+  - `cue_format`（可选）：面向模型说明的标注格式描述，例如 `"[简短中文语气/副语言标签]"` 或 `"<|EMOTION|>"`。
+  - `cue_template`（可选，默认 `"[{cue}] "`）：向模型拼接非空标注时的格式模板，必须包含 `{cue}`。
+  - `cue_pattern`（可选）：用于切分上下文提示时剥离旧标注的正则表达式。
+  - `neutral_cues`（可选）：该引擎自身需要过滤的中性语气词列表。
+  - `chunk_seconds`（可选，默认 `25`，范围 `4–120`）：长语音分段上限秒数。
+  - `aliases`（可选）：口语切换该引擎的称呼别名列表。
+  - `context_note`（可选）：2–4 行面向对话模型的客观说明（例如说明标注由识别模型判断、非用户手打，或说明纯文本转译不含语气标签）。
+- `asr_skill()`：同步返回随包附带的 `SKILL.md` 路径（`Path`）或 UTF-8 Markdown 字符串（上限 64 KiB），或返回 `None`。未显式实现 `asr_skill()` 的第三方 ASR 插件包，若在模块同级目录提供 `SKILL.md`，Voice 也会自动发现。
+
+Voice 按真实对话会话身份（频道、陪伴会话标识与对话引擎后端）跟踪当前运行期内已告知模型的 ASR 状态：仅在**首次语音输入**、**会话内切换 ASR**、**新开对话 / 扩展重建 / 上下文压缩后**注入一次当前 ASR 的上下文说明（进程重启恢复既有会话时也会在首轮语音重新校准一次），同会话同 ASR 后续连续语音不再逐轮重复。在陪伴扩展等具备工具调用能力的会话中，还支持通过 `recall_context(topic='识别：{"action":"skill"}')` 按需读取该回合实际识别引擎的完整协议与 Skill（支持 `known` 同版去重；若本轮刚通过语音指令切换了 ASR，同时附带 `next_engine` 提示下一轮引擎）。`VoiceCtl asr-skill` 与 `tools/check_plugin.py asr <名称>` 会一并查询和校验 `asr_protocol()` 与 `asr_skill()`。
 
 ## 语音合成
 
@@ -111,6 +130,20 @@ async def stream_pcm(self, piece):
 ```
 
 参考 [事件类型](../voice/models.py)、[适配与取消](../voice/engines.py)及 [Breeze 整回合实现](../voice/breeze.py)。
+
+### 声明原生表达协议与 TTS Skill（可选）
+
+如果 TTS 引擎原生支持语气指令（`SpeechPiece.direction`）或内联副语言标签（如 `[Sigh]`、`[Laughter]`），可按需实现两个轻量的同步方法，让对话模型直接输出该引擎的原生表达，无需跨引擎翻译层。没有这两个方法时，Voice 默认按纯文本引擎处理。
+
+- `tts_protocol()`：同步返回 JSON 可序列化字典（或 `voice.tts_skill.TTSProtocol`），声明：
+  - `direction_mode`：`"none"`（纯文本）、`"presets"`（预设档位，如 Breeze）或 `"free"`（自由自然语言指令，如 Ming）。自由模式下，模型写的 `<!-- tone: 风格描述 -->`、`<!-- tone: 风格描述 | 2 -->` 或 `<!-- direction: 风格描述 -->` 会从可见文字中剥离并原样透传到 `SpeechPiece.direction`。
+  - `cues`：引擎原生副语言标签列表（如 `["[Sigh]", "[Laughter]", "[Breathing]", "[Uhm]"]`）。模型在发生处写 `<!-- cue: [Sigh] -->`，可见文字保持干净，朗读文本直接携带对应原生标签。
+  - `cue_modifiers`（可选）：仅改发声方式而不占独立停顿时间的标签前缀，供句间停顿计算排除。
+  - `inline_cues`（可选，默认 `False`）：是否同时识别正文中的裸标签。
+  - `max_direction_chars`（可选，默认 `160`）、`max_tone_sentences`（可选，默认 `2`）、`compact_prompt`（可选，供无工具会话使用的精简提示）。
+- `tts_skill()`：同步返回随包附带的 `SKILL.md` 路径（`Path`）或 UTF-8 Markdown 字符串（上限 64 KiB），或返回 `None`。未显式实现 `tts_skill()` 的第三方插件包，若在模块同级目录提供 `SKILL.md`，Voice 也会自动发现。
+
+在陪伴扩展等具备工具调用能力的会话中，Voice 只在系统上下文注入 1–2 行当前启用引擎的极简索引和内容哈希版本，由模型按需通过 `recall_context(topic='语音：{"action":"skill"}')` 读取完整原生 Skill 并按 `known` 去重；切换 TTS 引擎后索引与版本自动刷新。参见 [Ming 插件接入](engines.md#可选的-ming-30-tts-tiny)和 [Ming Skill 与协议示例](tts-skills/ming-tiny-SKILL.md)。`tools/check_plugin.py tts <名称>` 会一并校验 `tts_protocol()` 与 `tts_skill()`。
 
 ## 对话引擎
 

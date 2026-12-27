@@ -57,6 +57,12 @@ def _parser():
     commands.add_parser("devices", help="枚举本机音频设备，不开麦或播放")
     commands.add_parser("status", help="查看面板和会话，返回当前设置版本")
     commands.add_parser("schema", help="查询可用参数、类型、默认值和范围").add_argument("group")
+    tts_skill = commands.add_parser("tts-skill", help="读取指定或当前启用 TTS 引擎的协议与原生 Skill")
+    tts_skill.add_argument("engine", nargs="?", help="TTS 入口点名称（留空则读取当前选中的 TTS）")
+    tts_skill.add_argument("--known", default="", help="已读 Skill 版本号，同版仅返回协议与版本状态")
+    asr_skill = commands.add_parser("asr-skill", help="读取指定或当前启用 ASR 引擎的能力协议与说明")
+    asr_skill.add_argument("engine", nargs="?", help="ASR 入口点名称（留空则读取当前选中的 ASR）")
+    asr_skill.add_argument("--known", default="", help="已读 Skill 版本号，同版仅返回协议与版本状态")
     get = commands.add_parser("get", help="读取指定设置组或选中的字段")
     get.add_argument("group")
     get.add_argument("fields", nargs="*")
@@ -114,6 +120,38 @@ def execute(settings, args):
         return run(settings, args, describe=describe, schemas=schemas, parse=_parse, assignment=_assignment)
     if action == "devices":
         return _inspect("devices", "audio")
+    if action == "tts-skill":
+        engine = args.engine
+        if not engine:
+            listed = transact(settings, dict(action="list"))
+            engine = (listed.get("selected") or {}).get("tts") or ""
+        if not engine:
+            raise ValueError("当前未启用 TTS 引擎，请指定引擎名称或先选择 TTS。")
+        if engine in plugins.BUILTINS["tts"]:
+            result = plugins.describe_tts_skill(engine, known=args.known)
+        else:
+            info = _inspect("tts_skill", engine)
+            if args.known and info.get("revision") == args.known:
+                info = {k: v for k, v in info.items() if k != "skill"}
+                info["unchanged"] = True
+            result = info
+        return {k: v for k, v in result.items() if k != "ok"}
+    if action == "asr-skill":
+        engine = args.engine
+        if not engine:
+            listed = transact(settings, dict(action="list"))
+            engine = (listed.get("selected") or {}).get("asr") or ""
+        if not engine:
+            raise ValueError("当前未启用 ASR 引擎，请指定引擎名称或先选择 ASR。")
+        if engine in plugins.BUILTINS["asr"]:
+            result = plugins.describe_asr_skill(engine, known=args.known)
+        else:
+            info = _inspect("asr_skill", engine)
+            if args.known and info.get("revision") == args.known:
+                info = {k: v for k, v in info.items() if k != "skill"}
+                info["unchanged"] = True
+            result = info
+        return {k: v for k, v in result.items() if k != "ok"}
     if action == "schema":
         return dict(group=args.group, fields=config.schema(args.group, describe))
     if action == "list":

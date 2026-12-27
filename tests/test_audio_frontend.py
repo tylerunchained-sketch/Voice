@@ -11,7 +11,6 @@ from voice.audio_frontend import (
 )
 from voice.controller import OutdoorWindow
 from voice.models import CaptureSource, EventKind, PlaybackSink, SpeechPiece, StreamEvent, TurnEnvelope, VoiceState
-from voice.voice_protocol import CONTINUOUS_DELIVERY_CONTEXT
 
 
 def _pcm_ms(ms: int, value: int = 1000) -> bytes:
@@ -228,7 +227,7 @@ class CPUAudioFrontendTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(provisional.pending_transcript)
                 await ctrl.end_utterance(reopened, semantic_eou=True)
                 await asyncio.wait_for(ctrl._tts.started.wait(), 2)
-                self.assertEqual((driver.prompts, driver.interrupted), ([CONTINUOUS_DELIVERY_CONTEXT + "\n\n续说后的转写"], []))
+                self.assertEqual((driver.prompts, driver.interrupted), (["续说后的转写"], []))
                 self.assertEqual([e for e in output.events if e.startswith("user:")], ["user:续说后的转写"])
                 decode = chunk_asr if chunked else asr
                 self.assertEqual([call.args[0] for call in decode.await_args_list], [first_pcm, first_pcm + tail_pcm])
@@ -261,7 +260,7 @@ class CPUAudioFrontendTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((ctrl.state, driver.prompts, output.events), (VoiceState.FINALIZING_ASR, [], []))
                 await asyncio.wait_for(tts.started.wait(), 2)
                 self.assertGreaterEqual(asyncio.get_running_loop().time(), active.commit_after)
-                self.assertEqual(driver.prompts, [CONTINUOUS_DELIVERY_CONTEXT + "\n\n完整转写"])
+                self.assertEqual(driver.prompts, ["完整转写"])
                 self.assertIsNone(active.pending_transcript)
                 self.assertIsNone(active.commit_task)
 

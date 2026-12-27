@@ -182,14 +182,17 @@ def run(settings, args, *, describe, schemas, parse, assignment):
             planned["source"] = "directory"
     edits = {**_new_model(group, folder, overrides, current, fields), **overrides}
     options = {**current, **edits}
-    configuration.validate_group(group, options)
     if group == "tts.breeze":
-        missing = [k for k in ("ref_audio", "ref_text") if not options.get(k, "").strip()]
+        from .breeze import missing_reference
+        missing = missing_reference(options)
         if missing:
             if preparing and args.dry_run:
-                planned["missing"] = missing
+                configuration.validate_group(group, {k: v for k, v in options.items() if k != "ref_language"})
+                return dict(planned, dry_run=True, selecting=not args.keep_selection, fields=sorted(edits),
+                            missing=missing)
             else:
                 raise ValueError("Breeze 需要指定参考音频和对应逐字稿，请补齐 " + "、".join(missing))
+    configuration.validate_group(group, options)
     patch = {group: edits} if edits else {}
     if preparing and not args.keep_selection:
         patch["engines"] = {kind: name}
@@ -198,8 +201,11 @@ def run(settings, args, *, describe, schemas, parse, assignment):
         transact(settings, dict(command, dry_run=True))
     if preparing and args.dry_run:
         return dict(planned, dry_run=True, selecting=not args.keep_selection, fields=sorted(edits))
+    language = _sample_language(args, group, recipe)
+    if group == "tts.breeze" and not args.language:
+        language = options.get("ref_language", "zh")
     check = dict(kind=kind, spec=dict(name=name, options=options),
-                 language=_sample_language(args, group, recipe), text=args.text, expect=args.expect,
+                 language=language, text=args.text, expect=args.expect,
                  wav=str(args.wav.resolve()) if args.wav else "")
     report = None
     if name in plugins.BUILTINS[kind]:

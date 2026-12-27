@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from turn_fixtures import FakeDriver
 from voice.channel import ChannelOutput
 from voice.discord import Discord
 from voice.engines import Engines
@@ -47,6 +48,332 @@ def request(key=1, action="connect", *, agent="test"):
 
 
 class ChannelTests(unittest.IsolatedAsyncioTestCase):
+    async def start_voice(self, tts, *, muted=False):
+        events, models = [], []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+        transport = Transport()
+        transport.voice_enabled = True
+        asr = SimpleNamespace(close=AsyncMock())
+
+        def load(kind, name):
+            if kind == "tts":
+                models.append(SimpleNamespace(name=name, close=AsyncMock()))
+                return models[-1]
+            return dict(channel=transport, agent=Echo(), asr=asr)[kind]
+
+        self.enterContext(patch("voice.plugins.load", side_effect=load))
+        await runtime.receive(dict(request(), tts=dict(name=tts), asr=dict(name="asr"), muted=muted))
+        async with asyncio.timeout(3):
+            while not any(e["event"] == "ready_channel" for e in events):
+                await asyncio.sleep(.01)
+
+        async def change(name=None):
+            await runtime.receive(dict(id=20, action="load" if name else "unload", kind="tts",
+                                       manual_tts=True, channel_id=1, tts=dict(name=name)))
+            await asyncio.wait_for(runtime.task, 3)
+            return events[-1]
+
+        return runtime, models, events, change
+
+    async def test_failed_channel_reattachment_reports_suspension_and_can_retry(self):
+        runtime, models, events, change = await self.start_voice("old")
+        channel = runtime.bridge
+        recognizer = channel.asr
+        with patch("voice.plugins.load", side_effect=RuntimeError("selection failed")):
+            early = await change("unavailable")
+        self.assertEqual(early["event"], "error")
+        self.assertNotIn("tts_unloaded", early)
+        self.assertIs(channel.tts, models[0])
+        self.assertFalse(channel.tts_unloaded)
+        # The process can exit between the foreground load and the channel's
+        # liveness check. A fresh start also fails after the old voice retired.
+        flaky = SimpleNamespace(is_running=Mock(return_value=False), close=AsyncMock())
+        with patch("voice.plugins.load", side_effect=[flaky, RuntimeError("attach failed")]):
+            failed = await change("replacement")
+        self.assertEqual(failed["event"], "error")
+        self.assertIn("attach failed", failed["text"])
+        self.assertTrue(failed.get("tts_unloaded"))
+        self.assertFalse(failed.get("tts_unconfirmed"))
+        self.assertTrue(channel.tts_unloaded)
+        self.assertFalse([e for e in events if e["event"] == "controls"][-1]["tts"])
+        self.assertIsNone(channel.speech.engine)
+        self.assertIs(channel.asr, recognizer)
+        models[0].close.assert_awaited_once()
+        flaky.close.assert_awaited_once()
+        self.assertEqual((await change("restored"))["event"], "done")
+        self.assertIs(channel.tts, runtime.bank.slots["tts"][2])
+        self.assertFalse(channel.tts_unloaded)
+
+    async def test_cancel_after_old_voice_retired_reports_actual_channel_state(self):
+        runtime, models, events, change = await self.start_voice("old")
+        entered = asyncio.Event()
+
+        async def check_running():
+            entered.set()
+            await asyncio.Event().wait()
+
+        engine = SimpleNamespace(is_running=check_running, close=AsyncMock())
+        with patch("voice.plugins.load", return_value=engine):
+            await runtime.receive(dict(id=23, action="load", kind="tts", manual_tts=True,
+                                       channel_id=1, tts=dict(name="replacement")))
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(runtime.receive(dict(id=23, action="stop")), 2)
+        terminal, = (e for e in events if e["id"] == 23)
+        self.assertEqual(terminal["event"], "stopped")
+        self.assertTrue(terminal.get("tts_unloaded"))
+        self.assertTrue(runtime.bridge.tts_unloaded)
+        self.assertFalse([e for e in events if e["event"] == "controls"][-1]["tts"])
+        self.assertIsNone(runtime.bridge.speech.engine)
+        engine.close.assert_awaited_once()
+        self.assertEqual((await change("restored"))["event"], "done")
+
+    async def test_failed_second_start_with_incomplete_cleanup_requires_confirmed_retry(self):
+        runtime, _, _, change = await self.start_voice("original")
+        first = SimpleNamespace(is_running=Mock(return_value=False), close=AsyncMock())
+        second = SimpleNamespace(start=AsyncMock(side_effect=RuntimeError("start failed")),
+                                 close=AsyncMock(side_effect=RuntimeError("cleanup failed")))
+        with patch("voice.plugins.load", side_effect=[first, second]):
+            result = await change("replacement")
+        self.assertEqual(result["event"], "error")
+        self.assertTrue(result.get("tts_unconfirmed"))
+        self.assertTrue(runtime.bridge.tts_unconfirmed and runtime.bridge.tts_unloaded)
+        self.assertIsNone(runtime.bridge.speech.engine)
+        second.close.side_effect = None
+        self.assertEqual((await change())["event"], "done")
+        self.assertEqual(second.close.await_count, 2)
+        self.assertFalse(runtime.bridge.tts_unconfirmed)
+        self.assertTrue(runtime.bridge.tts_unloaded)
+
+    async def test_close_failure_suspends_both_owners_until_explicit_retry(self):
+        for shared in (True, False):
+            runtime, models, events, change = await self.start_voice("sample")
+            channel = runtime.bridge
+            asr = channel.asr
+            if shared:
+                await change("sample")
+            models[0].close.side_effect = RuntimeError("close failed")
+            result = await change()
+            self.assertEqual(result["event"], "error")
+            self.assertTrue(result["tts_unconfirmed"] and result["tts_unloaded"])
+            self.assertIn("卸载未确认", result["text"])
+            self.assertTrue(any(e["id"] == 1 and "卸载未确认" in e.get("text", "") for e in events))
+            self.assertTrue(channel.tts_unconfirmed and channel.tts_unloaded)
+            await channel.mute(True)
+            await channel.mute(False)
+            self.assertIsNone(channel.speech.engine)
+            self.assertEqual((await change())["event"], "error")
+            self.assertEqual(len(models), 1)
+            self.assertEqual((await change("sample"))["event"], "done")
+            self.assertFalse(channel.tts_unloaded or channel.tts_unconfirmed)
+            self.assertIs(channel.tts, models[1])
+            self.assertIs(channel.asr, asr)
+            asr.close.assert_not_awaited()
+            await runtime.close()
+
+    async def test_load_after_disabled_connection_and_switch_active_voice_preserves_mute(self):
+        for muted in (False, True):
+            runtime, models, _, change = await self.start_voice("", muted=muted)
+            channel = runtime.bridge
+            self.assertEqual((await change("first"))["event"], "done")
+            self.assertEqual(channel.muted, muted)
+            self.assertEqual(channel.request["tts"]["name"], "first")
+            if muted:
+                self.assertIsNone(channel.tts)
+                await channel.mute(False)
+            self.assertIs(channel.speech.engine, models[0])
+            await runtime.bank.unload("tts")  # Picker change releases only the desktop reference.
+            self.assertEqual((await change("second"))["event"], "done")
+            models[0].close.assert_awaited_once()
+            self.assertIs(channel.tts, runtime.bank.slots["tts"][2])
+            self.assertIs(channel.speech.engine, models[1])
+            self.assertEqual(channel.speech.engine_name, "second")
+            with patch.object(channel.controller, "stop_session_output") as stop:
+                await change("second")
+                stop.assert_not_called()
+            self.assertEqual(len(models), 2)
+            await runtime.close()
+
+    async def test_stop_during_release_waits_for_close_and_reports_committed_state(self):
+        events = []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+        closing, finish = asyncio.Event(), asyncio.Event()
+
+        async def close():
+            closing.set()
+            await finish.wait()
+
+        with patch("voice.plugins.load", return_value=SimpleNamespace(close=close)):
+            await runtime.bank.get("tts", dict(name="sample"))
+        await runtime.receive(dict(id=5, action="unload", kind="tts", manual_tts=True))
+        await asyncio.wait_for(closing.wait(), 2)
+        stop = asyncio.create_task(runtime.receive(dict(id=5, action="stop")))
+        await asyncio.sleep(0)
+        self.assertFalse(events)
+        finish.set()
+        await asyncio.wait_for(stop, 2)
+        self.assertTrue(events[0]["tts_unloaded"])
+        self.assertNotIn("tts", runtime.bank.slots)
+
+    async def test_panel_unload_stops_shared_voice_until_explicit_load(self):
+        events, models = [], []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+        transport = Transport()
+        transport.voice_enabled = True
+        asr = SimpleNamespace(close=AsyncMock())
+        spec = dict(name="sample")
+
+        async def stream(piece):
+            yield bytes(2400)
+
+        def load(kind, name):
+            if kind == "tts":
+                if name == "broken":
+                    raise ValueError("broken")
+                models.append(SimpleNamespace(stream_pcm=stream, close=AsyncMock()))
+                return models[-1]
+            return dict(channel=transport, agent=Echo(), asr=asr)[kind]
+
+        async def change(action, **options):
+            await runtime.receive(dict(id=20, action=action, kind="tts", **options))
+            await asyncio.wait_for(runtime.task, 3)
+            return next(event for event in reversed(events) if event["id"] == 20)
+
+        async def sent(kind):
+            async with asyncio.timeout(3):
+                while True:
+                    event = await transport.sent.get()
+                    if event["type"] == kind:
+                        return event
+
+        self.enterContext(patch("voice.plugins.load", side_effect=load))
+        await runtime.bank.get("tts", spec)
+        await runtime.receive(dict(request(), tts=spec, asr=dict(name="asr")))
+        async with asyncio.timeout(3):
+            while not any(e["event"] == "ready_channel" for e in events):
+                await asyncio.sleep(0.01)
+        channel = runtime.bridge
+        self.assertIs(channel.tts, models[0])
+        self.assertEqual((await change("unload"))["text"], "仍有会话使用中")
+        models[0].close.assert_not_awaited()
+        await change("load", tts=spec)
+        await transport.received.put(dict(type="text", text="one"))
+        await sent("pcm")
+        manual = dict(manual_tts=True, channel_id=1)
+        for _ in range(2):
+            self.assertEqual((await change("unload", **manual))["text"], "已卸载")
+        await sent("stop")
+        models[0].close.assert_awaited_once()
+        self.assertIsNone(channel.speech.engine)
+        self.assertIsNone(channel.tts)
+        self.assertIs(channel.asr, asr)
+        self.assertIsNotNone(channel.frontend)
+        asr.close.assert_not_awaited()
+        await channel.mute(True)
+        await channel.mute(False)
+        self.assertEqual((await change("load", tts=dict(name="broken"), **manual))["event"], "error")
+        self.assertTrue(channel.tts_unloaded)
+        await transport.received.put(dict(type="text", text="two"))
+        self.assertEqual((await sent("text"))["text"], "one / two")
+        self.assertEqual(len(models), 1)
+        self.assertEqual((await change("load", tts=spec, **manual))["event"], "done")
+        self.assertIs(channel.speech.engine, runtime.bank.slots["tts"][2])
+        self.assertEqual(len(models), 2)
+        await transport.received.put(dict(type="text", text="three"))
+        await sent("pcm")
+        self.assertFalse(transport.closed)
+        asr.close.assert_not_awaited()
+
+    async def test_unload_releases_suspended_synthesis_before_asr_resolves(self):
+        await self.check_suspended_synthesis(unload=True)
+
+    async def test_mute_releases_suspended_synthesis_before_asr_resolves(self):
+        await self.check_suspended_synthesis(unload=False)
+
+    async def check_suspended_synthesis(self, unload):
+        events, models = [], []
+        runtime = Runtime(events.append)
+        transport = Transport()
+        transport.voice_enabled = True
+        agent = FakeDriver(["原来的回答。"], ["新的回答。"])
+        asr = SimpleNamespace(transcribe=AsyncMock(side_effect=["原来的问题。", "新的问题。"]))
+        started, released = asyncio.Event(), asyncio.Event()
+        allow_retirement = asyncio.Event()
+
+        async def retire(generation):
+            await allow_retirement.wait()
+
+        async def stream(piece):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    released.set()
+            yield bytes(2400)
+
+        def load(kind, name):
+            if kind == "tts":
+                models.append(SimpleNamespace(stream_pcm=stream, cancel_and_retire=retire, close=AsyncMock()))
+                return models[-1]
+            return dict(channel=transport, agent=agent, asr=asr)[kind]
+
+        spec = dict(name="sample")
+        source = CaptureSource.DISCORD_VOICE
+        self.addAsyncCleanup(runtime.close)
+        with patch("voice.plugins.load", side_effect=load):
+            await runtime.receive(dict(request(), tts=spec, asr=dict(name="asr")))
+            async with asyncio.timeout(3):
+                while not any(e["event"] == "ready_channel" for e in events):
+                    await asyncio.sleep(0.005)
+            channel = runtime.bridge
+            ctrl = channel.controller
+            old = await ctrl.begin_capture(source, bytes(640))
+            await ctrl.end_utterance(old, semantic_eou=True)
+            await asyncio.wait_for(started.wait(), 3)
+            self.assertTrue(await ctrl.hold_turn(old))
+            noise = await ctrl.commit_barge_in(old, source, bytes(640))
+            change = asyncio.create_task(channel.set_channel_tts(None) if unload else channel.mute(True))
+            try:
+                await asyncio.wait_for(released.wait(), 2)
+                if unload:
+                    # The stream is gone, but the plugin is still cancelling it.
+                    await asyncio.wait([change], timeout=0.05)
+                    models[0].close.assert_not_awaited()
+                    self.assertTrue(await asyncio.wait_for(ctrl.append_audio(noise, bytes(640), source=source), 2))
+                allow_retirement.set()
+                done, _ = await asyncio.wait([change], timeout=2)
+                self.assertIn(change, done, "停播不应等待误收音判定")
+                await change
+            finally:
+                allow_retirement.set()
+                if not change.done():
+                    await ctrl.stop()
+                    await change
+            self.assertEqual(ctrl.active_turn, noise)
+            self.assertIs(channel.asr, asr)
+            if unload:
+                models[0].close.assert_awaited_once()
+                await channel.set_channel_tts(spec)
+            else:
+                models[0].close.assert_not_awaited()
+                await channel.mute(False)
+            self.assertTrue(await ctrl.discard_capture(noise, "too_short"))
+            self.assertIsNone(ctrl.active_turn)
+            new = await ctrl.begin_capture(source, bytes(640))
+            await ctrl.end_utterance(new, semantic_eou=True)
+            async with asyncio.timeout(3):
+                while (event := await transport.sent.get())["type"] != "pcm":
+                    pass
+            self.assertEqual(event["gen"], new.playback_gen_id)
+            self.assertEqual([e["text"] for e in events if e["event"] == "transcript"],
+                             ["原来的问题。", "新的问题。"])
+            self.assertEqual([call[1] for call in agent.calls], ["原来的问题。", "新的问题。"])
+            self.assertEqual([e["turn"] for e in events if e["event"] == "reply" and e["final"]],
+                             [old.turn_id, new.turn_id])
+
     async def test_live_connection_does_not_occupy_desktop_or_exchange_history(self):
         events = []
         runtime = Runtime(events.append)
@@ -102,6 +429,27 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             await other.close()
             model.close.assert_called_once()
             self.assertFalse(root._active)
+
+    async def test_separate_notification_retires_progress_before_sending(self):
+        transport = Transport()
+        transport.partial_replies = True
+        sink = ChannelOutput(SimpleNamespace(emit=Mock(), volume=1.0), transport)
+        turn = TurnEnvelope("first", 3, CaptureSource.DISCORD_TEXT, "one", "one", PlaybackSink.NONE)
+
+        def notify(turn, event):
+            event.pop("gen")
+            event.pop("final")
+            event["confirm"] = {"purpose": "screen"}
+
+        sink.extensions = SimpleNamespace(expect_reply=notify)
+        sink.publish_progress(turn, "waiting")
+        sink.publish_text(turn, "陪看已开启。", final=True)
+        self.assertTrue(sink.queue.get_nowait()["progress"])
+        self.assertEqual(sink.queue.get_nowait(), dict(type="cancel_text", gen=3, completed=True))
+        message = sink.queue.get_nowait()
+        self.assertNotIn("gen", message)
+        self.assertEqual(message["text"], "陪看已开启。")
+        self.assertFalse(sink._progress)
 
     async def test_channel_playback_cursor_discard_and_failure(self):
         transport = Transport()

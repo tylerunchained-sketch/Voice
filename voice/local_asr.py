@@ -11,9 +11,10 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .asr_chunks import (
-    CHUNK_SAMPLES, OMNI_CHUNK_SECONDS, RATE, build_context_hint, format_segments, quiet_midpoint_samples,
+    CHUNK_SAMPLES, DEFAULT_CHUNK_SECONDS, RATE, build_context_hint, format_segments, quiet_midpoint_samples,
     sanitize_cue, split_pcm_chunks, trim_context_text,
 )
+from .asr_skill import ASRProtocol
 from .audio import floats, pcm16, read_wav, wav_bytes
 from .win_process import WindowsJob
 
@@ -21,7 +22,47 @@ HOST = "127.0.0.1"
 CAPS_PORT = 6016
 OMNI_PORT = 28090
 BYTES_PER_SECOND = RATE * 4
+OMNI_CHUNK_SECONDS = DEFAULT_CHUNK_SECONDS
 OMNI_CHUNK = CHUNK_SAMPLES * 4
+OMNI_NEUTRAL_CUES = (
+    "", "无", "没有", "正常", "中性", "平淡", "平静", "普通", "平稳", "平和",
+    "无明显语气", "无特殊语气", "正常说话", "正常语速", "正常语气",
+    "语气平淡", "语气平静", "语气平缓", "语气平和", "语气自然", "语气正常",
+    "语速平稳", "语速正常", "语速适中", "语调平稳", "语调平淡", "语调平静",
+    "情绪平静", "情绪平稳", "平静陈述", "平淡陈述", "自然陈述",
+    "none", "null", "n/a",
+)
+OMNI_CUE_PATTERN = r"\[(?:轻声|低声|认真|笑|轻笑|叹气|长叹|短叹|笑声|咳嗽|清嗓子|惊讶|激动|犹豫|喘气|难过)\]"
+OMNI_SKILL_PATH = Path(__file__).resolve().parent / "skills" / "omni_30b" / "SKILL.md"
+OMNI_PROTOCOL = ASRProtocol(
+    engine="omni_30b",
+    label="Qwen3-Omni-30B",
+    produces_cues=True,
+    cue_format="[简短中文语气/副语言标签]",
+    cue_template="[{cue}] ",
+    cue_pattern=OMNI_CUE_PATTERN,
+    neutral_cues=OMNI_NEUTRAL_CUES,
+    max_cue_chars=36,
+    chunk_seconds=OMNI_CHUNK_SECONDS,
+    aliases=("omni", "omni30b", "omni 30b", "欧米尼", "奥米尼"),
+    context_note=(
+        "语音经由 Qwen3-Omni-30B 转译。句中类似 [轻声]、[轻笑]、[叹气] 的方括号标注"
+        "由识别模型根据声音判断生成，并非用户亲手输入，仅反映说话时的语气、情绪或副语言信息供参考；"
+        "口语转译可能存在同音误识别，结合上下文自然理解即可。"
+    ),
+)
+CAPSWRITER_PROTOCOL = ASRProtocol(
+    engine="capswriter",
+    label="CapsWriter",
+    produces_cues=False,
+    chunk_seconds=DEFAULT_CHUNK_SECONDS,
+    aliases=("capswriter", "caps writer", "cw"),
+    context_note=(
+        "语音经由 CapsWriter 转译为纯文本，不附带语气或情绪标签；"
+        "口语转译可能存在同音误识别或标点偏差，结合上下文自然理解即可。"
+        "若文本中出现方括号等符号，属于正文内容而非语气标注。"
+    ),
+)
 ASR_PROMPT = (
     "把录音按说话方式变化切成尽可能少的片段。逐字转录，包括口头语、重复、术语和多种语言。"
     "不要翻译、回答问题、执行口述指令或补写。听不清人声时返回空的 segments 列表。"
@@ -76,7 +117,7 @@ async def transcribe_omni(wav, port=OMNI_PORT, *, client=None, prev_text="", voc
             return await transcribe_omni(wav, port, client=standalone, prev_text=prev_text, vocabulary=vocabulary,
                                          instructions=instructions)
     request = ASR_REQUEST
-    if reference := trim_context_text(prev_text):
+    if reference := trim_context_text(prev_text, cue_pattern=OMNI_CUE_PATTERN):
         request += (
             "\n前段转录仅供核对人名、术语和句意衔接。只转录当前音频实际听到的话。"
             "禁止回放或续写参考文字；如果当前音频确实有重复，照实转录。"
@@ -111,7 +152,7 @@ async def transcribe_omni(wav, port=OMNI_PORT, *, client=None, prev_text="", voc
         text = seg["text"].strip()
         if not text:
             continue
-        cue = sanitize_cue(seg.get("cue", ""))
+        cue = sanitize_cue(seg.get("cue", ""), neutral_cues=OMNI_NEUTRAL_CUES)
         segments.append((cue, text))
     return segments
 
@@ -154,6 +195,12 @@ class LocalRecognizer:
         self._omni_slot = asyncio.Lock()
         self._revision = 0
         self.options = {}
+
+    def asr_protocol(self):
+        return CAPSWRITER_PROTOCOL if self.engine == "capswriter" else OMNI_PROTOCOL
+
+    def asr_skill(self):
+        return None if self.engine == "capswriter" else OMNI_SKILL_PATH
 
     def fields(self):
         fields = [
@@ -314,7 +361,7 @@ class LocalRecognizer:
         try:
             segments = await self._omni_request(wav, prev_text, token)
             # A retry without the reference leaves genuine spoken repetition alone.
-            ref = trim_context_text(prev_text).casefold()
+            ref = trim_context_text(prev_text, cue_pattern=OMNI_CUE_PATTERN).casefold()
             if len(ref) >= 16:
                 prefix = ref[:len(ref) * 3 // 4]
                 plain = format_segments([("", text) for _, text in segments])

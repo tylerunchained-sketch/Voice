@@ -7,10 +7,11 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import package, package_lock
 from tools import package_plugins as manager
+from voice import addons
 
 
 def distribution(site, name, version, entry=None):
@@ -29,10 +30,56 @@ class PackagingTests(unittest.TestCase):
         self.assertSetEqual(set(package_lock.APPLICATION), {p.stem for p in source.glob("*.py")})
         self.assertSetEqual(set(package_lock.BRIDGE),
                             {p.name for p in (source / "bridge").glob("*.cjs")} | {"package.json", "package-lock.json"})
+        self.assertSetEqual(
+            set(package_lock.SKILLS),
+            {p.relative_to(source / "skills").as_posix() for p in (source / "skills").rglob("*.md")},
+        )
+        for doc in package_lock.DOCUMENTATION:
+            self.assertTrue((package.PROJECT / "docs" / doc).is_file(), doc)
+        self.assertIn("tts-skills/ming-tiny-SKILL.md", package_lock.DOCUMENTATION)
+        guide = (package.PROJECT / "docs/tts-skills/ming-tiny-SKILL.md").read_text(encoding="utf-8")
+        native = package.PROJECT / "extensions/ming_tiny/voice_ming_tiny/SKILL.md"
+        self.assertEqual(guide.split("\n---\n", 1)[0].strip(), native.read_text(encoding="utf-8").strip())
+        for slug, files in (("companion", package_lock.COMPANION_FILES), ("ming_tiny", package_lock.MING_TINY_FILES)):
+            folder = package.PROJECT / "extensions" / slug / ("voice_" + slug)
+            self.assertSetEqual(set(files), {p.relative_to(folder).as_posix() for p in folder.rglob("*")
+                                              if p.suffix in (".py", ".mjs") or p.name == "SKILL.md"})
+
+    def test_optional_bundles_are_unambiguous_offline_and_never_fall_through_to_the_index(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = Mock()
+            registry.show.return_value = []
+            for name in ("companion", "ming-tiny"):
+                with self.subTest(name=name):
+                    args = Namespace(operation="install", source=name, index=False, offline=False)
+                    self.assertIsNone(addons.bundle(root, name))
+                    with self.assertRaises(ValueError):
+                        addons.change_registry(registry, args, {})
+                    registry.change.assert_not_called()
+                    dest = root / "addons" / name
+                    dest.mkdir(parents=True)
+                    prefix = "voice_" + name.replace("-", "_")
+                    wheel = dest / f"{prefix}-1.0-py3-none-any.whl"
+                    wheel.touch()
+                    self.assertEqual(addons.bundle(root, name), wheel)
+                    addons.change_registry(registry, args, {name: wheel})
+                    registry.change.assert_called_once_with("install", str(wheel), offline=True)
+                    registry.reset_mock()
+                    (dest / f"{prefix}-2.0-py3-none-any.whl").touch()
+                    self.assertIsNone(addons.bundle(root, name))
+                    args.index = True
+                    addons.change_registry(registry, args, {name: wheel})
+                    registry.change.assert_called_once_with("install", name, offline=False, index=True)
+                    registry.reset_mock()
+            self.assertIsNone(addons.bundle(root, "../untrusted"))
 
     def test_lock_checks_the_actual_distribution_versions(self):
         deps = tomllib.loads((package.PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
         package.validate_lock(deps["project"]["dependencies"])
+        ming = package.PROJECT / "extensions/ming_tiny/pyproject.toml"
+        package.validate_lock(tomllib.loads(ming.read_text(encoding="utf-8"))["project"]["dependencies"])
         for spec in ("numpy>=9999", "example-not-locked", "pywin32==1; sys_platform == 'win32'",
                      "pywin32==2; os_name == 'nt'"):
             with self.subTest(spec=spec), self.assertRaisesRegex(RuntimeError, "lock mismatch"):
@@ -80,7 +127,8 @@ class PackagingTests(unittest.TestCase):
     def test_data_and_build_path_checks(self):
         for name in ("../outside", "C:/machine/a", "/absolute", r"bad\path", "voice/.env.local",
                      "voice/settings.ini", "profiles/clip.wav", "app/x.onnx", "config.json",
-                     "libs/__pycache__/x.pyc", "a.sqlite", "voice/key.pem", "libs/direct_url.json"):
+                     "libs/__pycache__/x.pyc", "a.sqlite", "voice/key.pem", "libs/direct_url.json",
+                     "logs/dictation-demo.log", "logs/dictation-demo.log.1", "voice/Ming.LOG.old", "Voice.profile"):
             with self.subTest(file=name), self.assertRaises(ValueError):
                 package.audit_member(name, b"", [])
         package.audit_member("runtime/Lib/site-packages/certifi/cacert.pem", b"", [])

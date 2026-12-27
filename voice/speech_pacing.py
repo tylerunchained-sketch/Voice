@@ -59,7 +59,8 @@ class LongSighPause:
 class SentencePause:
     """Pace sentence boundaries after speed conversion, without buffering the stream."""
 
-    def __init__(self):
+    def __init__(self, *, protocol=None):
+        self._protocol = protocol
         self._quiet_tail = 0
         self._remaining: int | None = None  # None after the first audible sample.
         self._event = False
@@ -69,7 +70,9 @@ class SentencePause:
     def between(self, previous: str, upcoming: str, sr: int) -> int:
         """Return the reserved frames before the next onset, including any native lead-in."""
         terminal = previous.rstrip(" \t\r\n”’」』）】)\"'").endswith(("。", "！", "？", ".", "!", "?", "…"))
-        self._event = terminal and starts_with_vocal_event(upcoming)
+        event = (self._protocol.starts_with_vocal_event(upcoming)
+                 if self._protocol is not None else starts_with_vocal_event(upcoming))
+        self._event = terminal and event
         pause = EVENT_PAUSE_MS if self._event else SENTENCE_PAUSE_MS
         target = round(sr * pause / 1000) if terminal else 0
         self._remaining = max(0, target - self._quiet_tail)

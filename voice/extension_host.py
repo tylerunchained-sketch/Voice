@@ -1,6 +1,7 @@
 """Dialogue extension lifecycle. A provider completion and a delivery receipt are separate events."""
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -9,7 +10,20 @@ from typing import Callable
 from uuid import uuid4
 
 from . import plugins
+from .asr_skill import PLAIN_ASR_PROTOCOL
 from .models import CaptureSource, PlaybackSink, TurnEnvelope
+from .tts_skill import PLAIN_PROTOCOL
+
+
+LIVE_EXTENSION_FIELDS = {
+    "companion": frozenset({
+        "game_capture_interval", "game_send_interval",
+        "screen_capture_interval", "screen_send_interval",
+    }),
+}
+TRANSIENT_VOICE_LOSS = frozenset({"transport_lost", "receiver_retry", "gateway_lost", "session_restart"})
+VOICE_RECOVERY_GRACE_S = 20.0
+VOICE_RECOVERY_CAP_S = 35.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +49,11 @@ class Interaction:
     tools: list[dict] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
     answer: str | None = None
+    fallback_answer: str = ""
+    view_claims: set[str] = field(default_factory=set)
+    view_pending: bool = False
+    dialogue_only: bool = False
+    commit_frames: Callable | None = None
     cwd: Path | None = None
     home: Path | None = None
     previous_cwd: Path | None = None
@@ -64,7 +83,11 @@ class Interaction:
     ephemeral: bool = False
     web_actions: list | None = None
     purpose: str = "dialogue"
+    model_window: tuple[str, int] | None = None
+    progress: Callable | None = None
+    wait_for_input: Callable | None = None
     metrics: dict | None = None
+    tts_guided: bool = False
     started: float = field(default_factory=time.monotonic)
 
     def mark(self, name):
@@ -84,6 +107,7 @@ class _Turn:
     context: Interaction
     envelope: TurnEnvelope
     reply: str = ""
+    spoken_text: str = ""
     request_id: str = ""
     finished: bool = False
     confirmed: bool | None = None
@@ -94,12 +118,17 @@ class ExtensionHost:
     def __init__(self, session):
         self.session = session
         self.active = []
+        self._modules = {}
+        self._specs = {}
         self.turns = {}
         self.waiting = {}
         self.connected = False
         self.closed = False
         self.interaction = time.monotonic()
         self.voice_epoch = 0
+        self.voice_session = 0
+        self._voice_lost_since = 0.0
+        self.voice_recovering_until = 0.0
         self.grants = {}
         self._lifecycle = asyncio.Lock()
         self.switching = False
@@ -117,8 +146,72 @@ class ExtensionHost:
     def channel(self):
         return self.session.channel
 
+    def tts_context(self):
+        controller = self.controller
+        if controller is not None and hasattr(controller, "active_tts_protocol"):
+            return controller.active_tts_protocol(), controller.active_tts_skill()
+        return PLAIN_PROTOCOL, None
+
+    def asr_context(self, turn=None):
+        controller = self.controller
+        if controller is not None:
+            if turn is not None and hasattr(controller, "turn_asr_context"):
+                return controller.turn_asr_context(turn)
+            if hasattr(controller, "active_asr_protocol"):
+                proto = controller.active_asr_protocol()
+                return proto, controller.active_asr_skill(), proto
+        return PLAIN_ASR_PROTOCOL, None, PLAIN_ASR_PROTOCOL
+
+    def speech_available(self):
+        controller = self.controller
+        if controller is not None and callable(getattr(controller, "_speech_available", None)):
+            return bool(controller._speech_available())
+        return False
+
     def notice(self, message):
         self.session.emit("notice", text=message)
+
+    def save_extension_settings(self, name, fields):
+        if not isinstance(name, str) or not isinstance(fields, dict) or not fields or self.closed:
+            return False
+        allowed = LIVE_EXTENSION_FIELDS.get(name, frozenset())
+        if not fields.keys() <= allowed:
+            return False
+        if name in self._specs:
+            self._specs[name].update(fields)
+        req_exts = self.session.request.get("extensions")
+        if isinstance(req_exts, dict) and isinstance(req_exts.get(name), dict):
+            req_exts[name].update(fields)
+        self.session.emit("extension_settings", extension=name, fields=dict(fields))
+        return True
+
+    def note_voice(self, active, reason=None):
+        self.voice_epoch += 1
+        now = time.monotonic()
+        if active:
+            if not (self._voice_lost_since and now < self.voice_recovering_until):
+                self.voice_session += 1
+            self._voice_lost_since = 0.0
+            self.voice_recovering_until = 0.0
+            return
+        if reason in TRANSIENT_VOICE_LOSS and self.connected and not self.closed:
+            if not self._voice_lost_since:
+                self._voice_lost_since = now
+            self.voice_recovering_until = min(now + VOICE_RECOVERY_GRACE_S, self._voice_lost_since + VOICE_RECOVERY_CAP_S)
+            return
+        self._voice_lost_since = 0.0
+        self.voice_recovering_until = 0.0
+        self.voice_session += 1
+
+    def note_mute(self):
+        self.voice_epoch += 1
+        self.voice_session += 1
+        self._voice_lost_since = 0.0
+        self.voice_recovering_until = 0.0
+
+    def voice_recovering(self):
+        return bool(self.connected and not self.closed and not self.channel.voice_active
+                    and self.voice_recovering_until > 0.0 and time.monotonic() < self.voice_recovering_until)
 
     def target(self, profile):
         return dict(guild_id=self.channel.guild, user_id=self.channel.user,
@@ -147,6 +240,8 @@ class ExtensionHost:
             extension = plugins.load("extension", name)
             module = await extension.open(self, options=settings, identity=identity)
             self.active.append(module)
+            self._modules[name] = module
+            self._specs[name] = deepcopy(settings)
         self.channel.grants = dict(self.grants)
 
     def ready(self):
@@ -253,6 +348,12 @@ class ExtensionHost:
             callback(receipt)
 
     def receive(self, event):
+        if not self.switching and event.get("type") in ("voice", "notice") and event.get("voiceReason"):
+            detail = event.get("voiceDetail")
+            for module in self.active:
+                if record := getattr(module, "voice_diagnostic", None):
+                    with suppress(Exception):  # a failed diagnostic must not interrupt audio
+                        record(event["voiceReason"], detail)
         key = event.get("id")
         if not isinstance(key, str) or key not in self.waiting:
             return False
@@ -314,7 +415,7 @@ class ExtensionHost:
                          confirm=self._expect(key, self.target(turn.profile_id), "reply", completed,
                                               turn.playback_gen_id))
 
-    def done(self, turn, *, spoken=False, state="completed"):
+    def done(self, turn, *, spoken=False, spoken_text="", state="completed"):
         entry = self.turns.get(turn.turn_id)
         if not entry:
             return
@@ -322,11 +423,12 @@ class ExtensionHost:
             self._finish(entry, state)
             return
         entry.context.spoken = spoken
+        entry.spoken_text = spoken_text if spoken else ""
         entry.finished = True
         if entry.context.on_done and spoken:
             callback, entry.context.on_done = entry.context.on_done, None
             try:
-                callback(True, True, entry.receipt)
+                callback(True, True, entry.receipt, entry.spoken_text)
             except Exception as error:
                 self.notice(f"扩展未能确认本轮语音操作。{error}")
         if entry.request_id and entry.confirmed is None:
@@ -343,7 +445,8 @@ class ExtensionHost:
             pending[2].cancel()
         if entry.context.on_done:
             try:
-                entry.context.on_done(state == "completed", entry.context.spoken, entry.receipt)
+                confirmed_text = entry.spoken_text if entry.context.spoken else entry.reply
+                entry.context.on_done(state == "completed", entry.context.spoken, entry.receipt, confirmed_text)
             except Exception as error:
                 self.notice(f"扩展未执行本轮操作。{error}")
         if entry.context.finish:
@@ -359,12 +462,45 @@ class ExtensionHost:
         if self.connected and not self.closed:
             self.session.output.enqueue(dict(type="grants", grants=dict(self.grants)))
 
+    def _try_hot_update(self, specs):
+        if self.failure or not self._modules:
+            return False
+        enabled = {name: settings for name, settings in specs.items() if settings.get("enabled") is True}
+        if set(enabled) != set(self._modules):
+            return False
+        updates = []
+        for name, settings in enabled.items():
+            module = self._modules[name]
+            check = getattr(module, "can_hot_update", None)
+            apply = getattr(module, "apply_hot_update", None)
+            if not callable(check) or not callable(apply):
+                if settings != self._specs.get(name):
+                    return False
+                continue
+            if not check(settings):
+                return False
+            updates.append((name, settings, apply))
+        for name, settings, apply in updates:
+            apply(settings)
+            self._specs[name] = deepcopy(settings)
+        return True
+
     async def reconfigure(self, specs):
         """Revoke queued effects first. Keep the transport and the current spoken reply alive."""
         if self.closed:
             return
+        async with self._lifecycle:
+            if self.closed:
+                return
+            if self._try_hot_update(specs):
+                return
         self.switching = True
         self.voice_epoch += 1
+        self.voice_session += 1
+        if self.controller is not None and hasattr(self.controller, "reset_asr_context"):
+            self.controller.reset_asr_context()
+        self._voice_lost_since = 0.0
+        self.voice_recovering_until = 0.0
         self.grants.clear()
         self._publish_grants()
         async with self._lifecycle:
@@ -390,6 +526,8 @@ class ExtensionHost:
     async def close(self):
         self.connected = False
         self.closed = True
+        self._voice_lost_since = 0.0
+        self.voice_recovering_until = 0.0
         async with self._lifecycle:
             await self._retire()
 
@@ -410,3 +548,5 @@ class ExtensionHost:
             except Exception as error:
                 self.notice(f"扩展关闭时出现问题。{error}")
         self.active.clear()
+        self._modules.clear()
+        self._specs.clear()

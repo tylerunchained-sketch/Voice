@@ -127,6 +127,22 @@ class _Model:
 
 class Transducer(_Model):
     @staticmethod
+    def asr_protocol():
+        from .asr_skill import ASRProtocol
+
+        return ASRProtocol(
+            engine="transducer",
+            label="Zipformer · Transducer",
+            produces_cues=False,
+            chunk_seconds=25,
+            context_note=(
+                "语音经由 Zipformer（Transducer）转译为纯文本，不附带语气或情绪标签；"
+                "口语转译可能存在误识别或缺少标点，结合上下文自然理解即可。"
+                "若文本中出现方括号等符号，属于正文内容而非语气标注。"
+            ),
+        )
+
+    @staticmethod
     def fields():
         return [
             *_common(),
@@ -158,6 +174,12 @@ class Transducer(_Model):
 
 
 class Vits(_Model):
+    @staticmethod
+    def tts_protocol():
+        from .tts_skill import TTSProtocol
+
+        return TTSProtocol(engine="vits", label="VITS · MeloTTS / Piper", direction_mode="none")
+
     @staticmethod
     def fields():
         return [

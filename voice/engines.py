@@ -6,6 +6,7 @@ from functools import partial
 from dataclasses import replace
 import inspect
 import itertools
+import time
 
 from . import plugins
 from .audio import PLAY_RATE, floats, pcm16, read_wav, wav_bytes
@@ -13,6 +14,7 @@ from .models import EventKind, StreamEvent
 from .environment import selected_access
 from .speech_pacing import SentencePause
 from .stretch import WSOLAStreamer
+from .tts_skill import protocol_for, skill_for
 
 
 async def invoke(fn, *args, **kwargs):
@@ -47,6 +49,9 @@ class Engines:
         self._recognizing = self._locks["asr"]
         self._managed_asr = self._managed_tts = False
         self._synthesis = shared._synthesis if shared else {}
+        # Removing a selection prevents new speech. It does not prove that a
+        # plugin finished releasing its process or GPU resources.
+        self._failed_tts_closes = shared._failed_tts_closes if shared else {}
         self.generations = shared.generations if shared else itertools.count(1)
 
     @asynccontextmanager
@@ -63,12 +68,22 @@ class Engines:
                 del self._opening[kind]
 
     @staticmethod
-    def _compatible(kind, name, stored, options, engine):
+    async def _compatible(kind, name, stored, options, engine):
         if (kind, name) == ("tts", "breeze"):
             from .breeze import Breeze, same_server
             if isinstance(engine, Breeze):
                 return engine.http.is_running() and same_server(stored, options)
-        return stored == options
+        if stored != options:
+            return False
+        if kind in ("asr", "tts"):
+            check = getattr(engine, "is_running", None)
+            if callable(check):
+                try:
+                    return bool(await invoke(check))
+                except Exception:
+                    # A failed probe cannot establish that this instance is reusable.
+                    return False
+        return True
 
     def update_agent_options(self, spec):
         """The owner serializes this synchronous switch across its conversation drivers."""
@@ -94,7 +109,7 @@ class Engines:
                 self._managed_tts = True
             current = self.slots.get(kind)
             if current and current[0] == name and not reset:
-                if self._compatible(kind, name, current[1], options, current[2]):
+                if await self._compatible(kind, name, current[1], options, current[2]):
                     self.slots[kind] = name, dict(options), current[2]
                     return current[2]
                 if kind == "agent" and name in ("cli", "chat_api"):
@@ -106,9 +121,11 @@ class Engines:
                 raise ValueError("复用检查需要独立的语音引擎上下文。")
             if kind in ("asr", "tts"):
                 await self._drop(kind)
-                for entry, owners in self._active.values():
+                # A probe may yield while another kind updates the shared bank.
+                for entry, owners in tuple(self._active.values()):
                     if (not reset and entry[:2] == (kind, name)
-                            and self._compatible(kind, name, entry[2], options, entry[3])):
+                            and (not current or entry[3] is not current[2])
+                            and await self._compatible(kind, name, entry[2], options, entry[3])):
                         owners.add(self)
                         self.slots[kind] = name, dict(options), entry[3]
                         return entry[3]
@@ -126,12 +143,7 @@ class Engines:
             except BaseException:
                 # Startup may have acquired a process or a port. Keep the lock
                 # until cleanup completes, including when shutdown races stop.
-                closing = asyncio.create_task(optional(engine, "close"))
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError:
-                    await asyncio.gather(closing, return_exceptions=True)
-                    raise
+                await self._retire_engine(kind, engine)
                 raise
             self.slots[kind] = name, dict(options), engine
             if kind in ("asr", "tts"):
@@ -149,18 +161,30 @@ class Engines:
             if owners:
                 return
             del self._active[id(engine)]
+        await self._retire_engine(kind, engine)
+
+    async def _retire_engine(self, kind, engine):
         # Retain the lock until close finishes. A queued caller must check its own
         # selection again even when a different context still owns the same model.
         async def retire():
             lock = self._synthesis.get(id(engine))
-            if lock:
-                try:
+            try:
+                if lock:
                     async with lock:
                         await optional(engine, "close")
-                finally:
-                    self._synthesis.pop(id(engine), None)
+                else:
+                    await optional(engine, "close")
+            except (Exception, asyncio.CancelledError) as error:
+                if kind == "tts":
+                    self._failed_tts_closes[id(engine)] = engine
+                    if isinstance(error, asyncio.CancelledError):
+                        raise RuntimeError("合成引擎取消了资源释放") from error
+                raise
             else:
-                await optional(engine, "close")
+                if kind == "tts":
+                    self._failed_tts_closes.pop(id(engine), None)
+            finally:
+                self._synthesis.pop(id(engine), None)
 
         task = asyncio.create_task(retire())
         try:
@@ -174,7 +198,7 @@ class Engines:
             raise RuntimeError("合成引擎已切换，本次播报已停止")
 
     @asynccontextmanager
-    async def output_lock(self, engine):
+    async def output_lock(self, engine, *, breeze_options=None):
         self._require_tts(engine)
         async with self._synthesis.setdefault(id(engine), asyncio.Lock()):
             self._require_tts(engine)
@@ -182,13 +206,21 @@ class Engines:
             if current and current[0] == "breeze":
                 from .breeze import Breeze
                 if isinstance(engine, Breeze):
-                    await engine.select_voice(current[1])
+                    await engine.select_voice(current[1] if breeze_options is None else breeze_options)
                     self._require_tts(engine)
             yield
 
-    async def unload(self, kind):
+    async def unload(self, kind, *, retry_failed=False):
         async with self._locks[kind]:
             await self._drop(kind)
+            if kind == "tts":
+                if retry_failed:
+                    for key, engine in tuple(self._failed_tts_closes.items()):
+                        if key not in self._active:
+                            await self._retire_engine(kind, engine)
+                if self._failed_tts_closes:
+                    return False
+            return not any(entry[0] == kind for entry, _ in self._active.values())
 
     async def close(self):
         kinds = self.slots.keys() | self._opening.keys()
@@ -249,13 +281,29 @@ async def piece_events(turn, first, rest, stream):
 class Speech:
     """Adapt complete WAV, piece-level PCM and full-duplex TTS to a common playback clock."""
 
-    def __init__(self, bank, engine, speed):
+    def __init__(self, bank, engine, speed, *, name: str = ""):
         self.bank = bank
         self.engine = engine
+        self.engine_name = name
         self.speed = speed
+        self.breeze_options = None
         self._leases = {}
         self._closed = False
         self._retired_through = -1
+
+    @property
+    def protocol(self):
+        name = self.engine_name
+        if not name and self.bank and "tts" in self.bank.slots and self.bank.slots["tts"][2] is self.engine:
+            name = self.bank.slots["tts"][0]
+        return protocol_for(self.engine, name=name, label=plugins.label("tts", name) if name else "")
+
+    @property
+    def skill(self):
+        name = self.engine_name
+        if not name and self.bank and "tts" in self.bank.slots and self.bank.slots["tts"][2] is self.engine:
+            name = self.bank.slots["tts"][0]
+        return skill_for(self.engine, name=name, label=plugins.label("tts", name) if name else "")
 
     @staticmethod
     async def _whole_piece(engine, piece):
@@ -268,7 +316,8 @@ class Speech:
         if self._closed or turn.playback_gen_id <= self._retired_through:
             return
         engine = self.engine
-        async with self.bank.output_lock(engine):
+        # Snapshot the session's choice before waiting for another speaker.
+        async with self.bank.output_lock(engine, breeze_options=self.breeze_options):
             if self._closed or turn.playback_gen_id <= self._retired_through:
                 return
             if engine is not self.engine:
@@ -298,7 +347,8 @@ class Speech:
         else:
             stream = getattr(engine, "stream_pcm", partial(self._whole_piece, engine))
             events = piece_events(source, first, remaining(), stream)
-        pace = SentencePause()
+        pace = SentencePause(protocol=self.protocol)
+        first_frame_at = None
         previous = ""
         stretcher = None
         offset = 0
@@ -322,12 +372,15 @@ class Speech:
                         if stretcher is None:
                             raise ValueError("合成引擎缺少分句开始标记")
                         done = event.kind == EventKind.PIECE_DONE
+                        if not done and first_frame_at is None and event.pcm:
+                            first_frame_at = time.monotonic()
                         audio = stretcher.flush() if done else stretcher.process(floats(event.pcm))
                         if audio.size:
                             data = pcm16(pace.process(audio))
                             if data:
                                 offset += len(data)
-                                yield StreamEvent.for_turn(turn, EventKind.PCM, piece=piece, pcm=data)
+                                yield StreamEvent.for_turn(turn, EventKind.PCM, piece=piece, pcm=data,
+                                                           first_frame_at=first_frame_at)
                         if done:
                             if offset == piece.start_byte:
                                 raise ValueError("合成引擎没有返回本句音频")
@@ -335,7 +388,9 @@ class Speech:
                             previous = piece.text
                             stretcher = None
                             yield replace(event, piece=replace(piece, end_byte=offset))
+                            gap_ms = (pace.gap_frames + pace.adjustment) * 1000 / PLAY_RATE
                             yield StreamEvent.for_turn(turn, EventKind.PLAYBACK_BOUNDARY, piece=piece,
+                                                       gap_ms=gap_ms if rendered > 1 else None,
                                                        position_ms=piece.start_byte / 48, end_ms=offset / 48)
                     elif event.kind == EventKind.TTS_DONE:
                         if stretcher is not None or not exhausted or requested != rendered:

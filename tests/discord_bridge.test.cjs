@@ -25,7 +25,7 @@ async function fixture(t, config = {}, options = {}) {
   const client = new EventEmitter();
   const leaves = [];
   const guild = {
-    id: "1", available: true, voiceStates: { cache: new Map() },
+    id: "1", available: true, voiceStates: { cache: new Map() }, channels: { cache: new Map() },
     voiceAdapterCreator: () => ({
       sendPayload(packet) {
         if (options.offline) return false;
@@ -48,7 +48,7 @@ async function fixture(t, config = {}, options = {}) {
   client.channels = { fetch: async (id) => {
     fetched.push(id);
     if (options.fetchBlock) await options.fetchBlock;
-    return {
+    const channel = {
       id, guildId: options.wrongGuild ? "8" : "1", type: id === "4" ? 2 : 0,
       permissionsFor: () => ({ has: name => !options.denied?.[id]?.includes(name) }),
       isTextBased: () => id !== "4",
@@ -68,6 +68,8 @@ async function fixture(t, config = {}, options = {}) {
         return response;
       },
     };
+    guild.channels.cache.set(id, channel);
+    return channel;
   } };
   client.destroy = async () => { client.closed = true; };
   client.login = async () => {
@@ -80,6 +82,7 @@ async function fixture(t, config = {}, options = {}) {
       joins.push(params);
       if (!options.signalling) member(bot.id, "4");
       const conn = new EventEmitter();
+      conn.joinConfig = { ...params };
       conn.state = { status: options.signalling ? VoiceConnectionStatus.Signalling : VoiceConnectionStatus.Ready };
       conn.voicePrivacyCode = options.noDave ? undefined : "test";
       conn.receiver = new VoiceReceiver(conn);
@@ -394,13 +397,15 @@ test("DAVE setup timeout preserves text, a fresh join works and gateway loss ret
   assert.equal(s.clock.jobs.size, 0);
 });
 
-test("temporarily unready voice discards the old input and reattaches once; receiver errors detach cleanly", async t => {
+test("DAVE recovery and a receiver error renew the subscription without ejecting the bot", async t => {
   const s = await fixture(t, { voice: "4" }, { inside: true });
   const conn = s.connections[0], old = conn.receiver.subscriptions.get(owner.id);
   conn.voicePrivacyCode = null;
   s.clock.advance(120);
   await next();
   assert.equal(s.events.at(-1).active, false);
+  assert.equal(s.events.at(-1).voiceReason, "transport_lost");
+  assert.equal(s.events.at(-1).voiceDetail, "ready:no_dave");
   assert.equal(old.destroyed, true);
   conn.voicePrivacyCode = "test";
   s.clock.advance(120);
@@ -410,8 +415,123 @@ test("temporarily unready voice discards the old input and reattaches once; rece
   current.destroy(new Error("private"));
   await next();
   assert.equal(s.events.at(-1).active, false);
-  assert.equal(s.clock.jobs.size, 0);
+  assert.equal(s.events.at(-1).voiceReason, "receiver_retry");
+  s.clock.advance(360);
+  assert.equal(s.events.at(-1).active, true);
+  assert.notEqual(conn.receiver.subscriptions.get(owner.id), current);
+  assert.equal(s.leaves.length, 0);
+  assert.equal(s.connections.length, 1);
   assert.doesNotMatch(JSON.stringify(s.events), /private/);
+});
+
+test("voice disconnect diagnostics carry only sanitized codes and never leak error messages", async t => {
+  const s = await fixture(t, { voice: "4" }, { inside: true });
+  const conn = s.connections[0];
+  conn.emit("error", Object.assign(new Error("private"), { code: "ECONNRESET" }));
+  assert.equal(s.events.at(-1).voiceReason, "sdk_error");
+  assert.equal(s.events.at(-1).voiceDetail, "ECONNRESET");
+  conn.emit("error", Object.assign(new Error("private"), { code: "bad private code" }));
+  assert.equal(s.events.at(-1).voiceDetail, undefined);
+  conn.state.status = VoiceConnectionStatus.Disconnected;
+  conn.state.closeCode = 4006;
+  conn.emit("stateChange");
+  assert.equal(s.events.at(-1).voiceReason, "transport_lost");
+  assert.equal(s.events.at(-1).voiceDetail, "disconnected:4006");
+  s.client.emit("shardReconnecting");
+  assert.equal(s.events.at(-1).voiceReason, "gateway_lost");
+  assert.equal(s.events.at(-1).voiceDetail, "shard_reconnecting");
+  assert.doesNotMatch(JSON.stringify(s.events), /private/);
+});
+
+test("transient SDK error does not leave; stalled transport retries only while both remain", async t => {
+  for (const action of ["recover", "leave", "removed", "4014"]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    const conn = s.connections[0];
+    conn.emit("error", new Error("private"));
+    assert.equal(s.bridge.voice.current(), conn);
+    let retries = 0;
+    conn.rejoin = ({ channelId }) => {
+      retries++;
+      assert.equal(channelId, "4");
+      conn.state.status = VoiceConnectionStatus.Signalling;
+      conn.emit("stateChange");
+    };
+    conn.state.status = VoiceConnectionStatus.Disconnected;
+    if (action === "4014") conn.state.closeCode = 4014;
+    conn.emit("stateChange");
+    await next();
+    s.clock.advance(2400);
+    assert.equal(retries, 0);
+    if (action === "leave") s.bridge.voice.leave();
+    if (action === "removed") s.member(bot.id, null);
+    s.clock.advance(5000);
+    assert.equal(retries, action === "recover" ? 1 : 0);
+    if (action === "recover") {
+      conn.state.status = VoiceConnectionStatus.Ready;
+      conn.emit("stateChange");
+      assert.equal(s.events.at(-1).active, true);
+      assert.equal(s.leaves.length, 0);
+    }
+    assert.doesNotMatch(JSON.stringify(s.events), /private/);
+  }
+});
+
+test("receiver retries stop after repeated failures and respect manual leave", async t => {
+  for (const manual of [true, false]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    const conn = s.connections[0];
+    for (let n = 0; n < (manual ? 1 : 4); n++) {
+      conn.receiver.subscriptions.get(owner.id).destroy();
+      await next();
+      if (manual) s.bridge.voice.leave();
+      s.clock.advance(1000);
+    }
+    assert.equal(s.clock.jobs.size, 0);
+    assert.equal(s.connections.length, 1);
+    assert.equal(s.events.at(-1).voiceReason, manual ? "leave" : "receiver_failed");
+  }
+});
+
+test("moving the bot during a pending recovery cancels the automatic join", async t => {
+  const s = await fixture(t, { voice: "4" }, { inside: true, deferLeave: true });
+  s.connections[0].voicePrivacyCode = null;
+  s.clock.advance(SETUP_TIMEOUT_MS + 360);
+  assert.equal(s.events.at(-1).voiceReason, "session_restart");
+  s.member(bot.id, "9");
+  s.member(bot.id, null);
+  s.clock.advance(2 * SETUP_TIMEOUT_MS);
+  assert.equal(s.connections.length, 1);
+  assert.equal(s.clock.jobs.size, 0);
+});
+
+test("a stale destroyed subscription cannot strand a ready connection forever", async t => {
+  const s = await fixture(t, { voice: "4" }, { inside: true });
+  const subs = s.connections[0].receiver.subscriptions;
+  const old = subs.get(owner.id);
+  old.destroy();
+  await next();
+  subs.set(owner.id, old);
+  s.clock.advance(SETUP_TIMEOUT_MS + 360);
+  assert.equal(s.connections.length, 2);
+  assert.equal(s.bridge.voice.current(), s.connections[1]);
+});
+
+test("stuck DAVE after live audio restarts once, only after leave acknowledgement", async t => {
+  for (const manual of [true, false]) {
+    const options = { inside: true, deferLeave: true };
+    const s = await fixture(t, { voice: "4" }, options);
+    options.noDave = true;
+    s.connections[0].voicePrivacyCode = null;
+    s.clock.advance(SETUP_TIMEOUT_MS + 360);
+    assert.equal(s.events.at(-1).voiceReason, "session_restart");
+    assert.equal(s.connections.length, 1);
+    if (manual) s.bridge.voice.leave();
+    s.member(bot.id, null);
+    s.clock.advance(2 * SETUP_TIMEOUT_MS);
+    assert.equal(s.connections.length, manual ? 1 : 2);
+    assert.equal(s.bridge.voice.current(), null);
+    assert.equal(s.events.filter(e => e.active).length, 1);
+  }
 });
 
 test("a synchronous disconnect and ready pair waits for the old SDK subscription to close", async t => {
@@ -483,6 +603,212 @@ test("recovering a shard flushes OP4 and waits for a confirmed departure even wh
   }
 });
 
+function voiceReasons(s) {
+  return s.events.filter(e => e.type === "voice").map(e => e.voiceReason);
+}
+
+async function voiceButtons(s) {
+  s.bridge.receive({ type: "panel", channel: "3" });
+  await s.bridge.text.pending;
+  const card = s.sent.at(-1);
+  const controls = card.data.components.flatMap(row => row.components);
+  return (label, patch = {}) => ({
+    id: label, guildId: "1", channelId: "3", user: owner, message: s.sent[0].response,
+    customId: controls.find(c => c.label === label).custom_id, isMessageComponent: () => true,
+    deferUpdate: async () => {}, reply: async () => {}, ...patch,
+  });
+}
+
+test("panel leave revokes before acknowledgement, including gateway replay and expired clicks", async t => {
+  for (const timing of ["before outage", "during replay", "after resume"]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    const click = await voiceButtons(s), ack = Promise.withResolvers();
+    let calls = 0;
+    const leave = click("退出语音", { deferUpdate: () => { calls++; return ack.promise; } });
+    if (timing === "during replay") s.client.emit("shardReconnecting");
+    s.client.emit("interactionCreate", leave);
+    s.client.emit("interactionCreate", leave);
+    assert.equal(voiceReasons(s).at(-1), "leave");
+    assert.equal(calls, 1);
+    if (timing !== "during replay") s.client.emit("shardReconnecting");
+    if (timing === "after resume") s.client.emit("shardResume");
+    if (timing === "during replay") ack.reject(Object.assign(new Error(), { code: 10062 }));
+    else ack.resolve();
+    await next();
+    if (timing !== "after resume") s.client.emit("shardResume");
+    await s.bridge.text.pending;
+    assert.equal(voiceReasons(s).at(-1), "leave");
+    assert.equal(s.joins.length, 1);
+    assert.equal(s.sent.filter(m => m.data.content === "已离开语音频道。").length, 1);
+    assert.equal(s.bridge.voice.current(), null);
+  }
+});
+
+test("panel and typed voice actions follow gateway order even when the first acknowledgement arrives last", async t => {
+  for (const replay of [false, true]) {
+    for (const joinFirst of [false, true]) {
+      const s = await fixture(t, { voice: "4" }, { inside: true });
+      const click = await voiceButtons(s), hold = Promise.withResolvers();
+      if (replay) s.client.emit("shardReconnecting");
+      s.client.emit("interactionCreate", click(joinFirst ? "加入语音" : "退出语音", { deferUpdate: () => hold.promise }));
+      s.client.emit("messageCreate", { ...message, content: joinFirst ? "!leave" : "!join" });
+      if (replay) s.client.emit("shardResume");
+      hold.resolve();
+      await next();
+      assert.equal(s.joins.length, joinFirst ? 1 : 2);
+      assert.equal(!!s.bridge.voice.current(), !joinFirst);
+      assert.equal(voiceReasons(s).at(-1), joinFirst ? "leave" : "ready");
+    }
+  }
+});
+
+test("only the selected user's current original card can change voice during replay", async t => {
+  const s = await fixture(t, { voice: "4", channels: ["3", "7"] }, { inside: true });
+  const old = (await voiceButtons(s))("退出语音");
+  const click = await voiceButtons(s), card = old.message;
+  s.client.emit("shardReconnecting");
+  for (const [index, patch] of [
+    { user: guest }, { user: { ...owner, bot: true } }, { guildId: "8" }, { channelId: "7" },
+    { message: { ...card, id: "other" } }, { message: { ...card, author: guest } },
+    { message: { ...card, reference: { type: 1 } } }, { message: { ...card, webhookId: "9" } },
+    { customId: old.customId }, { isMessageComponent: () => false },
+  ].entries()) s.client.emit("interactionCreate", click("退出语音", { ...patch, id: "invalid-" + index }));
+  s.client.emit("shardResume");
+  await next();
+  assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "ready"]);
+  assert.equal(s.sent.length, 2);
+});
+
+test("gateway replay ends the old voice session even if the owner returns before resume", async t => {
+  for (const channel of [null, "8"]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    s.client.emit("shardReconnecting");
+    s.member(owner.id, channel);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "owner_left"]);
+    s.member(owner.id, "4");
+    assert.equal(s.joins.length, 1);
+    assert.equal(s.leaves.length, 0);
+    s.client.emit("shardResume");
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "owner_left", "ready"]);
+    assert.equal(s.bridge.voice.current(), s.connections[1]);
+  }
+});
+
+test("gateway replay of a bot removal cancels recovery until a new join", async t => {
+  for (const channel of [null, "8"]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    s.client.emit("shardReconnecting");
+    s.member(bot.id, channel);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "bot_removed"]);
+    s.member(bot.id, null);
+    s.client.emit("shardResume");
+    assert.equal(s.joins.length, 1);
+    assert.equal(s.bridge.voice.current(), null);
+    s.client.emit("messageCreate", { ...message, content: "!join" });
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "bot_removed", "ready"]);
+  }
+});
+
+test("a refreshed guild snapshot alone can end recovery before the bridge sends OP 4", async t => {
+  for (const id of [owner.id, bot.id]) {
+    for (const channelId of [null, "8"]) {
+      const s = await fixture(t, { voice: "4" }, { inside: true });
+      s.client.emit("guildUnavailable", s.guild);
+      if (channelId) s.guild.voiceStates.cache.set(id, { channelId });
+      else s.guild.voiceStates.cache.delete(id);
+      s.client.emit("guildAvailable", s.guild);
+      const reason = id === owner.id ? "owner_left" : "bot_removed";
+      assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", reason]);
+      assert.equal(s.joins.length, 1);
+      if (id === owner.id) s.member(id, "4");
+      else s.client.emit("messageCreate", { ...message, content: "!join" });
+      assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", reason, "ready"]);
+    }
+  }
+});
+
+test("a replayed leave revokes immediately, with no brief rejoin before its reply", async t => {
+  for (const earlierJoin of [false, true]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    s.client.emit("shardReconnecting");
+    if (earlierJoin) s.client.emit("messageCreate", { ...message, id: "early", content: "!join" });
+    const leave = { ...message, content: " ！LEAVE " };
+    s.client.emit("messageCreate", leave);
+    s.client.emit("messageCreate", leave);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "leave"]);
+    assert.equal(s.leaves.length, 0);
+    assert.equal(s.sent.length, 0);
+    s.client.emit("shardResume");
+    await s.bridge.text.pending;
+    assert.equal(s.sent.filter(m => m.data.content === "已离开语音频道。").length, 1);
+    assert.equal(s.joins.length, 1);
+    s.client.emit("messageCreate", { ...message, id: "new", content: "!join" });
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "leave", "ready"]);
+  }
+});
+
+test("only a selected plain leave command interrupts gateway recovery", async t => {
+  for (const receiveOnly of [false, true]) {
+    const s = await fixture(t, { voice: "4", receiveOnly }, { inside: true });
+    s.client.emit("shardReconnecting");
+    for (const [index, patch] of [
+      { author: guest }, { webhookId: "9" }, { system: true }, { channelId: "7" }, { guildId: "8" },
+      { reference: { type: 1 } }, { attachments: new Map([["9", { name: "note" }]]) },
+      ...(receiveOnly ? [{}] : []),
+    ].entries()) s.client.emit("messageCreate", { ...message, id: String(index), content: "!leave", ...patch });
+    s.client.emit("shardResume");
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "ready"]);
+    assert.equal(s.sent.length, 0);
+  }
+});
+
+test("leave or removal while waiting for a gateway leave acknowledgement ends recovery", async t => {
+  for (const reason of ["leave", "bot_removed", "owner_left", null]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true, deferLeave: true });
+    s.client.emit("shardReconnecting");
+    s.client.emit("shardResume");
+    if (reason === "leave") s.client.emit("messageCreate", { ...message, content: "!leave" });
+    if (reason === "bot_removed") s.member(bot.id, "8");
+    if (reason === "owner_left") s.member(owner.id, null);
+    if (reason) assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", reason]);
+    s.member(bot.id, null);
+    assert.equal(s.leaves.length, 1);
+    assert.equal(s.joins.length, reason ? 1 : 2);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", reason || "ready"]);
+  }
+});
+
+test("a second outage keeps the first OP 4 acknowledgement distinct from a subsequent move", async t => {
+  for (const move of [false, true]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true, deferLeave: true });
+    s.client.emit("shardReconnecting");
+    s.client.emit("shardResume");
+    s.client.emit("shardReconnecting");
+    s.member(bot.id, null);
+    if (move) s.member(bot.id, "8");
+    assert.equal(s.joins.length, 1);
+    s.client.emit("shardResume");
+    assert.equal(s.leaves.length, 1);
+    assert.equal(s.joins.length, move ? 1 : 2);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "gateway_lost", move ? "bot_removed" : "ready"]);
+  }
+});
+
+test("a join during replay must follow the removal to request a new connection", async t => {
+  for (const earlierJoin of [false, true]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true });
+    s.client.emit("shardReconnecting");
+    const join = () => s.client.emit("messageCreate", { ...message, content: "!join" });
+    if (earlierJoin) join();
+    s.member(bot.id, null);
+    if (!earlierJoin) join();
+    assert.equal(s.joins.length, 1);
+    s.client.emit("shardResume");
+    assert.equal(s.joins.length, earlierJoin ? 1 : 2);
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "bot_removed", ...(earlierJoin ? [] : ["ready"])]);
+  }
+});
+
 test("rapid user moves and manual leave/join survive stale bot departures, while a real removal stops voice", async t => {
   for (const manual of [true, false]) {
     const options = { inside: true, deferLeave: true };
@@ -508,6 +834,77 @@ test("rapid user moves and manual leave/join survive stale bot departures, while
     assert.equal(nextConn.state.status, VoiceConnectionStatus.Destroyed);
     assert.equal(s.bridge.voice.current(), null);
   }
+});
+
+test("progress reuses one message and late cancellation only clears unfinished progress", async t => {
+  const s = await fixture(t);
+  const progress = { ...text, gen: 1, final: false, progress: true };
+  s.bridge.receive({ ...progress, text: "waiting" });
+  await s.bridge.text.pending;
+  s.bridge.receive({ ...progress, text: "compacting" });
+  await s.bridge.text.pending;
+  s.bridge.receive({ ...text, gen: 1, final: true, text: "answer" });
+  await s.bridge.text.pending;
+  s.bridge.receive({ type: "cancel_text", gen: 1 });
+  await s.bridge.text.pending;
+  assert.deepEqual(s.sent.map(m => [m.kind, m.data.content]),
+    [["send", "waiting"], ["edit", "compacting"], ["edit", "answer"]]);
+  const hold = Promise.withResolvers();
+  const other = await fixture(t, {}, { block: hold.promise });
+  other.bridge.receive({ ...progress, text: "waiting" });
+  await next();
+  other.bridge.receive({ type: "cancel_text", gen: 1 });
+  hold.resolve();
+  await other.bridge.text.pending;
+  assert.deepEqual(other.sent.map(m => m.data.content), ["waiting", "本次回复已中断。"]);
+});
+
+test("failed progress cleanup never disconnects or blocks the next answer", async t => {
+  for (const code of [10008, 50013]) {
+    const s = await fixture(t);
+    s.bridge.receive({ ...text, text: "waiting", gen: 1, final: false, progress: true });
+    await s.bridge.text.pending;
+    s.sent[0].response.edit = async () => { throw Object.assign(new Error("private"), { code }); };
+    s.bridge.receive({ type: "cancel_text", gen: 1 });
+    await s.bridge.text.pending;
+    assert.equal(s.bridge.closed, false);
+    assert.equal(s.bridge.text.drafts.size, 0);
+    s.bridge.receive({ ...text, gen: 2, final: true, text: "still here" });
+    await s.bridge.text.pending;
+    assert.equal(s.sent.at(-1).data.content, "still here");
+    assert.doesNotMatch(JSON.stringify(s.events), /private/);
+  }
+});
+
+test("a failed progress edit reports an unconfirmed reply without retrying or disconnecting", async t => {
+  const s = await fixture(t);
+  s.bridge.receive({ ...text, gen: 1, text: "waiting", progress: true, final: false });
+  await s.bridge.text.pending;
+  const edits = [];
+  s.sent[0].response.edit = async update => {
+    edits.push(update.content);
+    throw new Error("response lost");
+  };
+  s.bridge.receive({ ...text, gen: 1, text: "answer", final: true, id: "complete" });
+  await s.bridge.text.pending;
+  await s.bridge.text.pending;
+  assert.equal(s.bridge.closed, false);
+  assert.equal(s.bridge.text.drafts.size, 0);
+  assert.equal(s.sent.length, 1);
+  assert.deepEqual(edits, ["answer"]);
+  assert.equal(s.events.at(-1).type, "notice");
+  assert.equal(s.events.at(-1).failed, true);
+  assert.equal(s.events.at(-1).id, "complete");
+});
+
+test("a separate notification finishes progress without claiming interruption", async t => {
+  const s = await fixture(t);
+  s.bridge.receive({ ...text, text: "waiting", gen: 1, final: false, progress: true });
+  await s.bridge.text.pending;
+  s.bridge.receive({ type: "cancel_text", gen: 1, completed: true });
+  await s.bridge.text.pending;
+  assert.equal(s.bridge.text.drafts.size, 0);
+  assert.equal(s.sent.at(-1).data.content, "本次处理已结束。");
 });
 
 test("a newer cancellation retires all earlier drafts, pending sends and outstanding long tails", async t => {
@@ -572,6 +969,7 @@ test("real Guild adapter and VoiceConnection recover from a rejected leave witho
   });
   const link = new VoiceLink({
     guild, userId: owner.id, botId: bot.id, voiceId: "4", barge: true, clock, sdk, emit: () => {},
+    getAccess: () => ({ canSpeak: true }),
   });
   t.after(() => link.leave(null, false));
   const state = channelId => {
@@ -649,6 +1047,139 @@ test("gateway replay and guild availability are separate barriers; an in-progres
   assert.deepEqual(s.events.slice(-3).map(e => e.emoji || e.text), ["up", "你好", "yes"]);
   s.clock.advance(17_000);
   assert.equal(s.bridge.closed, false);
+});
+
+test("gateway resume checks the current channel before OP 4 completion and revokes denied sessions", async t => {
+  for (const denied of ["ViewChannel", "Connect", "missing", "unknown", "error"]) {
+    const s = await fixture(t, { voice: "4" }, { inside: true, deferLeave: true });
+    const cache = s.guild.channels.cache, original = cache.get("4");
+    s.client.emit("shardReconnecting");
+    if (denied === "missing") cache.delete("4");
+    else cache.set("4", { ...original, permissionsFor: user => {
+      if (denied === "error") throw new Error("private");
+      if (denied === "unknown") return null;
+      return { has: name => user === bot && name !== denied };
+    } });
+    s.client.emit("shardResume");
+    assert.deepEqual(voiceReasons(s), ["ready", "gateway_lost", "permission_lost"]);
+    assert.equal(s.leaves.length, 1);
+    assert.equal(s.bridge.voice.requested, false);
+    s.member(bot.id, null);
+    s.client.emit("messageCreate", { ...message, content: "!join" });
+    assert.equal(s.joins.length, 1);
+    s.bridge.receive(text);
+    await s.bridge.text.pending;
+    assert.equal(s.events.at(-1).type, "sent");
+    assert.doesNotMatch(JSON.stringify(s.events), /private/);
+    cache.set("4", original);
+    s.client.emit("shardReconnecting");
+    s.client.emit("shardResume");
+    assert.equal(s.joins.length, 1);
+    s.client.emit("messageCreate", { ...message, id: "fresh", content: "!join" });
+    assert.equal(voiceReasons(s).at(-1), "ready");
+    assert.equal(s.joins.length, 2);
+  }
+});
+
+test("permission changes during pending leave and transport recovery prevent automatic joins", async t => {
+  for (const transport of [false, true]) {
+    const options = { inside: true, deferLeave: true };
+    const s = await fixture(t, { voice: "4" }, options);
+    const conn = s.connections[0];
+    let retries = 0;
+    conn.rejoin = () => retries++;
+    if (transport) {
+      conn.state.status = VoiceConnectionStatus.Disconnected;
+      conn.emit("stateChange");
+    } else {
+      s.client.emit("shardReconnecting");
+      s.client.emit("shardResume");
+    }
+    options.denied = { 4: ["Connect"] };
+    if (!transport) s.member(bot.id, null);
+    s.clock.advance(3500);
+    assert.equal(retries, 0);
+    assert.equal(s.joins.length, 1);
+    assert.equal(voiceReasons(s).at(-1), "permission_lost");
+    assert.equal(s.bridge.voice.current(), null);
+  }
+});
+
+test("losing Speak on recovery keeps input, retires stale PCM and respects configured receive-only", async t => {
+  for (const receiveOnly of [false, true]) {
+    const options = { inside: true };
+    const s = await fixture(t, { voice: "4", receiveOnly }, options);
+    if (!receiveOnly) {
+      s.pcm(1, 10);
+      s.clock.advance(20);
+    }
+    s.client.emit("shardReconnecting");
+    options.denied = { 4: ["Speak"] };
+    s.client.emit("shardResume");
+    assert.equal(s.joins[1].selfMute, true);
+    assert.equal(s.events.at(-1).canSpeak, false);
+    assert.equal(s.connections[1].receiver.subscriptions.has(owner.id), true);
+    if (!receiveOnly) {
+      s.connections[1].receiver.subscriptions.get(owner.id).emit("data", s.connections[0].played[0]);
+      assert.equal(s.events.at(-1).type, "audio");
+      s.pcm(2, 10);
+      s.clock.advance(120);
+      assert.equal(s.events.filter(e => e.type === "drained" && e.gen === 2 && e.failed).length, 1);
+    }
+    assert.equal(s.connections[1].played.length, 0);
+    s.client.emit("shardReconnecting");
+    options.denied = {};
+    s.client.emit("shardResume");
+    assert.equal(s.joins[2].selfMute, receiveOnly);
+    assert.equal(s.events.at(-1).canSpeak, !receiveOnly);
+    if (!receiveOnly) {
+      s.pcm(1, 10);
+      s.pcm(2, 10);
+      s.clock.advance(120);
+      assert.equal(s.connections[2].played.length, 0);
+      s.pcm(3, 10);
+      s.clock.advance(20);
+      assert.equal(s.connections[2].played.length, 2);
+    }
+  }
+});
+
+test("rechecking Speak at dispatch blocks queued audio before the next watcher and on transport retry", async t => {
+  const options = { inside: true };
+  const s = await fixture(t, { voice: "4" }, options);
+  const conn = s.connections[0], stream = conn.receiver.subscriptions.get(owner.id);
+  s.pcm(1, 10);
+  s.clock.advance(0);
+  assert.equal(conn.played.length, 1);
+  options.denied = { 4: ["Speak"] };
+  s.clock.advance(20);
+  assert.equal(conn.played.length, 1);
+  assert.equal(s.events.at(-1).type, "drained");
+  assert.equal(s.events.at(-1).failed, true);
+  s.clock.advance(100);
+  assert.equal(s.events.at(-1).canSpeak, false);
+  assert.equal(conn.receiver.subscriptions.get(owner.id), stream);
+  stream.emit("data", conn.played[0]);
+  assert.equal(s.events.at(-1).type, "audio");
+  conn.state.status = VoiceConnectionStatus.Disconnected;
+  conn.emit("stateChange");
+  await next();
+  const retries = [];
+  conn.rejoin = params => {
+    retries.push(params);
+    Object.assign(conn.joinConfig, params);
+    conn.state.status = VoiceConnectionStatus.Ready;
+    conn.emit("stateChange");
+  };
+  s.clock.advance(3000);
+  assert.deepEqual(retries, [{ channelId: "4", selfMute: true }]);
+  assert.equal(s.events.at(-1).canSpeak, false);
+  s.pcm(1, 10);
+  s.pcm(2, 10);
+  s.clock.advance(120);
+  assert.equal(conn.played.length, 1);
+  assert.equal(s.events.filter(e => e.type === "drained" && e.failed).length, 2);
+  assert.equal(s.leaves.length, 0);
 });
 
 test("access checks retain readable channels, support listening without Speak and report failed sends by id", async t => {

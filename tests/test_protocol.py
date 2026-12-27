@@ -1,10 +1,21 @@
+from functools import partial
 import json
 import unittest
 
-from voice.models import CHAT_DELIVERY, CHAT_TONES, SpeechPiece
+from voice.breeze_protocol import BREEZE_PROTOCOL
+from voice.models import CHAT_DELIVERY, CHAT_TONES, SpeechPiece as _SpeechPiece
 from voice.voice_protocol import (
-    VoiceProtocolParser, delivery_label, is_model_allowed_for_provider, parse_voice_command, plan_chat_speech,
+    VoiceProtocolParser as _VoiceProtocolParser, delivery_label, is_model_allowed_for_provider,
+    parse_voice_command, plan_chat_speech as _plan_chat_speech,
 )
+
+VoiceProtocolParser = partial(_VoiceProtocolParser, protocol=BREEZE_PROTOCOL)
+plan_chat_speech = partial(_plan_chat_speech, protocol=BREEZE_PROTOCOL)
+
+
+def SpeechPiece(text, **kwargs):
+    kwargs.setdefault("direction", CHAT_DELIVERY)
+    return _SpeechPiece(text, **kwargs)
 
 
 class VoiceProtocolTests(unittest.TestCase):

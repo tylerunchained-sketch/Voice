@@ -2,6 +2,7 @@
 from .clock import time_label, zone
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time, UTC
+import json
 import re
 
 
@@ -16,6 +17,19 @@ _PREFIX = r"(?:请|麻烦)?(?:你)?(?:帮我|给我)?"
 _GAME_NAME = r"游戏(?:陪玩)?模式"
 _GAME_START = r"(?:开启|打开|进入|启动)"
 _GAME_STOP = r"(?:关闭|退出|结束|停止|关掉)"
+_INTERVAL_TARGET = r"(?:(?:游戏(?:陪玩)?模式|游戏|屏幕陪看(?:模式)?|主屏(?:幕)?|陪看)(?:的)?)?"
+_INTERVAL_KIND = r"(?:(?:最大|最短|批量)?(?:发送|发图|推送|同步|截图|截屏|抓帧|采样)(?:的)?(?:间隔|频率|周期))"
+_INTERVAL_VERB = r"(?:调整|调|改|设|设置|换)(?:成|为|到)?"
+_INTERVAL_VALUE = (
+    r"(?:(?:[1-9][0-9]{0,2}|[一两二三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九]|半)"
+    r"\s*(?:秒钟?|分钟?|s|sec|secs|seconds?|min|mins|minutes?)"
+    r"|(?:[1-9]|[一两二三四五六七八九])分钟?(?:半|(?:[1-5]?[0-9]|[一两二三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])秒?))"
+)
+_INTERVAL_CMD = re.compile(
+    _PREFIX + rf"(?:把)?(?P<target>{_INTERVAL_TARGET})(?P<kind>{_INTERVAL_KIND})"
+    rf"{_INTERVAL_VERB}\s*(?P<value>{_INTERVAL_VALUE})(?:一次|一张|一轮|吧)?",
+    re.I,
+)
 # A bare mode name, spoken clarification or question can only ask for status.
 _GAME_STATUS = re.compile(
     rf"(?:你)?(?:现在)?(?:已经)?(?:"
@@ -137,6 +151,16 @@ def parse_direct(raw, *, screen_watch=False, discord_voice=False, aliases=(), wa
                 rf"(?:你)?(?:现在)?(?:{_GAME_START}{_GAME_NAME}|(?:把)?{_GAME_NAME}{_GAME_START})", text):
             return
         return Command("game_status")
+    if m := _INTERVAL_CMD.fullmatch(text):
+        seconds = _seconds(m["value"])
+        if seconds is not None:
+            raw_target = m["target"] or ""
+            target = ("game" if "游戏" in raw_target else
+                      "screen" if ("屏幕" in raw_target or "主屏" in raw_target) else "current")
+            is_send = any(word in m["kind"] for word in ("发送", "发图", "推送", "同步"))
+            payload = dict(target=target, capture_seconds=0 if is_send else seconds,
+                           send_seconds=seconds if is_send else 0)
+            return Command("view_interval", json.dumps(payload, ensure_ascii=False))
     if m := re.fullmatch(_CONTEXT + _PREFIX + r"(?:把)?(?:思考等级|推理强度)调(高|低)(?:一点|一级|一档)(?:吧)?", text):
         return Command("relative", m[1])
     if re.fullmatch(_PREFIX + r"(?:切换|切|换|改)(?:成|为|到|回)?\s*(?:neon|gemini|agy|Claude)(?:吧)?", text, re.I):
@@ -188,6 +212,26 @@ def _number(value):
         a, b = value.split("十")
         return (chars.index(a) if a else 1)*10 + (chars.index(b) if b else 0)
     raise ValueError
+
+
+def _seconds(raw):
+    text = raw.strip().casefold().replace(" ", "")
+    if m := re.fullmatch(r"([1-9]|[一两二三四五六七八九])分钟?(半|[1-5]?[0-9]|[一两二三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])秒?", text):
+        try:
+            mins = _number(m[1])
+            extra = 30 if m[2] == "半" else _number(m[2])
+            return mins * 60 + extra
+        except ValueError:
+            return None
+    if m := re.fullmatch(r"(半|[1-9][0-9]{0,2}|[一两二三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])(秒钟?|分钟?|s|sec|secs|seconds?|min|mins|minutes?)", text):
+        try:
+            unit = m[2]
+            if unit.startswith(("分", "min")):
+                return 30 if m[1] == "半" else _number(m[1]) * 60
+            return None if m[1] == "半" else _number(m[1])
+        except ValueError:
+            return None
+    return None
 
 
 def _due(value, now):

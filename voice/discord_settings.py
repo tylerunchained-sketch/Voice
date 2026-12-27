@@ -138,10 +138,73 @@ def provider_name(name):
     return {"antigravity": "agy", "claudecode": "claude", "claudeagent": "claude"}.get(key, key)
 
 
-def asr_name(name, choices):
+def asr_alias_resolution(choices, aliases=None):
+    """Return (unique_pairs, ambiguous_phrases) shared by Discord !asr and spoken commands."""
+    normalized_owners: dict[str, set[str]] = {}
+    raw_pairs: list[tuple[str, str]] = []
+    for candidate in choices:
+        key = re.sub(r"[-_\s]", "", candidate.casefold())
+        if key:
+            normalized_owners.setdefault(key, set()).add(candidate)
+            raw_pairs.append((candidate, candidate))
+        for alias in (aliases or {}).get(candidate, ()):
+            clean = alias.strip()
+            alias_key = re.sub(r"[-_\s]", "", clean.casefold())
+            if clean and alias_key:
+                normalized_owners.setdefault(alias_key, set()).add(candidate)
+                raw_pairs.append((clean, candidate))
+    seen: set[tuple[str, str]] = set()
+    unique: list[tuple[str, str]] = []
+    ambiguous: list[str] = []
+    seen_ambiguous: set[str] = set()
+    for phrase, candidate in raw_pairs:
+        key = re.sub(r"[-_\s]", "", phrase.casefold())
+        if len(normalized_owners.get(key, ())) != 1:
+            if key not in seen_ambiguous:
+                seen_ambiguous.add(key)
+                ambiguous.append(phrase)
+            continue
+        item = (phrase.casefold(), candidate)
+        if item not in seen:
+            seen.add(item)
+            unique.append((phrase, candidate))
+    return unique, tuple(ambiguous)
+
+
+def unique_asr_aliases(choices, aliases=None):
+    """Return unambiguous (alias_text, canonical_engine) pairs shared by Discord !asr and spoken commands."""
+    unique, _ = asr_alias_resolution(choices, aliases)
+    return unique
+
+
+def asr_command_targets(choices, aliases=None):
+    """Build voice_protocol targets including explicit tombstones for ambiguous ASR aliases."""
+    unique, ambiguous = asr_alias_resolution(choices, aliases)
+    return [
+        *((phrase, {"asr_engine": name}) for phrase, name in unique),
+        *((phrase, {"asr_engine": None}) for phrase in ambiguous),
+    ]
+
+
+def asr_name(name, choices, *, aliases=None):
     if name in choices:
         return name
     key = re.sub(r"[-_\s]", "", name.casefold())
+    resolved = {
+        re.sub(r"[-_\s]", "", phrase.casefold()): candidate
+        for phrase, candidate in unique_asr_aliases(choices, aliases)
+    }
+    if key in resolved:
+        return resolved[key]
+    # Check whether this key was explicitly ambiguous across choices before legacy shortcuts.
+    all_keys = {
+        re.sub(r"[-_\s]", "", alias.strip().casefold())
+        for candidate in choices
+        for alias in (candidate, *((aliases or {}).get(candidate, ())))
+        if alias and alias.strip()
+    }
+    if key in all_keys:
+        return name
     if key in ("omni", "omni30b"):
         return "omni_30b"
     if key in ("qwen", "qwen3", "qwenasr", "qwen3asr"):

@@ -85,3 +85,25 @@ def describe(kind: Kind, name: str) -> list[dict]:
     """Return configuration fields in the worker, without starting the engine."""
     fields = getattr(load(kind, name), "fields", None)
     return list(fields()) if callable(fields) else []
+
+
+def describe_tts_skill(name: str, *, known: str = "") -> dict:
+    """Return a TTS engine's declared protocol and native Skill without starting it."""
+    from .tts_skill import protocol_for, skill_for, skill_tool_response
+
+    engine = load("tts", name)
+    display = label("tts", name)
+    protocol = protocol_for(engine, name=name, label=display)
+    skill = skill_for(engine, name=name, label=display)
+    return skill_tool_response(protocol, skill, known=known)
+
+
+def describe_asr_skill(name: str, *, known: str = "") -> dict:
+    """Return an ASR engine's declared protocol and optional Skill without starting it."""
+    from .asr_skill import protocol_for, skill_for, skill_tool_response
+
+    engine = load("asr", name)
+    display = label("asr", name)
+    protocol = protocol_for(engine, name=name, label=display)
+    skill = skill_for(engine, name=name, label=display)
+    return skill_tool_response(protocol, skill, known=known)

@@ -8,8 +8,9 @@ from turn_fixtures import (
     CASUAL, ENGINEERING, PC, VOICE, FakeDriver, FakeTTS, RecordingOutput, SessionController, TurnJournal, eventually,
 )
 from voice.controller import PlaybackCursor
+from voice.breeze_protocol import BREEZE_COMPACT_PROMPT, BREEZE_PROTOCOL
 from voice.models import CHAT_DELIVERY, CaptureSource, EventKind, PlaybackSink, SpeechPiece, StreamEvent, VoiceState
-from voice.voice_protocol import CONTINUOUS_DELIVERY_CONTEXT, VoiceControlResult
+from voice.voice_protocol import VoiceControlResult
 
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
@@ -31,6 +32,26 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def wait_drain(self, turn):
         await eventually(lambda: ("drain", turn) in self.output.calls)
+
+    async def test_discord_pacing_uses_recent_generation_and_played_audio(self):
+        gate = asyncio.Event()
+        ctrl = self.make_controller(mock.AsyncMock(), FakeDriver([gate]), flush_opening=True,
+                                    text_sink=lambda: PlaybackSink.DISCORD)
+        turn = await ctrl.submit_text(CASUAL, "请继续。")
+        active = ctrl._active
+        active.generated_ms = 2400
+        active.units_per_s = 10
+        self.assertEqual(active.clause_target(), 30)
+        self.assertEqual(ctrl.buffer_target_ms(turn, 0), 480)
+        self.assertEqual(ctrl.buffer_target_ms(turn, 1200), 100)
+        active.units_per_s = 90
+        self.assertEqual(active.clause_target(), 96)
+        self.assertEqual(ctrl.buffer_target_ms(turn, 0), 100)
+        await self.event(turn, EventKind.PLAYBACK_CURSOR, position_ms=2000)
+        self.assertEqual(active.clause_target(), 30)
+        await self.event(turn, EventKind.LLM_DELTA, text="我们沿着河堤一路走到桥下，后面")
+        await eventually(lambda: self.tts.pieces)
+        self.assertEqual(self.tts.pieces[0][1].text, "我们沿着河堤一路走到桥下，")
 
     async def test_reset_guards_only_target_admission_including_attachments_and_barge_in(self):
         ctrl = self.make_controller(mock.AsyncMock(), FakeDriver(["答。"]))
@@ -60,7 +81,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         fresh = await ctrl.commit_barge_in(old, VOICE, bytes(640))
         self.assertTrue(await ctrl.end_utterance(fresh, semantic_eou=True))
         await self.wait_drain(fresh)
-        self.assertEqual(driver.calls[-1][2], CONTINUOUS_DELIVERY_CONTEXT + "\n\n新输入")
+        self.assertEqual(driver.calls[-1][2], None)
 
     async def test_voice_reset_with_remainder_must_succeed_before_followup(self):
         driver = FakeDriver(["答。"])
@@ -84,7 +105,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         fresh = await ctrl.commit_barge_in(old, VOICE, bytes(640))
         self.assertTrue(await ctrl.end_utterance(fresh, semantic_eou=True))
         await self.wait_drain(fresh)
-        self.assertEqual(driver.calls[-1][1:], ("帮我总结一下", CONTINUOUS_DELIVERY_CONTEXT + "\n\n帮我总结一下"))
+        self.assertEqual(driver.calls[-1][1:], ("帮我总结一下", None))
 
     async def test_spoken_provider_switch_forgets_only_its_own_history(self):
         async def control(turn, command, current, new):
@@ -96,7 +117,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await ctrl.record_reaction(ENGINEERING, "Y", "另一个频道"))
         await self.voice_turn()
         await eventually(lambda: bool(new.calls))
-        self.assertEqual(new.calls[-1][1:], ("帮我总结一下", CONTINUOUS_DELIVERY_CONTEXT + "\n\n帮我总结一下"))
+        self.assertEqual(new.calls[-1][1:], ("帮我总结一下", None))
         self.assertFalse(old.calls)
         self.assertNotIn("casual", ctrl._pending_reactions)
         self.assertIn("engineering", ctrl._pending_reactions)
@@ -123,7 +144,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_continuous_delivery_context_stays_out_of_user_input_and_speech(self):
         driver = FakeDriver(["第一句。\n\n", "<!-- voice-direction: 压低声音 -->第二句。"])
         ctrl = self.make_controller(mock.AsyncMock(), driver, text_sink=lambda: PlaybackSink.DISCORD,
-                                    turn_context=lambda turn, text: "提醒状态")
+                                    turn_context=lambda turn, text: "提醒状态",
+                                    tts_protocol=lambda: BREEZE_PROTOCOL)
         turn = await ctrl.submit_text(CASUAL, "请试读")
         await self.wait_drain(turn)
         _, transcript, prompt = driver.calls[0]
@@ -137,7 +159,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_speak_notice_direction_and_interrupt_do_not_create_a_text_turn(self):
         driver = FakeDriver(["正常接话。"])
         ctrl = self.make_controller(mock.AsyncMock(return_value="我在说话"), driver,
-                                    text_sink=lambda: PlaybackSink.DISCORD)
+                                    text_sink=lambda: PlaybackSink.DISCORD,
+                                    tts_protocol=lambda: BREEZE_PROTOCOL)
         async with ctrl.reset_session_context("engineering", stop_active=True):
             self.assertIsNone(await ctrl.speak_notice("不插队", "轻声说"))
         turn = await ctrl.speak_notice("慢慢叫一声", "轻声说")
@@ -151,7 +174,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("stop_audio", turn), self.output.calls)
         await ctrl.end_utterance(capture, semantic_eou=True)
         await self.wait_drain(capture)
-        self.assertEqual(driver.calls, [(capture, "我在说话", CONTINUOUS_DELIVERY_CONTEXT + "\n\n我在说话")])
+        self.assertEqual(driver.calls, [(capture, "我在说话", BREEZE_COMPACT_PROMPT + "\n\n我在说话")])
 
     async def test_discord_final_asr_requires_streaming_evidence_for_short_politeness(self):
         cases = (("Thanks", "Thanks", True), ("Thank you!", "Thank", True), ("Bye.", "Bye", True),
@@ -257,6 +280,21 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(turn, user) for turn, user, _ in casual.calls],
                          [(new, "合并之后的一整句 [轻声]")])
 
+    async def test_late_voice_followup_keeps_unanswered_question_distinct(self):
+        driver = FakeDriver([asyncio.Event()], [])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["明天要带什么？", "还在吗？"]), driver)
+        original = await self.voice_turn()
+        await eventually(lambda: len(driver.calls) == 1)
+        ctrl._active.reply_started -= 34
+        follow = await ctrl.speech_onset(original, VOICE, b"\0\0")
+        await ctrl.end_utterance(follow, semantic_eou=True)
+        await eventually(lambda: len(driver.calls) == 2)
+        _, raw, prompt = driver.calls[-1]
+        self.assertEqual(raw, "还在吗？")
+        self.assertIn("明天要带什么？", prompt)
+        self.assertIn("尚未收到答复", prompt)
+        self.assertNotIn("同一段完整表达", prompt)
+
     async def test_thinking_coalesces_six_interruptions_and_journals_only_raw_input(self):
         journal = TurnJournal(":memory:")
         self.addCleanup(journal.close)
@@ -298,6 +336,227 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await ctrl.submit_text(CASUAL, "回复已完成后的新问题")
         await eventually(lambda: len(driver.calls) == 8)
         self.assertIsNone(driver.calls[-1][2])
+
+    async def test_false_voice_interrupt_resumes_inflight_answer_without_replay(self):
+        ready = asyncio.Event()
+        driver = FakeDriver([ready, "继续原来的回答。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["请介绍海浪。", "", "嗯", ValueError()]), driver)
+        old = await self.voice_turn()
+        await eventually(lambda: driver.calls)
+        for _ in range(3):
+            self.assertTrue(await ctrl.hold_turn(old))
+            capture = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+            await ctrl.end_utterance(capture, semantic_eou=True)
+            await eventually(lambda: ctrl.active_turn == old)
+            self.assertFalse(ctrl.is_held(old))
+        capture = await ctrl.speech_onset(old, VOICE, bytes(640))
+        ready.set()
+        await asyncio.sleep(0)
+        self.assertFalse(self.tts.pieces)
+        self.assertTrue(await ctrl.discard_capture(capture, "too_short"))
+        await self.wait_drain(old)
+        self.assertEqual(len(driver.calls), 1)
+        self.assertFalse(driver.interrupted)
+        self.assertEqual([part.text for _, part in self.tts.pieces], ["继续原来的回答。"])
+        self.assertFalse(ctrl._pending_thinking)
+
+    async def test_session_stop_releases_full_speech_queue_but_resumes_only_text(self):
+        tail = asyncio.Event()
+        prefix = "请先听第一句。" * 20
+        driver = FakeDriver([prefix, tail, "后续文字。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["原问题", "嗯"]), driver, flush_opening=True)
+        self.output.writable.clear()
+        old = await self.voice_turn()
+        prior = ctrl._active
+        await eventually(lambda: self.tts.pieces and prior.speech.full())
+        self.assertTrue(await ctrl.hold_turn(old))
+        noise = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+        await ctrl.end_utterance(noise, semantic_eou=True, commit_delay_ms=5000)
+        await eventually(lambda: ctrl._active.pending_transcript is not None)
+        await ctrl.stop_session_output("unload")
+        await ctrl.stop_session_output("mute")
+        await eventually(lambda: prior.tts.done() and prior.speech.empty())
+        self.assertEqual(ctrl.state, VoiceState.FINALIZING_ASR)
+        self.assertEqual(self.tts.retired, [old.playback_gen_id])
+        self.assertFalse(prior.llm.done())
+        self.output.writable.set()
+        tail.set()
+        reopened = await ctrl.speech_onset(noise, VOICE, bytes(640))
+        self.assertTrue(await ctrl.discard_capture(reopened, "too_short"))
+        self.assertTrue(ctrl.can_control(old))
+        again = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+        self.assertTrue(await ctrl.discard_capture(again, "too_short"))
+        await eventually(lambda: ctrl.state == VoiceState.IDLE)
+        self.assertFalse(driver.interrupted)
+        self.assertEqual(len(driver.calls), 1)
+        text = [c for c in self.output.calls if c[0] == "text"]
+        self.assertEqual("".join(c[2] for c in text), prefix + "后续文字。")
+        self.assertEqual(sum(c[3] for c in text), 1)
+        self.assertEqual([c[0] for c in self.output.calls if c[0] != "text"], ["pause", "stop_audio"])
+
+    async def test_session_stop_resolves_owner_under_lock_and_keeps_valid_barge_in(self):
+        driver = FakeDriver([asyncio.Event()], ["回答新问题。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["原问题", "新问题"]), driver)
+        old = await self.voice_turn()
+        await eventually(lambda: driver.calls)
+        async with ctrl._lock:
+            capture = asyncio.create_task(ctrl.commit_barge_in(old, VOICE, bytes(640)))
+            stop = asyncio.create_task(ctrl.stop_session_output("mute"))
+            await asyncio.sleep(0)
+        new = await capture
+        await stop
+        self.assertIn(("stop_audio", old), self.output.calls)
+        self.assertTrue(ctrl.can_control(new))
+        self.assertTrue(await ctrl.end_utterance(new, semantic_eou=True))
+        await self.finish_playback(new)
+        self.assertEqual(driver.interrupted, [old.turn_id])
+        self.assertEqual(driver.calls[-1][1], "新问题")
+        self.assertEqual([t for t, _ in self.tts.pieces], [new])
+
+    async def test_synthesis_cleanup_error_cannot_abort_suspended_text(self):
+        started, tail = asyncio.Event(), asyncio.Event()
+        driver = FakeDriver(["首段回答。" * 4, tail, "结束。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["原问题", ""]), driver, flush_opening=True)
+
+        async def broken_cleanup(turn, *args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+                yield StreamEvent.for_turn(turn, EventKind.TTS_DONE)
+            finally:
+                raise RuntimeError("late TTS cleanup error")
+
+        self.tts.stream_turn = broken_cleanup
+        old = await self.voice_turn()
+        await asyncio.wait_for(started.wait(), 2)
+        prior = ctrl._active
+        noise = await ctrl.speech_onset(old, VOICE, bytes(640))
+        await ctrl.stop_session_output("unload")
+        await eventually(lambda: prior.tts.done())
+        self.assertTrue(await ctrl.end_utterance(noise, semantic_eou=True))
+        await eventually(lambda: ctrl.active_turn == old)
+        tail.set()
+        await eventually(lambda: ctrl.state == VoiceState.IDLE)
+        self.assertFalse(driver.interrupted)
+        self.assertFalse(any(c[0] == "error" for c in self.output.calls))
+        self.assertEqual("".join(c[2] for c in self.output.calls if c[0] == "text"), "首段回答。" * 4 + "结束。")
+
+    async def test_pending_barge_reopen_and_stop_cannot_revive_old_answer(self):
+        ready = asyncio.Event()
+        driver = FakeDriver([ready, "不应出现。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["原问题", "嗯"]), driver)
+        old = await self.voice_turn()
+        await eventually(lambda: driver.calls)
+        capture = await ctrl.speech_onset(old, VOICE, bytes(640))
+        await ctrl.end_utterance(capture, semantic_eou=True, commit_delay_ms=5000)
+        await eventually(lambda: ctrl._active.pending_transcript is not None)
+        reopened = await ctrl.speech_onset(capture, VOICE, bytes(640))
+        self.assertTrue(await ctrl.discard_capture(reopened, "too_short"))
+        self.assertEqual(ctrl.active_turn, old)
+        capture = await ctrl.speech_onset(old, VOICE, bytes(640))
+        self.assertTrue(await ctrl.stop())
+        ready.set()
+        self.assertFalse(await ctrl.discard_capture(capture, "too_short"))
+        await eventually(lambda: driver.interrupted == [old.turn_id])
+        self.assertFalse(self.tts.pieces)
+        self.assertIsNone(ctrl.active_turn)
+
+    async def test_reset_and_profile_change_retire_suspended_requests(self):
+        gate = asyncio.Event()
+        driver = FakeDriver([gate, "旧回答。"], [gate, "另一个旧回答。"])
+        ctrl = self.make_controller(mock.AsyncMock(return_value="原问题"), driver)
+        old = await self.voice_turn()
+        await eventually(lambda: driver.calls)
+        noise = await ctrl.speech_onset(old, VOICE, bytes(640))
+        async with ctrl.reset_session_context("casual", stop_active=False):
+            self.assertFalse(await ctrl.discard_capture(noise, "too_short"))
+        second = await self.voice_turn()
+        await eventually(lambda: len(driver.calls) == 2)
+        noise = await ctrl.speech_onset(second, VOICE, bytes(640))
+        await ctrl.select_profile("engineering")
+        self.assertTrue(await ctrl.discard_capture(noise, "too_short"))
+        gate.set()
+        await eventually(lambda: len(driver.interrupted) == 2)
+        self.assertIsNone(ctrl.active_turn)
+        self.assertFalse(self.tts.pieces)
+        self.assertFalse(ctrl._pending_thinking)
+
+    async def test_capture_wins_lock_as_llm_or_synthesis_event_arrives(self):
+        for stage in (EventKind.LLM_DELTA, EventKind.SPEAKING, EventKind.PCM, EventKind.LLM_DONE):
+            with self.subTest(stage=stage):
+                ready, go = asyncio.Event(), asyncio.Event()
+                sentence = "第一句已经准备好了。"
+                tail = [] if stage == EventKind.LLM_DONE else [f"第{i}段现在要播放了。" for i in range(2, 10)]
+                ctrl = self.make_controller(mock.AsyncMock(return_value="原问题"),
+                                            FakeDriver([sentence, *tail]), flush_opening=True)
+                handle = ctrl.handle_event
+
+                async def delayed(event):
+                    if event.kind == stage and not ready.is_set():
+                        ready.set()
+                        await go.wait()
+                    return await handle(event)
+
+                ctrl.handle_event = delayed
+                if stage == EventKind.LLM_DONE:
+                    self.output.writable.clear()
+                old = await self.voice_turn()
+                await asyncio.wait_for(ready.wait(), 2)
+                async with ctrl._lock:
+                    capture = asyncio.create_task(ctrl.begin_capture(VOICE, bytes(640)))
+                    await asyncio.sleep(0)
+                    go.set()
+                    await asyncio.sleep(0)
+                noise = await capture
+                await asyncio.sleep(0)
+                self.assertTrue(await ctrl.discard_capture(noise, "too_short"))
+                self.output.writable.set()
+                await self.wait_drain(old)
+                self.assertEqual("".join(p.text for _, p in self.tts.pieces), sentence + "".join(tail))
+                await self.event(old, EventKind.PLAYBACK_DONE)
+                self.assertEqual(ctrl.state, VoiceState.IDLE)
+
+    async def test_first_pcm_waking_into_another_candidate_is_not_lost(self):
+        for discarded in (False, True):
+            with self.subTest(discarded=discarded):
+                reply = asyncio.Event()
+                driver = FakeDriver([reply, "原回答。"])
+                ctrl = self.make_controller(mock.AsyncMock(return_value="原问题"), driver)
+                old = await self.voice_turn()
+                await eventually(lambda: driver.calls)
+                await ctrl.hold_turn(old)
+                reply.set()
+                await eventually(lambda: self.tts.pieces)
+                tts = ctrl._active.tts
+                if discarded:
+                    first = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+                    self.assertTrue(await ctrl.discard_capture(first, "too_short"))
+                else:
+                    self.assertTrue(await ctrl.release_hold(old))
+                # No yield between waking the producer and the next suspension.
+                capture = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+                await asyncio.sleep(0)
+                self.assertFalse(tts.done())
+                self.assertFalse(any(call[0] == "pcm" for call in self.output.calls))
+                self.assertTrue(await ctrl.discard_capture(capture, "too_short"))
+                await self.wait_drain(old)
+                self.assertEqual(sum(call[0] == "pcm" for call in self.output.calls), 1)
+                await self.event(old, EventKind.PLAYBACK_DONE)
+                self.assertEqual(ctrl.state, VoiceState.IDLE)
+
+    async def test_first_pcm_in_flight_resumes_after_noise(self):
+        ctrl = self.make_controller(mock.AsyncMock(return_value="原问题"), FakeDriver(["原回答。"]))
+        self.output.writable.clear()
+        old = await self.voice_turn()
+        await eventually(lambda: self.tts.pieces)
+        await ctrl.hold_turn(old)
+        capture = await ctrl.commit_barge_in(old, VOICE, bytes(640))
+        self.output.writable.set()
+        await asyncio.sleep(0)
+        self.assertFalse(any(call[0] == "pcm" for call in self.output.calls))
+        self.assertTrue(await ctrl.discard_capture(capture, "too_short"))
+        await self.wait_drain(old)
+        self.assertEqual(len(self.tts.pieces), 1)
 
     async def test_thinking_context_limit_keeps_recent_suffix_and_survives_false_onset(self):
         hold = asyncio.Event()
@@ -535,6 +794,18 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.event(reply, EventKind.PLAYBACK_DONE)
         self.assertEqual(ctrl.state, VoiceState.IDLE)
 
+    async def test_session_stop_during_capture_drops_old_core_but_keeps_new_reply(self):
+        driver = FakeDriver(["<!-- core -->原来的重点。<!-- /core -->"], ["新的回答。"])
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["原问题", "新问题"]), driver)
+        old = await self.voice_turn()
+        await self.wait_drain(old)
+        capture = await ctrl.speech_onset(old, VOICE, bytes(640))
+        await ctrl.stop_session_output("mute")
+        self.assertTrue(await ctrl.end_utterance(capture, semantic_eou=True))
+        await self.finish_playback(capture)
+        self.assertEqual([piece.text for _, piece in self.tts.pieces], ["原来的重点。", "新的回答。"])
+        self.assertIn("原来的重点。", driver.calls[-1][2])
+
     async def test_reclaim_preserves_order_direction_and_pending_core_pieces(self):
         heard = "已经完整听到。"
         registered = ["只听了一半。", "还有一层意思。", "这里得说具体。", "这点容易忽略。", "还有最后一段。"]
@@ -542,7 +813,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         raw = "".join(f"<!-- core -->{text}<!-- /core -->" for text in (heard, *registered))
         raw += f"<!-- voice-direction: 句尾放轻。 --><!-- core -->{pending}"
         casual = FakeDriver([raw, asyncio.Event()], [])
-        ctrl = self.make_controller(mock.AsyncMock(side_effect=["第一轮", "用户插话"]), casual)
+        ctrl = self.make_controller(mock.AsyncMock(side_effect=["第一轮", "用户插话"]), casual,
+                                    tts_protocol=lambda: BREEZE_PROTOCOL)
         old = await self.voice_turn()
         await eventually(lambda: len(self.tts.pieces) == len(registered) + 1)
         self.assertEqual([piece.text for _, piece in self.tts.pieces], [heard, *registered])
@@ -709,6 +981,24 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(old.calls or new.calls)
         self.assertEqual(len(self.tts.pieces), 1)
         self.assertEqual(self.tts.pieces[0][1].text, "已切到低思考快速模式。")
+
+    async def test_session_stop_keeps_pending_voice_command_and_silences_late_ack(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def control(turn, command, current, new):
+            started.set()
+            await finish.wait()
+            self.ctrl.settle_control(turn)
+            return VoiceControlResult("已应用。")
+
+        ctrl, old, new = self.voice_control_controller("切回第一次考。", control=control)
+        turn = await self.voice_turn()
+        await asyncio.wait_for(started.wait(), 2)
+        await ctrl.stop_session_output("mute")
+        finish.set()
+        await eventually(lambda: ctrl.state == VoiceState.IDLE)
+        self.assertIn(("text", turn, "已应用。", True), self.output.calls)
+        self.assertFalse(self.tts.streams or old.calls or new.calls)
 
     async def test_ordinary_sentences_are_sent_unchanged_without_any_settings_change(self):
         for text in ("我已经给 cloud 充了个会员", "我觉得 Opus 5.5 审美很好。", "这是我第一次考驾照",

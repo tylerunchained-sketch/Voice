@@ -106,6 +106,24 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ctx.observe.assert_called_once_with(compacted=True)
         self.assertIn("compaction_done_ms", ctx.metrics)
 
+    async def test_compaction_progress_only_for_current_turn_without_usage_observer(self):
+        events = [dict(id=1, result={}), dict(id=2, result=dict(thread=dict(id="here"))),
+                  dict(id=3, result=dict(turn=dict(id="first")))]
+        for thread, turn in (("other", "first"), ("here", "old"), ("here", "first")):
+            for method in ("item/started", "item/completed"):
+                events.append(dict(method=method, params=dict(threadId=thread, turnId=turn,
+                                                             item=dict(type="contextCompaction"))))
+        events.append(dict(method="turn/completed", params=dict(threadId="here",
+                                                                turn=dict(id="first", status="completed"))))
+        stages = []
+        ctx = Interaction(progress=stages.append, model_window=("gpt-6.3-astra", 544000))
+        engine = CommandAgent()
+        engine.configure(dict(provider="codex", executable=sys.executable, model="other"))
+        with patch("voice.agents.write_message") as send, patch("voice.agents.read_message", side_effect=events):
+            self.assertEqual([s async for s in engine._codex(None, "home", None, "看看", ctx)], [])
+        self.assertEqual(stages, ["compacting", "resuming"])
+        self.assertNotIn("model_context_window", str(send.await_args_list))
+
     def connect(self, api):
         engine = ChatAPI()
         engine.configure(dict(url="http://localhost/test", model="test"))

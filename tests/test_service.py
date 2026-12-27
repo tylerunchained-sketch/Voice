@@ -24,6 +24,9 @@ def simulate(home):
     from voice.runtime import serve
 
     assert not os.environ.get(CHAT_KEY) and not os.environ.get(DISCORD_KEY)
+    # The two workers can close simultaneously. Windows text append is not
+    # atomic across handles, so each process writes its own evidence.
+    voices = home / f"voices-{os.getpid()}"
 
     def wait():
         deadline = time.monotonic() + 20
@@ -59,9 +62,25 @@ def simulate(home):
 
     class Engine:
         def start(self):
+            if self.kind == "tts":
+                with voices.open("a") as log:
+                    print("open", self.name, os.getpid(), file=log)
             if self.name == "stall-start":
                 (home / "opening").touch()
                 wait()
+
+        def close(self):
+            if self.kind == "tts":
+                with voices.open("a") as log:
+                    print("close", self.name, os.getpid(), file=log)
+                if self.name == "bad-close":
+                    raise RuntimeError("close failed")
+
+        async def send_event(self, event):
+            pass
+
+        def reply(self, text):
+            return text
 
         async def stream_pcm(self, piece):
             yield bytes(16000)
@@ -86,6 +105,7 @@ def simulate(home):
 
     def load(kind, name):
         engine = Engine()
+        engine.kind = kind
         engine.name = name
         engine.voice_enabled = name == "fixture-voice"
         return engine
@@ -98,6 +118,94 @@ def simulate(home):
 
 
 class WorkerIsolationTests(unittest.TestCase):
+    def test_cleanup_must_be_acknowledged_before_load_and_cannot_cross_channels(self):
+        for outcome in ("stopped", "lost", "missing_ack", "replaced"):
+            with self.subTest(outcome=outcome):
+                worker = Service()
+                first, second = Mock(), Mock()
+                worker.process = second
+                worker._buffers[second] = bytearray()
+                worker._tts_workers.add(second)
+                worker.bridge = 42
+                worker._owners[42] = first
+                events = []
+                worker.result.connect(events.append)
+                key = worker.request("load", kind="tts", manual_tts=True, channel_id=42, tts={"name": "sample"})
+                other, = worker._tts_switch.pending
+                first.write.assert_not_called()
+                if outcome == "stopped":
+                    worker.stop()
+                    worker._terminal(other, dict(id=other, event="stopped"))
+                elif outcome == "lost":
+                    second.readAllStandardOutput.return_value = b""
+                    worker._lost(second)
+                elif outcome == "missing_ack":
+                    worker._terminal(other, dict(id=other, event="done"))
+                else:
+                    worker.bridge = 43
+                    worker._owners[43] = second
+                    worker._terminal(other, dict(id=other, event="done", tts_released=True))
+                first.write.assert_not_called()
+                self.assertEqual([(e["id"], e["event"]) for e in events],
+                                 [(key, "stopped" if outcome == "stopped" else "error")])
+                # No request reached the channel, so its previous voice could
+                # still be playing. A failed load must not report it unloaded.
+                self.assertNotIn("tts_unloaded", events[0])
+                self.assertNotIn("tts_unconfirmed", events[0])
+                self.assertNotIn(key, worker._owners)
+                self.assertNotIn(other, worker._owners)
+                self.assertIsNone(worker.active)
+
+    def test_late_stop_does_not_mask_committed_unload_waiting_on_desktop(self):
+        worker = Service()
+        first, second = Mock(), Mock()
+        worker.process = second
+        worker._tts_workers.add(second)
+        worker.bridge = 42
+        worker._owners[42] = first
+        events = []
+        worker.result.connect(events.append)
+        key = worker.request("unload", kind="tts", manual_tts=True, channel_id=42)
+        other, = worker._tts_switch.pending
+        worker.stop()
+        worker._terminal(key, dict(id=key, event="done", tts_unloaded=True))
+        worker._terminal(key, dict(id=key, event="stopped"))
+        self.assertFalse(events)
+        worker._terminal(other, dict(id=other, event="done", tts_released=True))
+        self.assertEqual(events, [dict(id=key, event="done", tts_unloaded=True)])
+        self.assertEqual(worker._owners, {42: first})
+
+    def test_esc_during_slow_tts_release_does_not_detach_live_channel(self):
+        worker = Service()
+        child = worker.process = Mock()
+        worker.bridge = 42
+        worker._owners[42] = child
+        events = []
+        worker.result.connect(events.append)
+        key = worker.request("unload", kind="tts", manual_tts=True, channel_id=42)
+        with patch("voice.service.QTimer.singleShot") as timer:
+            worker.stop()
+            timer.call_args.args[-1]()
+            self.assertEqual(timer.call_count, 2)
+        self.assertIs(worker.process, child)
+        self.assertEqual(worker.active, key)
+        self.assertEqual(events[-1]["event"], "notice")
+        worker._terminal(key, dict(id=key, event="done", tts_unloaded=True))
+        timer.call_args.args[-1]()
+        self.assertIs(worker.process, child)
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertIsNone(worker.active)
+
+    def test_late_stop_preserves_completed_tts_switch(self):
+        worker = Service()
+        events = []
+        worker.result.connect(events.append)
+        worker.active = 42
+        worker._stopped.add(42)
+        response = dict(id=42, event="done", tts_unloaded=True, text="已卸载")
+        worker._terminal(42, response)
+        self.assertEqual(events, [response])
+
     def test_abandoned_check_cannot_keep_a_detached_worker_alive(self):
         for order in ("before", "after", "already_finished"):
             with self.subTest(order=order), patch("voice.service.QTimer.singleShot") as timer:
@@ -194,6 +302,221 @@ class WorkerIsolationTests(unittest.TestCase):
         self.wait(lambda: any(e.get("text") == "pong" and e["id"] == key for e in self.events))
         self.assertEqual(self.worker.bridge, key)
         self.assertFalse([e for e in self.events if e["event"] == "error"])
+
+    def voice_channel(self):
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
+                                    tts={"name": "original"}, asr={})
+        key = self.worker.bridge
+        self.wait(lambda: self.seen(key, "ready_channel"))
+        return key
+
+    def switch(self, channel, voice=None):
+        params = dict(tts={"name": voice}) if voice else {}
+        return self.worker.request("load" if voice else "unload", kind="tts", manual_tts=True,
+                                   channel_id=channel, **params)
+
+    def voice_log(self):
+        return [line for log in self.root.glob("voices-*") for line in log.read_text().splitlines()]
+
+    def test_read_after_asr_detach_reuses_voice_loaded_before_connect(self):
+        spec = dict(name="exclusive", options=dict(path="private-model", reference="private-script"))
+        load = self.worker.request("load", kind="tts", manual_tts=True, channel_id=None, tts=spec)
+        self.wait(lambda: self.seen(load, "done"))
+        first = self.worker.process
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"}, tts=spec, asr={})
+        channel = self.worker.bridge
+        self.wait(lambda: self.seen(channel, "ready_channel"))
+        self.worker.dictate("old", asr={"name": "stall"})
+        self.worker.end_dictation("old")
+        self.wait((self.root / "decoding").exists)
+        self.worker.end_dictation("old", cancel=True)
+        read = self.worker.request("read", text="hello", tts=spec)
+        self.wait((self.root / "synthesis").exists)
+        self.assertIsNot(self.worker.process, first)
+        self.assertIs(self.worker._owners[read], first)
+        self.assertEqual(sum(s.startswith("open exclusive ") for s in self.voice_log()), 1)
+        self.assertNotIn("private-", repr(self.events))
+        self.worker.stop()
+        (self.root / "release").touch()
+        self.wait(lambda: self.seen(read, "stopped"))
+        self.check_channel(channel)
+
+    def test_only_attached_channel_voice_is_reused_after_unmute(self):
+        spec = dict(name="sample", options=dict(voice="one"))
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
+                                    tts=spec, asr={}, muted=True)
+        channel = self.worker.bridge
+        self.wait(lambda: self.seen(channel, "ready_channel"))
+        self.assertIsNone(self.worker._channel_voice)
+        self.assertFalse(self.voice_log())
+        first = self.worker.process
+        self.worker._detach(first)
+        self.worker.bridge_control("mute", muted=False)
+        self.wait(lambda: any(e.get("tts") is True for e in self.events))
+        self.assertEqual(self.worker._channel_voice, spec)
+        spec["options"]["voice"] = "two"
+        read = self.worker.request("read", text="hello", tts=spec)
+        self.assertIsNot(self.worker._owners[read], first)
+        self.worker.stop()
+        self.wait(lambda: self.seen(read, "stopped"))
+        job = self.switch(channel)
+        self.wait(lambda: self.seen(job, "done"))
+        self.assertIsNone(self.worker._channel_voice)
+
+    def test_manual_unload_waits_for_cancelled_preload_worker_exit(self):
+        self.worker.preload("tts", {"name": "stall-start"})
+        self.wait((self.root / "opening").exists)
+        first = self.worker.process
+        # Hold the cancellation deadline until the replacement worker has
+        # replied. Its process startup time can exceed the real 1.8 s timeout.
+        with patch("voice.service.QTimer.singleShot") as timer:
+            self.worker.cancel_preload("tts")
+            expire = timer.call_args.args[-1]
+        cleanup = self.worker.request("unload", kind="tts")
+        self.wait(lambda: self.seen(cleanup, "done"))
+        self.assertIn(first, self.worker._buffers)
+        at_done = []
+        self.worker.result.connect(lambda e: at_done.append(first in self.worker._buffers)
+                                   if e["event"] == "done" else None)
+        job = self.switch(None)
+        self.wait(lambda: self.worker._tts_switch is None or self.worker._tts_switch.result is not None)
+        self.assertFalse(self.seen(job, "done"))
+        self.assertIn(first, self.worker._tts_switch.exiting)
+        expire()
+        self.wait(lambda: self.seen(job, "done"), 5)
+        self.assertEqual(at_done, [False])
+        self.assertIsNone(self.worker.active)
+
+    def test_failed_secondary_cleanup_waits_for_exit_before_explicit_reload(self):
+        channel = self.voice_channel()
+        first = self.worker.process
+        self.worker._detach(first)
+        job = self.worker.request("load", kind="tts", tts={"name": "bad-close"})
+        self.wait(lambda: self.seen(job, "done"))
+        other = self.worker.process
+        job = self.switch(channel, "restored")
+        self.wait(lambda: self.seen(job, "error"))
+        self.assertFalse(any("restored" in line for line in self.voice_log()))
+        job = self.switch(channel, "restored")
+        self.wait(lambda: self.seen(job, "done"))
+        self.assertNotIn(other, self.worker._buffers)
+        self.assertIs(self.worker._owners[channel], first)
+        self.assertEqual(sum(s.startswith("open restored ") for s in self.voice_log()), 1)
+
+    def test_unload_after_a_failed_switch_confirms_secondary_exit_and_keeps_the_channel(self):
+        channel = self.voice_channel()
+        primary = self.worker._owners[channel]
+        self.worker.dictate("old", asr={"name": "stall"})
+        self.worker.end_dictation("old")
+        self.wait((self.root / "decoding").exists)
+        self.worker.end_dictation("old", cancel=True)
+        load = self.worker.request("load", kind="tts", tts={"name": "bad-close"})
+        self.wait(lambda: self.seen(load, "done"))
+        secondary = self.worker.process
+        self.assertIsNot(secondary, primary)
+        change = self.switch(channel, "bad-close")
+        self.wait(lambda: self.seen(change, "error"))
+        self.assertFalse(self.seen(change, "done"))
+        at_done = []
+        self.worker.result.connect(lambda e: at_done.append(secondary in self.worker._buffers)
+                                   if e["event"] == "done" else None)
+        unload = self.switch(channel)
+        self.wait(lambda: self.seen(unload, "done"))
+        self.assertEqual(at_done, [False])
+        self.assertEqual(sum(s.startswith("close bad-close ") for s in self.voice_log()), 1)
+        self.assertIsNone(self.worker.active)
+        self.assertIs(self.worker._owners[channel], primary)
+        (self.root / "release").touch()
+        self.wait(lambda: "old" not in self.worker._owners)
+        restart = self.switch(channel, "restored")
+        self.wait(lambda: self.seen(restart, "done"))
+        self.assertIs(self.worker._owners[channel], primary)
+        self.assertFalse(self.seen(restart, "error"))
+        self.assertIsNone(self.worker._tts_switch)
+
+    def verify_voice_recovery(self, channel, first):
+        key = self.switch(channel)
+        self.wait(lambda: self.seen(key, "done"))
+        self.assertTrue(next(e for e in self.events if e["id"] == key)["tts_unloaded"])
+        for _ in range(2):
+            key = self.switch(channel, "restored")
+            self.wait(lambda: self.seen(key, "done"))
+        self.assertIs(self.worker._owners[channel], first)
+        controls = [e["tts"] for e in self.events if e["event"] == "controls" and e["id"] == channel]
+        self.assertEqual(controls, [True, False, True])
+        lines = self.voice_log()
+        # Windows venv launchers can have a different PID from the actual interpreter.
+        pid = next(s.split()[-1] for s in lines if s.startswith("open original "))
+        self.assertEqual([s for s in lines if "restored" in s], [f"open restored {pid}"])
+        self.assertIn(f"close original {pid}", lines)
+        self.check_channel(channel)
+
+    def test_cancel_slow_manual_load_then_switch_on_original_channel(self):
+        channel = self.voice_channel()
+        first = self.worker.process
+        job = self.switch(channel, "stall-start")
+        self.wait((self.root / "opening").exists)
+        self.worker.stop()
+        self.wait(lambda: self.seen(job, "stopped"), 4)
+        self.assertIsNone(self.worker.process)
+        self.worker.dictate("next", asr={"name": "simple"})
+        self.worker.end_dictation("next")
+        self.wait(lambda: self.seen("next", "done"))
+        replacement = self.worker.process
+        (self.root / "release").touch()
+        self.wait(lambda: job not in self.worker._owners)
+        self.verify_voice_recovery(channel, first)
+        self.assertIs(self.worker.process, replacement)
+        read = self.worker.request("read", tts={"name": "restored"}, text="hello")
+        self.assertIs(self.worker._owners[read], first)
+        self.wait((self.root / "synthesis").exists)
+        self.worker.stop()
+        self.wait(lambda: self.worker.active is None)
+        self.assertEqual(sum(s.startswith("open restored ") for s in self.voice_log()), 1)
+
+    def test_cancel_plugin_preload_then_internal_unload_and_manual_switch(self):
+        channel = self.voice_channel()
+        first = self.worker.process
+        self.worker.preload("tts", {"name": "stall-start"})
+        self.wait((self.root / "opening").exists)
+        self.worker.cancel_preload("tts")
+        cleanup = self.worker.request("unload", kind="tts")
+        self.assertIsNot(self.worker.process, first)
+        self.wait(lambda: self.seen(cleanup, "done"))
+        self.assertIn("频道保持原状", next(e["text"] for e in self.events if e["id"] == cleanup))
+        (self.root / "release").touch()
+        self.wait(lambda: not self.worker._preloads)
+        self.verify_voice_recovery(channel, first)
+
+    def test_asr_detach_releases_both_desktop_and_channel_before_reporting_success(self):
+        channel = self.voice_channel()
+        first = self.worker.process
+        self.worker.dictate("old", asr={"name": "stall"})
+        self.worker.end_dictation("old")
+        self.wait((self.root / "decoding").exists)
+        self.worker.end_dictation("old", cancel=True)
+        job = self.worker.request("load", kind="tts", tts={"name": "other"})
+        self.wait(lambda: self.seen(job, "done"))
+        other = self.worker.process
+        self.assertIsNot(first, other)
+        self.verify_voice_recovery(channel, first)
+        self.assertEqual(sum(s.startswith("close other ") for s in self.voice_log()), 1)
+
+    def test_secondary_release_error_cannot_be_overwritten_by_channel_success(self):
+        channel = self.voice_channel()
+        self.worker._detach(self.worker.process)
+        job = self.worker.request("load", kind="tts", tts={"name": "bad-close"})
+        self.wait(lambda: self.seen(job, "done"))
+        key = self.switch(channel)
+        self.wait(lambda: self.seen(key, "error"))
+        error = next(e for e in self.events if e["id"] == key)
+        self.assertIn("卸载未确认", error["text"])
+        self.assertTrue(error["tts_unloaded"])
+        self.assertFalse(self.seen(key, "done"))
+        self.wait(lambda: any(e["id"] == channel and "卸载未确认" in e.get("text", "") for e in self.events))
+        key = self.switch(channel, "restored")
+        self.wait(lambda: self.seen(key, "done"))
+        self.assertEqual(self.worker.bridge, channel)
 
     def test_stalled_reader_stops_before_mic_and_keeps_finish_and_channel_responsive(self):
         channel = self.connect()

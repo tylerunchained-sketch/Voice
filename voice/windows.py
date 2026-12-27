@@ -27,6 +27,12 @@ class SystemVoice:
     voice_id = ""
 
     @staticmethod
+    def tts_protocol():
+        from .tts_skill import TTSProtocol
+
+        return TTSProtocol(engine="windows", label="Windows 系统语音", direction_mode="none")
+
+    @staticmethod
     def fields():
         from win32com.client.dynamic import Dispatch
 

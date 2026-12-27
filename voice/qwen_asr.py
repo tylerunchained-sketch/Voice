@@ -27,6 +27,23 @@ class QwenRecognizer:
         return self.options.get("backend") == "gguf"
 
     @staticmethod
+    def asr_protocol():
+        from .asr_skill import ASRProtocol
+
+        return ASRProtocol(
+            engine="qwen3_asr",
+            label="Qwen3-ASR · 本地",
+            produces_cues=False,
+            chunk_seconds=25,
+            aliases=("qwen3_asr", "qwen3asr", "qwen3 asr", "qwen asr", "千问三asr", "千问3asr", "千问语音识别"),
+            context_note=(
+                "语音经由 Qwen3-ASR 转译为纯文本，不附带语气或情绪标签；"
+                "口语转译可能存在同音误识别或标点偏差，结合上下文自然理解即可。"
+                "若文本中出现方括号等符号，属于正文内容而非语气标注。"
+            ),
+        )
+
+    @staticmethod
     def fields():
         return [
             dict(key="model", section="模型", type="directory", label="Qwen3-ASR 模型目录"),

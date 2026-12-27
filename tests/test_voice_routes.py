@@ -146,13 +146,19 @@ class Routes(unittest.IsolatedAsyncioTestCase):
                     register.assert_called_with("test.wav", "录音参考")
                 finally:
                     await runtime.close()
-        self.assertEqual(agent.received, [(TAGGED, CONTINUOUS_DELIVERY_CONTEXT + "\n\n" + TAGGED)])
+        self.assertEqual(len(agent.received), 1)
+        received_input, received_prompt = agent.received[0]
+        self.assertEqual(received_input, TAGGED)
+        self.assertIn(CONTINUOUS_DELIVERY_CONTEXT, received_prompt)
+        self.assertIn("语音输入上下文", received_prompt)
+        self.assertIn("并非用户亲手输入", received_prompt)
+        self.assertTrue(received_prompt.endswith("\n\n" + TAGGED))
         self.assertIn(PLAIN, [e["text"] for e in events if e["event"] == "transcript"])
         messages = [e["text"] for e in sent if e["type"] == "text"]
         self.assertEqual(messages[0], "🎙️ " + PLAIN)
         self.assertEqual(messages[-1], "你还真信了？我就随口一说。")
         for text in messages:
-            for private in ("[低声]", "[轻笑]", "tone:", "cue:", "[笑]", "<!--"):
+            for private in ("[低声]", "[轻笑]", "语音输入上下文", "tone:", "cue:", "[笑]", "<!--"):
                 self.assertNotIn(private, text)
         start = next(e for e in observed if e["type"] == "start")
         self.assertEqual(start["instruction"], CHAT_TONES["忍笑"])

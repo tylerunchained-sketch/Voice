@@ -15,6 +15,7 @@ from PySide6.QtCore import QSettings
 
 from voice.asr_chunks import format_segments
 from voice.audio import read_wav, wav_bytes
+from voice.breeze_protocol import BREEZE_PROTOCOL
 from voice.breeze_ws import ClientConnection
 from voice.capture import recognize
 from voice.dictation import Dictation
@@ -32,7 +33,7 @@ from turn_fixtures import eventually
 
 def parts(cue):
     text = f"<!-- tone: 忍笑 2 -->今天阳光真好。<!-- cue: [{cue}] -->我们一起去海边散步。"
-    parser = VoiceProtocolParser()
+    parser = VoiceProtocolParser(protocol=BREEZE_PROTOCOL)
     deltas = [parser.feed(text[i:i + 3]) for i in range(0, len(text), 3)]
     deltas.append(parser.finish())
     return "".join(d.visible for d in deltas), [p for d in deltas for p in d.pieces]

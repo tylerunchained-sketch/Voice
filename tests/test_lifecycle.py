@@ -145,6 +145,68 @@ class SharedEngineTests(unittest.IsolatedAsyncioTestCase):
         self.factory = self.enterContext(patch("voice.plugins.load", return_value=self.engine))
         await self.bank.get("tts", self.spec)
 
+    async def test_dead_shared_engine_is_skipped_until_last_owner_releases_it(self):
+        self.engine.is_running = Mock(return_value=True)
+        self.assertIs(await self.other.get("tts", self.spec), self.engine)
+        self.engine.is_running.return_value = False
+        probe = Engines(shared=self.bank)
+        self.addAsyncCleanup(probe.close)
+        self.assertIsNone(await probe.get("tts", self.spec, warm_only=True))
+        self.factory.assert_called_once()
+        replacement = self.factory.return_value = SimpleNamespace(close=AsyncMock())
+        self.assertIs(await self.bank.get("tts", self.spec), replacement)
+        self.engine.close.assert_not_awaited()
+        self.assertIs(await self.other.get("tts", self.spec), replacement)
+        self.engine.close.assert_awaited_once()
+        self.assertIs(await probe.get("tts", self.spec, warm_only=True), replacement)
+        self.assertEqual(self.factory.call_count, 2)
+
+    async def test_failed_release_remains_visible_to_every_owner_until_cleanup_succeeds(self):
+        await self.other.get("tts", self.spec)
+        self.assertFalse(await self.bank.unload("tts"))
+        self.engine.close.side_effect = RuntimeError("close failed")
+        with self.assertRaisesRegex(RuntimeError, "close failed"):
+            await self.other.unload("tts")
+        self.assertFalse(await self.bank.unload("tts"))
+        self.assertFalse(await self.other.unload("tts"))
+        self.engine.close.assert_awaited_once()
+        # A failed instance is neither reusable nor silently forgotten when
+        # another selection succeeds. Both owners share its release status.
+        self.factory.return_value = healthy = SimpleNamespace(close=AsyncMock())
+        self.assertIs(await self.other.get("tts", self.spec), healthy)
+        self.assertFalse(await self.other.unload("tts"))
+        healthy.close.assert_awaited_once()
+        self.engine.close.side_effect = None
+        self.assertTrue(await self.bank.unload("tts", retry_failed=True))
+        self.assertEqual(self.engine.close.await_count, 2)
+        self.assertTrue(await self.other.unload("tts"))
+
+    async def test_cancelled_plugin_close_is_an_unconfirmed_release_not_a_cancelled_caller(self):
+        self.engine.close.side_effect = asyncio.CancelledError()
+        with self.assertRaisesRegex(RuntimeError, "取消了资源释放"):
+            await self.bank.unload("tts")
+        self.assertFalse(await self.other.unload("tts"))
+        # A singleton factory may return the same object on reload. Retrying
+        # cleanup from a different bank cannot close a currently owned engine.
+        self.engine.close.side_effect = None
+        self.assertIs(await self.other.get("tts", self.spec), self.engine)
+        self.assertFalse(await self.bank.unload("tts", retry_failed=True))
+        self.engine.close.assert_awaited_once()
+        self.assertTrue(await self.other.unload("tts"))
+        self.assertTrue(await self.bank.unload("tts"))
+        self.assertEqual(self.engine.close.await_count, 2)
+
+    async def test_failed_liveness_check_does_not_prevent_asr_recovery(self):
+        broken = self.factory.return_value = SimpleNamespace(
+            is_running=AsyncMock(side_effect=OSError("process gone")), close=AsyncMock(),
+        )
+        self.assertIs(await self.bank.get("asr", self.spec), broken)
+        replacement = self.factory.return_value = SimpleNamespace(close=AsyncMock())
+        self.assertIs(await self.bank.get("asr", self.spec), replacement)
+        broken.close.assert_awaited_once()
+        self.assertIs(await self.other.get("asr", self.spec), replacement)
+        self.assertIs(await self.bank.get("tts", self.spec), self.engine)
+
     async def test_cancelled_queued_turn_never_calls_shared_engine(self):
         await self.other.get("tts", self.spec)
         speaker = Speech(self.other, self.engine, lambda: 1)

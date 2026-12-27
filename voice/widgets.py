@@ -421,3 +421,43 @@ class RecordingIndicator(QLabel):
         area = screen.availableGeometry()
         self.move(area.center().x() - self.width() // 2, area.top() + 16)
         self.show()
+
+
+class ProcessingIndicator(QLabel):
+    """Passive top overlay while released dictation audio finishes decoding."""
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus
+                         | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setStyleSheet("QLabel { color: #f4f6ff; padding: 8px 15px; font-size: 13px; }")
+
+    def show_pending(self, count: int = 1):
+        suffix = f"（{count}）" if count > 1 else ""
+        label = (f'<span style="color:#6ea8fe">◌</span> &nbsp;识别中{suffix}… &nbsp;· &nbsp; '
+                 f'保持当前输入框焦点')
+        if not self.isVisible() or self.text() != label:
+            self.setText(label)
+            self.adjustSize()
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                self.hide()
+                return
+            area = screen.availableGeometry()
+            self.move(area.center().x() - self.width() // 2, area.top() + 16)
+            self.show()
+
+    def end(self):
+        self.hide()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#41495c"))
+        painter.setBrush(QColor("#191d26"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 16, 16)
+        painter.end()
+        super().paintEvent(event)

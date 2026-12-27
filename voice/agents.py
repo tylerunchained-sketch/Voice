@@ -21,8 +21,27 @@ class ChatAPI:
     def __init__(self):
         self.options = {}
         self.history = {}
+        self._asr_notes: dict[tuple[str, str], str] = {}
+        self._announcing_turns: set[str] = set()
         self._sequence = 0
         self.client = None
+
+    def set_asr_context(self, profile_id: str, session: str, note: str) -> None:
+        if note:
+            self._asr_notes[(profile_id, session)] = note
+
+    def clear_asr_context(self, profile_id: str | None = None) -> None:
+        if profile_id is None:
+            self._asr_notes.clear()
+        else:
+            for key in [k for k in self._asr_notes if k[0] == profile_id]:
+                del self._asr_notes[key]
+
+    def begin_asr_announcement(self, turn_id: str) -> None:
+        self._announcing_turns.add(turn_id)
+
+    def end_asr_announcement(self, turn_id: str) -> None:
+        self._announcing_turns.discard(turn_id)
 
     @staticmethod
     def fields():
@@ -68,8 +87,14 @@ class ChatAPI:
         self._sequence += 1
         number = self._sequence
         messages = []
+        system_parts = []
         if options.get("system"):
-            messages.append({"role": "system", "content": options["system"]})
+            system_parts.append(options["system"])
+        if turn.turn_id not in self._announcing_turns:
+            if asr_note := self._asr_notes.get((turn.profile_id, session)):
+                system_parts.append(asr_note)
+        if system_parts:
+            messages.append({"role": "system", "content": "\n\n".join(system_parts)})
         for key in sorted(history):
             messages.extend(history[key])
         content = prompt or user_input
@@ -145,8 +170,8 @@ class ChatAPI:
             if interaction.answer is not None or interaction.settle and not interaction.include_reply:
                 return
         if not reply:
-            if interaction and interaction.settle:
-                return  # The host supplies the authoritative acknowledgement.
+            if interaction and (interaction.settle or interaction.fallback_answer):
+                return  # The host supplies the authoritative acknowledgement or fallback.
             raise RuntimeError("对话服务未返回文字")
         def remember(question, answer):
             history[number] = ({"role": "user", "content": question}, {"role": "assistant", "content": answer})
@@ -199,6 +224,8 @@ class ChatAPI:
         if self.client:
             await self.client.aclose()
         self.history.clear()
+        self._asr_notes.clear()
+        self._announcing_turns.clear()
 
 
 @asynccontextmanager
@@ -247,6 +274,7 @@ class CommandAgent:
         self.options = {}
         self.sessions = {}
         self.active = {}
+        self.on_compacted = None
         self.lock = asyncio.Lock()
 
     @staticmethod
@@ -394,7 +422,11 @@ class CommandAgent:
             params["dynamicTools"] = [dict(tool, type="function") for tool in interaction.tools]
         if options.get("model"):
             params["model"] = options["model"]
+            if interaction and interaction.model_window and interaction.model_window[0] == params["model"]:
+                params.setdefault("config", {})["model_context_window"] = interaction.model_window[1]
         opened = await request(2, "thread/resume" if prior else "thread/start", params)
+        if interaction:
+            interaction.mark("thread_ready_ms")
         thread = opened["thread"]["id"]
         if not isinstance(thread, str) or not thread or prior and thread != prior:
             raise RuntimeError("Codex 返回了其他会话")
@@ -418,6 +450,8 @@ class CommandAgent:
                 params["environments"] = []
         params.update({k: options[k] for k in ("model", "effort") if options.get(k)})
         turn_id = (await request(3, "turn/start", params))["turn"]["id"]
+        if interaction:
+            interaction.mark("turn_accepted_ms")
         if not isinstance(turn_id, str) or not turn_id:
             raise RuntimeError("Codex 未确认本轮编号")
         answer = CodexAnswer()
@@ -445,6 +479,11 @@ class CommandAgent:
                 continue
             if compaction:
                 answer.boundary()
+            if interaction and interaction.progress:
+                if method == "item/started" and data["item"].get("type") == "contextCompaction":
+                    interaction.progress("compacting")
+                elif compaction or (method == "item/completed" and data["item"].get("type") == "contextCompaction"):
+                    interaction.progress("resuming")
             if interaction and interaction.dialogue and not controlled and method == "item/completed":
                 item = data.get("item") or {}
                 if item.get("status") == "completed" and (
@@ -459,16 +498,27 @@ class CommandAgent:
                 if action.get("type") in ("search", "openPage", "findInPage"):
                     interaction.web_actions.append(action)
             if interaction and interaction.observe:
+                if method == "item/started" and data["item"].get("type") in (
+                        "dynamicToolCall", "mcpToolCall", "webSearch", "commandExecution"):
+                    interaction.mark("first_tool_ms")
+                if method == "item/started" and data["item"].get("type") == "reasoning":
+                    interaction.mark("first_reasoning_ms")
                 if method == "item/started" and data["item"].get("type") == "contextCompaction":
                     interaction.mark("compaction_start_ms")
                 if method == "thread/tokenUsage/updated":
+                    window = (data.get("tokenUsage") or {}).get("modelContextWindow")
+                    if interaction.metrics is not None and isinstance(window, int):
+                        interaction.metrics["model_context_window"] = window
                     interaction.observe(usage=data.get("tokenUsage"))
-                elif not compacted and (method == "thread/compacted" or (
-                        method == "item/completed" and data["item"].get("type") == "contextCompaction")):
+            if not compacted and (compaction or (
+                    method == "item/completed" and data["item"].get("type") == "contextCompaction")):
+                compacted = True
+                answer.boundary()
+                if interaction and interaction.observe:
                     interaction.observe(compacted=True)
                     interaction.mark("compaction_done_ms")
-                    compacted = True
-                    answer.boundary()
+                if callable(self.on_compacted):
+                    self.on_compacted(profile)
             if method == "item/agentMessage/delta":
                 if delta := answer.delta(data):
                     yield delta

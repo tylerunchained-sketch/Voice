@@ -8,7 +8,6 @@ from turn_fixtures import MAX_PCM, VOICE, FakeDriver, FakeTTS, RecordingOutput, 
 from voice.controller import SessionController as DefaultController
 from voice.asr_chunks import CHUNK_SAMPLES, PARTIAL_TRANSCRIPT_NOTICE, RATE
 from voice.models import CaptureSource, EventKind, VoiceState
-from voice.voice_protocol import CONTINUOUS_DELIVERY_CONTEXT
 
 
 class EarUnavailable(Exception):
@@ -47,7 +46,7 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         return ctrl
 
     def assert_voice_input(self, turn, text):
-        self.assertEqual(self.driver.calls, [(turn, text, f"{CONTINUOUS_DELIVERY_CONTEXT}\n\n{text}")])
+        self.assertEqual(self.driver.calls, [(turn, text, None)])
 
     async def feed(self, ctrl, turn, pcm):
         return await ctrl.append_audio_status(turn, pcm, source=turn.capture_source)

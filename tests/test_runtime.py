@@ -240,6 +240,80 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RetirementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_preload_whose_cleanup_fails_cannot_acknowledge_manual_unload(self):
+        entered = asyncio.Event()
+        events = []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+
+        async def start():
+            entered.set()
+            await asyncio.Event().wait()
+
+        engine = SimpleNamespace(start=start, close=Mock(side_effect=RuntimeError("release failed")))
+        with patch("voice.plugins.load", return_value=engine):
+            await runtime.receive(dict(id=1, action="preload", kind="tts", tts={"name": "test"}))
+            await asyncio.wait_for(entered.wait(), 2)
+            await runtime.receive(dict(id=2, action="unload", kind="tts", manual_tts=True))
+            await asyncio.wait_for(runtime.task, 2)
+        result, = (e for e in events if e["id"] == 2)
+        self.assertEqual(result["event"], "error")
+        self.assertTrue(result["tts_unconfirmed"])
+        self.assertTrue(result["tts_unloaded"])
+        self.assertNotIn("tts", runtime.bank.slots)
+        self.assertTrue(engine.close.called)
+        engine.close.side_effect = None
+        await runtime.receive(dict(id=3, action="unload", kind="tts", manual_tts=True))
+        await asyncio.wait_for(runtime.task, 2)
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertTrue(events[-1]["tts_unloaded"])
+        self.assertFalse(runtime._tts_unconfirmed)
+
+    async def test_secondary_worker_never_acknowledges_dropped_slot_after_close_failure(self):
+        events = []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+        engine = SimpleNamespace(close=Mock(side_effect=RuntimeError("close failed")))
+        with patch("voice.plugins.load", return_value=engine):
+            await runtime.bank.get("tts", {"name": "test"})
+        for key in (1, 2):
+            await runtime.receive(dict(id=key, action="unload", kind="tts", cleanup_tts=True))
+            await asyncio.wait_for(runtime.task, 2)
+            self.assertEqual(events[-1]["event"], "error")
+            self.assertNotIn("tts_released", events[-1])
+        engine.close.side_effect = None
+        await runtime.receive(dict(id=3, action="unload", kind="tts", cleanup_tts=True))
+        await asyncio.wait_for(runtime.task, 2)
+        self.assertTrue(events[-1]["tts_released"])
+        self.assertEqual(engine.close.call_count, 3)
+
+    async def test_manual_load_cannot_commit_to_a_replacement_channel(self):
+        events = []
+        runtime = Runtime(events.append)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def start():
+            started.set()
+            await release.wait()
+
+        original = SimpleNamespace(_closing=False, set_channel_tts=Mock())
+        replacement = SimpleNamespace(_closing=False, set_channel_tts=Mock())
+        runtime.bridge, runtime.bridge_id = original, 1
+        engine = SimpleNamespace(start=start, close=Mock())
+        with patch("voice.plugins.load", return_value=engine):
+            await runtime.receive(dict(id=5, action="load", kind="tts", manual_tts=True,
+                                       channel_id=1, tts=dict(name="slow")))
+            await asyncio.wait_for(started.wait(), 2)
+            runtime.bridge, runtime.bridge_id = replacement, 2
+            release.set()
+            await asyncio.wait_for(runtime.task, 2)
+        self.assertEqual(events[-1]["event"], "error")
+        self.assertIn("频道连接已变化", events[-1]["text"])
+        original.set_channel_tts.assert_not_called()
+        replacement.set_channel_tts.assert_not_called()
+        engine.close.assert_called_once()
+        await runtime.close()
+
     async def test_cancel_in_first_event_loop_tick_does_not_leave_owner(self):
         runtime = Runtime(Mock())
         self.addAsyncCleanup(runtime.close)
@@ -365,6 +439,7 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
             mic.stream.callback(b"AB" * 512, 512, None, None)
             mic.stream.callback(b"CD" * 127, 127, None, SimpleNamespace(input_overflow=True))
             mic.stop()
+            self.assertIsNone(mic.stream)
             self.assertTrue(mic.dropped)
             self.assertEqual([frame async for frame in mic.frames()], [b"AB" * 512, b"CD" * 127])
             mic.close()

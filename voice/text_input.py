@@ -46,18 +46,28 @@ def _paste_shortcut(hwnd):
 
 
 @contextmanager
-def _clipboard(clipboard, owner):
-    clipboard.OpenClipboard(owner)
+def _clipboard(clipboard, owner, *, retries=10):
+    for attempt in range(retries):
+        try:
+            clipboard.OpenClipboard(owner)
+            break
+        except Exception:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(0.02)
     try:
         yield
     finally:
         clipboard.CloseClipboard()
 
 
-def _write_text(clipboard, text, exclude):
+def _write_text(clipboard, text, exclude, markers=None):
     clipboard.EmptyClipboard()
     if text is not None:
-        if exclude:
+        if markers:
+            for fmt_id, raw in markers.items():
+                clipboard.SetClipboardData(fmt_id, raw)
+        elif exclude:
             clipboard.SetClipboardData(exclude, struct.pack("<I", 1))
         clipboard.SetClipboardText(text, 13)  # CF_UNICODETEXT
 
@@ -66,33 +76,61 @@ def _stage(clipboard, owner, text):
     # Avoid destroying non-text data and delayed formats such as copied files,
     # rich text or an application's private paste records. Use VK_PACKET instead.
     exclude = clipboard.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")
+    if not exclude:
+        return None
+    # Ctrl+V is asynchronous. A slow editor could otherwise read a restored
+    # password. Never even fetch the previous text for excluded/private items.
+    marker_ids = {clipboard.RegisterClipboardFormat(marker) for marker in
+                  ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")}
+    allowed = {1, 7, 13, 16} | marker_ids  # CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE
+    stage_error = None
     with _clipboard(clipboard, owner):
         fmt = clipboard.EnumClipboardFormats(0)
         formats = set()
         while fmt:
-            if fmt not in (1, 7, 13, 16):  # CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE
+            if fmt not in allowed:
                 return None
             formats.add(fmt)
             fmt = clipboard.EnumClipboardFormats(fmt)
         if formats and 13 not in formats:
             return None
+        previous_markers = {}
+        for fmt_id in sorted(formats & marker_ids):
+            try:
+                raw = clipboard.GetClipboardData(fmt_id)
+            except Exception:
+                return None
+            if not isinstance(raw, (bytes, bytearray)) or raw != struct.pack("<I", 1):
+                return None
+            previous_markers[fmt_id] = bytes(raw)
         previous = clipboard.GetClipboardData(13) if formats else None
         try:
             _write_text(clipboard, text, exclude)
-        except Exception:
-            _write_text(clipboard, previous, None)
-            raise
-        return previous, clipboard.GetClipboardSequenceNumber()
+        except Exception as exc:
+            rollback_stamp = clipboard.GetClipboardSequenceNumber()
+            stage_error = exc
+        else:
+            return previous, previous_markers, clipboard.GetClipboardSequenceNumber()
+    if stage_error is not None:
+        _restore(clipboard, owner, previous, previous_markers, rollback_stamp)
+        raise stage_error
 
 
-def _restore(clipboard, owner, previous, stamp):
+def _restore(clipboard, owner, previous, previous_markers, stamp):
     # A user copy made while the target processed Ctrl+V always wins.
+    # Distinguish our own interrupted restore write from an external user copy.
+    expected = stamp
     for _ in range(10):
         try:
-            with _clipboard(clipboard, owner):
-                if clipboard.GetClipboardSequenceNumber() == stamp:
-                    _write_text(clipboard, previous, None)
-                return
+            with _clipboard(clipboard, owner, retries=1):
+                if clipboard.GetClipboardSequenceNumber() != expected:
+                    return
+                try:
+                    _write_text(clipboard, previous, None, previous_markers)
+                    return
+                except Exception:
+                    expected = clipboard.GetClipboardSequenceNumber()
+                    raise
         except Exception:
             time.sleep(0.02)
     raise OSError("未能还原剪贴板，请核对已输入的文字")
@@ -110,14 +148,14 @@ def paste_text(text, hwnd, still_current, fallback):
             if not still_current():
                 raise OSError("输入位置已变化")
             return fallback(text, hwnd)
-        previous, stamp = staged
+        previous, previous_markers, stamp = staged
         try:
             if not still_current() or clipboard.GetClipboardSequenceNumber() != stamp:
                 raise OSError("输入位置或剪贴板已变化")
             _paste_shortcut(hwnd)
-            time.sleep(0.15)
+            time.sleep(0.25)
         finally:
-            _restore(clipboard, owner, previous, stamp)
+            _restore(clipboard, owner, previous, previous_markers, stamp)
     except Exception as error:
         raise OSError("粘贴未能确认，请核对输入框") from error
     finally:

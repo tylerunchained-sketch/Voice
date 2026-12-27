@@ -10,6 +10,7 @@ import numpy as np
 import sounddevice as sd
 
 from .asr_chunks import CHUNK_SAMPLES, RATE, build_context_hint, format_segments, pick_chunk_end_samples
+from .asr_skill import protocol_for as asr_protocol_for
 from .audio import convert, device_id, floats, pcm16, read_wav
 
 
@@ -102,7 +103,7 @@ class Microphone:
 
         def open_device(rate, channels):
             return sd.RawInputStream(samplerate=rate, channels=channels, device=device,
-                                     dtype="int16", blocksize=round(rate * 0.032), latency="low",
+                                     dtype="int16", blocksize=round(rate * 0.032),
                                      callback=callback, finished_callback=finished)
 
         try:
@@ -145,6 +146,10 @@ class Microphone:
         self._drain()
         if self._converter:
             self.feed(self._converter.push(final=True))
+        if self.stream is not None:
+            with suppress(sd.PortAudioError):
+                self.stream.close()
+            self.stream = None
         self.ended = True
         self.packets.put_nowait(error)
 
@@ -171,17 +176,19 @@ async def recognize(bank, engine, frames, progress):
     """Decode completed chunks once. Wait for the actual end before publishing a final result."""
     pending = bytearray()
     segments = []
+    proto = asr_protocol_for(engine)
+    chunk_samples = proto.chunk_samples()
 
     async def decode(samples):
         pcm = bytes(pending[:samples * 2])
         del pending[:samples * 2]
-        segments.extend(await bank.decode(engine, pcm, build_context_hint(segments)))
+        segments.extend(await bank.decode(engine, pcm, build_context_hint(segments, protocol=proto)))
 
     try:
         async for pcm in frames:
             pending.extend(pcm)
-            while len(pending) > CHUNK_SAMPLES * 2:
-                end = pick_chunk_end_samples(pending, sample_width=2)
+            while len(pending) > chunk_samples * 2:
+                end = pick_chunk_end_samples(pending, sample_width=2, max_samples=chunk_samples)
                 await decode(end)
                 progress(format_segments(segments, include_cues=False))
         if pending:

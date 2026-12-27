@@ -115,7 +115,8 @@ class LocalOutput:
         self.emit("notice", text=message)
 
     async def read(self, text, speech):
-        pieces, muted = await asyncio.to_thread(plan_chat_pieces, text)
+        protocol = getattr(speech, "protocol", None)
+        pieces, muted = await asyncio.to_thread(plan_chat_pieces, text, protocol=protocol)
         if muted:
             return "已按朗读脚本静音"
         if not pieces:

@@ -194,3 +194,221 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual([call[0] for call in self.panel.service.method_calls], ["stop", "dictate"])
         self.ui.gesture("toggle")
         self.panel.service.end_dictation.assert_called_once()
+
+    def test_overlapping_second_recording_never_hides_previous_transcript_or_notice(self):
+        from PySide6.QtCore import Qt
+
+        updates, notices = [], []
+        self.ui.update.connect(lambda text, note, retry: updates.append((text, note, retry)))
+        self.ui.notice.connect(notices.append)
+
+        # First long recording stops while ASR is still decoding; focus moves away before delivery.
+        self.ui.gesture("toggle")
+        first = self.ui.recording
+        self.ui.gesture("toggle")
+        self.assertFalse(self.ui.indicator.isVisible())
+        self.assertTrue(self.ui.processing.isVisible())
+        self.assertTrue(self.ui.processing.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.assertTrue(self.ui.processing.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        self.assertTrue(self.ui.processing.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+
+        # User starts a second short recording ("测试测试") before first finishes decoding.
+        self.ui.gesture("toggle")
+        second = self.ui.recording
+        self.assertFalse(self.ui.processing.isVisible())
+        self.assertTrue(self.ui.indicator.isVisible())
+
+        # First finishes decoding while second is active; focus changed so first is held.
+        other = ForegroundWindow(99, 99, "Voice.exe", "Voice", editor_id=(9,))
+        with patch("voice.dictation_ui.read_foreground_window", return_value=other):
+            self.ui.handle(dict(event="transcript", id=first.key, text="第一段很长的转录内容"))
+            self.wait_for(lambda: first.key not in self.ui.sessions)
+
+        self.assertTrue(any(text == "第一段很长的转录内容" for text, _, _ in updates))
+        self.assertTrue(any("历史" in msg for msg in notices))
+        self.assertEqual(self.panel.remember.call_args_list[0].args[0], "第一段很长的转录内容")
+
+        # Second finishes and delivers; its status note reminds the user that first is preserved in History.
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="transcript", id=second.key, text="测试测试"))
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertFalse(self.ui.processing.isVisible())
+        self.assertEqual(updates[-1][0], "测试测试")
+        self.assertIn("历史", updates[-1][1])
+        self.assertEqual([call.args[0] for call in self.panel.remember.call_args_list],
+                         ["第一段很长的转录内容", "测试测试"])
+
+    def test_overlapping_previous_error_without_text_still_notifies(self):
+        notices = []
+        self.ui.notice.connect(notices.append)
+        self.ui.gesture("toggle")
+        first = self.ui.recording
+        self.ui.gesture("toggle")
+        self.ui.gesture("toggle")
+        second = self.ui.recording
+        self.ui.handle(dict(event="error", id=first.key, text="Qwen3-Omni-30B 转录失败，请重试。"))
+        self.assertTrue(any("Qwen3-Omni-30B" in msg for msg in notices))
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="transcript", id=second.key, text="测试测试"))
+        self.wait_for(lambda: not self.ui.sessions)
+
+    def test_dictation_log_records_diagnostics_without_transcript_text(self):
+        import json
+
+        secret = "绝密私人转录正文不应落盘"
+        err_secret = "Bearer_SECRET_TOKEN_12345"
+        other = ForegroundWindow(99, 99, "Voice.exe", "Voice", editor_id=(9,))
+        with patch("voice.dictation_ui.read_foreground_window", return_value=other):
+            self.record(secret)
+            self.wait_for(lambda: not self.ui.sessions)
+        self.ui.gesture("toggle")
+        failed = self.ui.recording
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="error", id=failed.key, text=f"异常包含 {err_secret}"))
+        self.assertIsNotNone(self.ui.log.path)
+        self.assertTrue(self.ui.log.path.is_file())
+        raw = self.ui.log.path.read_text(encoding="utf-8")
+        self.assertNotIn(secret, raw)
+        self.assertNotIn(err_secret, raw)
+        records = [json.loads(line) for line in raw.splitlines()]
+        events = [entry["event"] for entry in records]
+        for expected in ("gesture_start", "release", "transcript", "deliver_result", "finish", "runtime_terminal"):
+            self.assertIn(expected, events)
+        deliver = next(entry for entry in records if entry["event"] == "deliver_result")
+        self.assertEqual(deliver["status"], "held")
+        self.assertEqual(deliver["focus_fail"], "dispatch_mismatch")
+        self.assertEqual(deliver["text_len"], len(secret))
+        self.assertEqual(deliver["start_proc"], "t3")
+        self.assertEqual(deliver["current_proc"], "other")
+        self.assertNotIn("Voice.exe", raw)
+        self.assertNotIn("T3 Code.exe", raw)
+
+    def test_rotated_diagnostics_do_not_retain_custom_names_or_exception_objects(self):
+        import json
+        log = self.ui.log
+        with patch("voice.dictation_log.MAX_BYTES", 1):
+            for index in range(3):
+                log.record("gesture_start", pending=index, asr="private-plugin", start_proc="private-app.exe",
+                           reason=ValueError("private-message"), transcript="private-text")
+        for path, index in ((log.path, 2), (log.path.with_suffix(".log.1"), 1)):
+            raw = path.read_text(encoding="utf-8")
+            self.assertNotIn("private", raw)
+            entry = json.loads(raw)
+            self.assertEqual(entry["pending"], index)
+            self.assertEqual(entry["asr"], "plugin")
+            self.assertEqual(entry["start_proc"], "other")
+        self.assertEqual(len(list(log.path.parent.iterdir())), 2)
+
+    def test_retrying_previous_session_does_not_steal_latest_from_new_recording(self):
+        updates, notices = [], []
+        self.ui.update.connect(lambda text, note, retry: updates.append((text, note, retry)))
+        self.ui.notice.connect(notices.append)
+        self.client.send.side_effect = [BeforeSend("offline"), "started", "queued"]
+
+        # Session A fails with retryable BeforeSend.
+        first = self.record("第一条失败内容")
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertIs(self.ui._retry_item, first)
+
+        # User starts Session B, then clicks Retry on A while B is still recording.
+        self.ui.gesture("toggle")
+        second = self.ui.recording
+        self.ui.retry()
+        self.assertIs(self.ui.latest, second)
+        self.wait_for(lambda: first.key not in self.ui.sessions)
+        self.assertIs(self.ui.latest, second)
+
+        # Session B finishes and must still own "最近转录".
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="transcript", id=second.key, text="第二条新录音"))
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertEqual(updates[-1][0], "第二条新录音")
+        self.assertIn("已排队发往 T3", updates[-1][1])
+
+        # Also verify retrying A while B finishes first never overwrites B's display.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.client.send.side_effect = [BeforeSend("offline"), lambda *_: (gate.wait(2), "started")[1]]
+        third = self.record("第三条重试")
+        self.wait_for(lambda: not self.ui.sessions)
+        self.ui.gesture("toggle")
+        fourth = self.ui.recording
+        self.ui.retry()
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="transcript", id=fourth.key, text="第四条丢帧", incomplete=True))
+        self.assertEqual(updates[-1][0], "第四条丢帧")
+        gate.set()
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertEqual(updates[-1][0], "第四条丢帧")
+        self.assertTrue(any("上一条重试结果" in msg for msg in notices))
+
+    def test_cached_partial_preserved_when_worker_error_omits_partial(self):
+        self.ui.gesture("toggle")
+        item = self.ui.recording
+        self.ui.handle(dict(event="partial", id=item.key, text="已解码的前两段"))
+        self.ui.handle(dict(event="error", id=item.key, text="录音进程已退出，请检查设备和识别引擎。"))
+        self.assertEqual(self.panel.remember.call_args.args[0], "已解码的前两段")
+
+    def test_late_held_notice_does_not_leak_to_unrelated_future_recording(self):
+        updates = []
+        self.ui.update.connect(lambda text, note, retry: updates.append((text, note, retry)))
+        self.ui.gesture("toggle")
+        first = self.ui.recording
+        self.ui.gesture("toggle")
+        self.ui.gesture("toggle")
+        second = self.ui.recording
+        self.ui.gesture("toggle")
+        # Second completes via incomplete (sync) before first finishes decoding.
+        self.ui.handle(dict(event="transcript", id=second.key, text="第二条", incomplete=True))
+        other = ForegroundWindow(99, 99, "Voice.exe", "Voice", editor_id=(9,))
+        with patch("voice.dictation_ui.read_foreground_window", return_value=other):
+            self.ui.handle(dict(event="transcript", id=first.key, text="迟到的第一条"))
+            self.wait_for(lambda: not self.ui.sessions)
+        # Third unrelated recording must NOT inherit a stale unseen-held reminder.
+        self.record("第三条无关录音")
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertEqual(updates[-1][0], "第三条无关录音")
+        self.assertNotIn("历史", updates[-1][1])
+
+    def test_retry_does_not_overwrite_new_session_partial_and_clears_superseded_held(self):
+        updates, notices = [], []
+        self.ui.update.connect(lambda text, note, retry: updates.append((text, note, retry)))
+        self.ui.notice.connect(notices.append)
+        self.panel.update_recent = Mock()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.client.send.side_effect = [
+            BeforeSend("offline"),
+            lambda *_: (gate.wait(2), "started")[1],
+            "queued",
+        ]
+
+        # A fails while B is already started -> A marks B.superseded_held.
+        self.ui.gesture("toggle")
+        first = self.ui.recording
+        self.ui.gesture("toggle")
+        self.ui.gesture("toggle")
+        second = self.ui.recording
+        self.ui.handle(dict(event="transcript", id=first.key, text="第一条重发"))
+        self.wait_for(lambda: first.key not in self.ui.sessions)
+        self.assertIn(first.key, second.superseded_held)
+
+        # User clicks Retry on A, then B emits partial text before A's retry returns.
+        self.ui.retry()
+        self.ui.handle(dict(event="partial", id=second.key, text="第二条前段"))
+        self.assertEqual(updates[-1][0], "第二条前段")
+        gate.set()
+        self.wait_for(lambda: first.key not in self.ui.sessions)
+
+        # A's retry must NOT overwrite B's partial display, must clear superseded_held, and update history.
+        self.assertEqual(updates[-1][0], "第二条前段")
+        self.assertNotIn(first.key, second.superseded_held)
+        self.panel.update_recent.assert_called_once_with(first.key, "已发往 T3")
+        self.assertTrue(any("上一条重试结果" in msg for msg in notices))
+
+        # When B finishes, it must NOT falsely warn that A was left undelivered in history.
+        self.ui.gesture("toggle")
+        self.ui.handle(dict(event="transcript", id=second.key, text="第二条全文"))
+        self.wait_for(lambda: not self.ui.sessions)
+        self.assertEqual(updates[-1][0], "第二条全文")
+        self.assertNotIn("历史", updates[-1][1])

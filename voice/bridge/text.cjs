@@ -170,16 +170,33 @@ class TextQueue {
     this.panels.clear();
   }
 
-  cancel(gen) {
+  cancel(gen, completed = false) {
     this.retired = Math.max(this.retired, generation(gen));
-    for (const id of this.drafts.keys()) {
-      if (id <= this.retired) this.drafts.delete(id);
+    for (const [id, draft] of this.drafts) {
+      if (id <= this.retired) {
+        this.drafts.delete(id);
+        this.endProgress(draft, completed && id === gen);
+      }
     }
+  }
+
+  endProgress(draft, completed = false) {
+    // A REST send already underway can finish after cancellation. Serialize
+    // cleanup behind it and never edit a completed answer.
+    if (!draft.hadProgress) return;
+    this.enqueue(async () => {
+      if (draft.progress && draft.message) {
+        await draft.message.edit(payload(completed ? "本次处理已结束。" : "本次回复已中断。"));
+      }
+    }, undefined, () => {}); // Best effort only; the user may already have deleted the draft.
   }
 
   interrupt(playing) {
     if (playing != null) this.retired = Math.max(this.retired, playing);
-    for (const gen of this.drafts.keys()) this.retired = Math.max(this.retired, gen);
+    for (const [gen, draft] of this.drafts) {
+      this.retired = Math.max(this.retired, gen);
+      this.endProgress(draft);
+    }
     this.drafts.clear();
   }
 
@@ -210,6 +227,7 @@ class TextQueue {
       }
       if (draft.channel !== channel) throw new Error("Unexpected channel change");
       if (draft.latest?.final) return;
+      if (event.progress && !event.final) draft.hadProgress = true;
       draft.latest = event;
     }
     const current = () => !this.closed && (!draft ||
@@ -222,7 +240,9 @@ class TextQueue {
       }
     }, event.id, (message, id) => {
       // Never report a cancelled edit as a failure of a newer generation.
-      if (!draft || this.drafts.get(event.gen) === draft) this.fail(message, id, !draft || !!witness);
+      if (draft && this.drafts.get(event.gen) !== draft) return;
+      if (draft?.hadProgress && event.final) this.cancel(event.gen);
+      this.fail(message, id, !draft || !!witness || !!draft.hadProgress);
     });
   }
 
@@ -246,10 +266,14 @@ class TextQueue {
         const first = chunks.shift();
         if (!draft.message) draft.message = await channel.send(payload(first));
         else if (draft.content !== first) {
+          // A failed REST response doesn't prove the server missed the
+          // final edit. Never overwrite a possibly delivered answer.
+          if (event.final) draft.progress = false;
           const edited = await draft.message.edit(payload(first));
           if (witness && edited?.id !== draft.message.id) throw new Error("Unexpected edit");
           if (edited) draft.message = edited;
         }
+        draft.progress = !!event.progress && !event.final;
         record(draft.message, first);
         draft.content = first;
         if (!event.final) chunks.length = 0;
@@ -292,9 +316,16 @@ class TextQueue {
     if (event.id && page == null) this.emit({ type: "sent", id: event.id });
   }
 
-  async interact(interaction, dispatch) {
+  async interact(interaction, dispatch, voiceOnly = false) {
     const view = this.panels.get(interaction.channelId);
     let command = view?.message.id === interaction.message.id && view?.actions.get(interaction.customId);
+    // Apply voice intent in gateway order, even during replay. A late or
+    // expired REST acknowledgement must never change a later decision.
+    if (command === "!leave" || command === "!join") {
+      dispatch(command);
+      return interaction.deferUpdate();
+    }
+    if (voiceOnly) return;
     if (Array.isArray(command)) {
       const index = interaction.values?.[0];
       command = /^(0|[1-9][0-9]?)$/.test(index) ? command[Number(index)] : null;

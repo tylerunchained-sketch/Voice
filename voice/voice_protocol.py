@@ -5,20 +5,20 @@ import re
 from copy import copy
 from dataclasses import dataclass, replace
 
-from .models import CHAT_DELIVERY, CHAT_TONES, SpeechPiece
-
-
-_CUE = re.compile(
-    r"\[(?:笑|叹气|咳嗽|清嗓子)\]|\((?:laugh|chuckle|giggle|sigh|cough|clears throat|whispering|gasp)[^)]*\)",
-    re.IGNORECASE,
+from .breeze_protocol import (
+    BREEZE_CHINESE_REACTIONS as CHINESE_REACTIONS,
+    BREEZE_COMPACT_PROMPT as CONTINUOUS_DELIVERY_CONTEXT,
+    BREEZE_PROTOCOL,
+    breeze_delivery_label as delivery_label,
 )
-_CUE_NAMES = ("laugh", "chuckle", "giggle", "sigh", "cough", "clears throat", "whispering", "gasp")
+from .models import SpeechPiece
+from .tts_skill import CueReaction, PLAIN_PROTOCOL, TTSProtocol
+
+
 _MUTE = re.compile(r"speak\s*:\s*mute", re.I)
 _SCRIPT = re.compile(r"speak(?:\s*:\s*|\s*\r?\n)(.+)", re.I | re.S)
 _SCRIPT_DIRECTION = re.compile(r"\s*direction\s*:", re.I)
-_CUE_DIRECTIVE = re.compile(r"cue\s*:\s*(.+)", re.I | re.S)
-_INFLECTION = r"[\u3400-\u9fff，、]{1,36}"
-_TONE = re.compile(rf"tone\s*:\s*([^\s|]+)(?:\s+([12]))?(?:\s*\|\s*({_INFLECTION}))?")
+_NEXT_CUE = re.compile(r"[ \t]*<!--\s*cue\s*:", re.I)
 _V2_SETTINGS_DIRECTIVE = re.compile(r"v2-settings\s*:\s*(\{[\s\S]*\})", re.I)
 _V2_REMINDER_DIRECTIVE = re.compile(r"\s*v2-reminder(?=\s|:|$)\s*", re.I)
 _REMINDER_COMMENT_TOKENS = re.compile(r'\\[\s\S]|"|-->')
@@ -47,40 +47,12 @@ _EMPTY_BRACKETS = re.compile(r"[（(【\[][\s，,、]*[）)】\]]")
 _CODE_CHARS = re.compile(r"[_./\\:=<>()\[\]{}@#$%^&*|;,\"'~+\-]")
 _MARKUP_LIMIT = 4096
 _REMINDER_MARKUP_LIMIT = 8192  # 500 characters can occupy 6000 JSON-escaped bytes.
-CONTINUOUS_DELIVERY_CONTEXT = (
-    "[本轮以此 Voice 流式协议为准：默认自然聊天，靠措辞和标点表达起伏。明显转折时可在整句前偶尔加 "
-    f"<!-- tone: 低落 -->（一句）或 <!-- tone: 低落 2 -->（连续两句），可选{'、'.join(CHAT_TONES)}，"
-    "随后自动回到聊天语气。也可写 <!-- tone: 自然 2 | 前半句故作认真，后半句才露出笑意 -->，"
-    "竖线后只描述这段怎么说（最多36个汉字或中文逗号、顿号），保持原声线。"
-    "含笑说话或略感无奈用语气表达。想真的发出声音，在发生处写隐形注释："
-    "友善地笑用 <!-- cue: [笑] -->，带点玩味、轻微揶揄才用 <!-- cue: [调侃笑] -->，"
-    "快速叹一声用 <!-- cue: [叹气] -->，吸气后长叹用 <!-- cue: [长叹] -->。"
-    "两句短话之间有这些声音时，提前在第一句前写 <!-- tone: 自然 2 --> 让两句连读。"
-    "朗读原文时保持原文。合成听感以用户反馈为准。]"
-)
 
 
 @dataclass(frozen=True, slots=True)
 class ParsedDelta:
     visible: str
     pieces: tuple[SpeechPiece, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _Reaction:
-    tag: str
-    compact: bool
-    seed: int | None = None
-
-
-# Voice-only names. Breeze receives the two tested Chinese tags, never the aliases.
-CHINESE_REACTIONS = {
-    "[笑]": _Reaction("[笑]", compact=True),
-    "[调侃笑]": _Reaction("[笑]", compact=True, seed=43),
-    "[叹气]": _Reaction("[叹气]", compact=False),
-    "[短叹]": _Reaction("[叹气]", compact=False),
-    "[长叹]": _Reaction("[叹气]", compact=True, seed=43),
-}
 
 
 def is_model_allowed_for_provider(provider: str, model: str | None) -> bool:
@@ -112,66 +84,49 @@ def _readable_code(literal: str) -> bool:
     )
 
 
-def contains_vocal_cue(text: str) -> bool:
-    return _CUE.search(text) is not None
+def contains_vocal_cue(text: str, *, protocol: TTSProtocol | None = None) -> bool:
+    return (protocol or BREEZE_PROTOCOL).contains_vocal_cue(text)
 
 
-def cue_directive(tag: str) -> str | None:
-    match = _CUE_DIRECTIVE.fullmatch(tag)
-    if match:
-        name = match[1].strip()
-        if name in CHINESE_REACTIONS or _CUE.fullmatch(name):
-            return name
-    return None
+def cue_directive(tag: str, *, protocol: TTSProtocol | None = None) -> str | None:
+    return (protocol or BREEZE_PROTOCOL).cue_directive(tag)
 
 
-def delivery_label(direction: str | None) -> str | None:
-    """Recognize only the same bounded additions accepted by the speech parser."""
-    if direction == CHAT_DELIVERY:
-        return "default"
-    for name, base in CHAT_TONES.items():
-        if direction == base:
-            return name
-    for name, base in CHAT_TONES.items():
-        if direction and direction.startswith(base) and re.fullmatch(_INFLECTION + "。", direction[len(base):]):
-            return name + "+细节"
-    return None
-
-
-def starts_with_vocal_event(text: str) -> bool:
+def starts_with_vocal_event(text: str, *, protocol: TTSProtocol | None = None) -> bool:
     """Whispering changes delivery; sighs, laughs and similar sounds occupy their own time."""
-    cue = _CUE.match(text.lstrip(" \t\r\n“‘「『\"'"))
-    return bool(cue and not cue[0].lower().startswith("(whispering"))
+    return (protocol or BREEZE_PROTOCOL).starts_with_vocal_event(text)
 
 
-def plan_chat_pieces(text: str) -> tuple[list[SpeechPiece], bool]:
+def plan_chat_pieces(text: str, *, protocol: TTSProtocol | None = None) -> tuple[list[SpeechPiece], bool]:
     """Desktop adds replacement scripts and late mute to the streaming parser."""
-    parser = VoiceProtocolParser(desktop=True)
+    parser = VoiceProtocolParser(desktop=True, protocol=protocol)
     pieces = (*parser.feed(text).pieces, *parser.finish().pieces)
     if parser.scripts and not parser.muted:
         script = "\n\n".join(parser.scripts)
-        parser = VoiceProtocolParser()
+        parser = VoiceProtocolParser(protocol=protocol)
         pieces = (*parser.feed(script).pieces, *parser.finish().pieces)
     return ([], True) if parser.muted else (list(pieces), False)
 
 
-def plan_chat_speech(text: str) -> tuple[list[str], bool]:
-    pieces, muted = plan_chat_pieces(text)
+def plan_chat_speech(text: str, *, protocol: TTSProtocol | None = None) -> tuple[list[str], bool]:
+    pieces, muted = plan_chat_pieces(text, protocol=protocol)
     return [piece.text for piece in pieces], muted
 
 
 class VoiceProtocolParser:
     """Consume arbitrary deltas, holding only structures that need lookahead."""
 
-    def __init__(self, *, desktop: bool = False) -> None:
+    def __init__(self, *, desktop: bool = False, protocol: TTSProtocol | None = None) -> None:
+        self._protocol = protocol if protocol is not None else PLAIN_PROTOCOL
         self.scripts: list[str] | None = [] if desktop else None
         self._weight = 0
+        self._stream_target = 0
         self.muted = False
         self.settings_patch: dict[str, str] = {}
         self.reminder_ops: list[dict] = []
         self._started = False
         self._first = True
-        self._direction = CHAT_DELIVERY
+        self._direction = self._protocol.default_direction
         self._tone_left = 0
         self._last_had_tone = False
         self._before_cue: SpeechPiece | None = None
@@ -190,11 +145,22 @@ class VoiceProtocolParser:
         self._finished = False
         self._discard_comment = False
 
-    def feed(self, delta: str, *, flush_opening: bool = False) -> ParsedDelta:
+    def feed(self, delta: str, *, flush_opening: bool = False, stream_target: int = 0,
+             reviewed: bool = False, clause_end: str = "") -> ParsedDelta:
         if self._finished:
             raise RuntimeError("Voice Protocol stream is already finished")
+        self._stream_target = stream_target
         self._pending += delta
-        parsed = self._parse(final=False)
+        # Companion can defer a display comma while already knowing the word
+        # is complete. Keep normal address lookahead for arbitrary deltas.
+        boundary = reviewed and clause_end in ("，", "；", ",", ";")
+        parsed = self._parse(final=False, reviewed=reviewed, clause_boundary=boundary)
+        if stream_target and not self._pending and not self._tone_left:
+            pieces = list(parsed.pieces)
+            self._release_stop(pieces)
+            if clause_end and self._weight + 1 >= stream_target:
+                self._say(clause_end, pieces, " ")
+            return ParsedDelta(parsed.visible, tuple(pieces))
         if (flush_opening and not self._tone_left and not self._pending and not parsed.pieces and parsed.visible
                 and parsed.visible.rstrip(" *_~`").endswith(("。", "！", "？", "!", "?", "."))):
             pieces = []
@@ -203,14 +169,14 @@ class VoiceProtocolParser:
             return ParsedDelta(parsed.visible, tuple(pieces))
         return parsed
 
-    def pending_pieces(self) -> tuple[SpeechPiece, ...]:
+    def pending_pieces(self, tail: str = "") -> tuple[SpeechPiece, ...]:
         """Snapshot the unsent speech without committing an incomplete parser token."""
         snapshot = copy(self)
         if self.scripts is not None:
             snapshot.scripts = self.scripts.copy()
         snapshot.settings_patch = dict(self.settings_patch)
         snapshot.reminder_ops = list(self.reminder_ops)
-        return snapshot.finish().pieces
+        return (snapshot.feed(tail).pieces if tail else ()) + snapshot.finish().pieces
 
     def take_reminder_ops(self) -> list[dict]:
         ops, self.reminder_ops = self.reminder_ops, []
@@ -226,7 +192,7 @@ class VoiceProtocolParser:
         if self._before_cue is not None:
             piece = self._before_cue
             self._before_cue = None
-            if following == "[叹气]":
+            if self._protocol.before_sigh_ellipsis and following == "[叹气]":
                 # Give Breeze room to finish the last syllable before the breath.
                 piece = replace(piece, text=piece.text[:-1] + "……")
             pieces.append(piece)
@@ -234,18 +200,17 @@ class VoiceProtocolParser:
     def _emit(self, pieces: list[SpeechPiece], *, check_cue: bool = False) -> None:
         text = _EMPTY_BRACKETS.sub("", " ".join(self._speech.split()))
         text = re.sub(r" +([，。！？、；：])", r"\1", text).strip()
-        if text and (any(c.isalnum() for c in text) or contains_vocal_cue(text)):
-            # The space after a leading Chinese sigh can make Breeze render a detached sound.
-            text = re.sub(r"^\[叹气\] +(?=[\u3400-\u9fff])", "[叹气]", text)
+        if text and (any(c.isalnum() for c in text) or self._protocol.contains_vocal_cue(text)):
+            text = self._protocol.normalize_emitted_text(text)
             piece = SpeechPiece(text, core_point=self._core > 0, direction=self._direction,
                                 cue_seed=self._cue_seed, pace_long_sigh=self._pace_long_sigh)
-            if check_cue and text.endswith("。"):
+            if check_cue and self._protocol.before_sigh_ellipsis and text.endswith("。"):
                 self._before_cue = piece
             else:
                 pieces.append(piece)
-            self._last_had_tone = self._direction != CHAT_DELIVERY
+            self._last_had_tone = self._direction != self._protocol.default_direction
             self._first = False
-            self._direction = CHAT_DELIVERY
+            self._direction = self._protocol.default_direction
             self._tone_left = 0
         self._speech = ""
         self._weight = 0
@@ -259,7 +224,7 @@ class VoiceProtocolParser:
         self._speech = trimmed
 
     def _say(self, token: str, pieces: list[SpeechPiece], following: str = "", *,
-             reaction: _Reaction | None = None) -> None:
+             reaction: CueReaction | None = None, before_cue: bool = False) -> None:
         if not token or self.muted or self._nospeak or self._technical_line:
             return
         if self._before_cue is not None and not token.isspace():
@@ -272,13 +237,15 @@ class VoiceProtocolParser:
                 return
             self._emit(pieces)
             return
-        if not self._speech and (token.isspace() or token in _STRONG + _CLAUSE + ".…"):
+        if (not self._speech and (token.isspace() or token in _STRONG + _CLAUSE + ".…")
+                and not (self._stream_target and token == "…")):
             return
         # Markdown labels and inline words can arrive as entire tokens. Apply the
         # same hard bound as prose, keeping normal vocal cues intact.
+        max_weight = self._protocol.max_piece_weight
         cost = len(token) + 2 * len(_CJK.findall(token))
-        if len(token) > 1 and self._weight + cost > 600:
-            if cost <= 600:
+        if len(token) > 1 and self._weight + cost > max_weight:
+            if cost <= max_weight:
                 self._emit(pieces)
             else:
                 for i, char in enumerate(token):
@@ -289,23 +256,22 @@ class VoiceProtocolParser:
                 self._trim_speech_space()
             self._tight_cue = False
         if reaction:
-            # Preserve the contrast between a spaced short sigh and a close
-            # laugh/long sigh. Apply only to hidden cues inside one speech piece.
+            # Engine-specific cue pacing (e.g. Breeze short/long sigh contrast).
             if reaction.compact and self._speech.rstrip().endswith(("。", "！", "？")):
                 self._trim_speech_space()
                 self._tight_cue = True
-                # Without word timings an earlier pause or event could be mistaken
-                # for the lead-in. Leave ambiguous pieces and literal tags alone.
-                if reaction is CHINESE_REACTIONS["[长叹]"]:
+                if reaction.pace_long_sigh:
                     prefix = self._speech[:-1]
-                    self._pace_long_sigh = bool(_CJK.search(prefix) and not contains_vocal_cue(prefix)
-                                                and not re.search(r"[。！？!?；;，,：:、…—.]", prefix))
+                    self._pace_long_sigh = bool(
+                        _CJK.search(prefix) and not self._protocol.contains_vocal_cue(prefix)
+                        and not re.search(r"[。！？!?；;，,：:、…—.]", prefix)
+                    )
             if reaction.seed is not None:
                 self._cue_seed = reaction.seed
         self._speech += token
         self._weight += cost
         self._started |= any(c.isalnum() for c in token)
-        if self._weight >= 600:
+        if self._weight >= max_weight:
             self._emit(pieces)
             return
         if len(token) != 1:
@@ -316,10 +282,25 @@ class VoiceProtocolParser:
         )
         if self._tone_left:
             # Keep a two-sentence aside together, still respecting the hard limit above.
-            if (token in "。！？!?" or period) and self._previous not in "。！？!?.":
+            if self._stream_target and token in "。！？!?" and following and following in "。！？!?”’」』":
+                return
+            closed = self._stream_target and token in "”’」』" and self._previous in "。！？!?."
+            if closed or ((token in "。！？!?" or period)
+                          and (self._stream_target or self._previous not in "。！？!?.")):
                 self._tone_left -= 1
                 if not self._tone_left:
                     self._emit(pieces)
+            return
+        if self._stream_target:
+            # Keep quoted punctuation, ellipses and paired reactions together.
+            closed = token in "”’」』" and self._previous in "。！？!?."
+            terminal = token in _STRONG or period or closed
+            clause = token in "，；" or token in ",;" and following.isspace()
+            if terminal and (before_cue or following and following[0] in "。！？!?.…”’」』"):
+                return
+            if (terminal and self._weight >= self._stream_target // 3
+                    or clause and self._weight >= self._stream_target):
+                self._emit(pieces, check_cue=token == "。")
             return
         target = 210 if self._first else 420
         if ((self._weight >= target and (token in _STRONG or period))
@@ -329,8 +310,9 @@ class VoiceProtocolParser:
             self._emit(pieces, check_cue=token == "。")
 
     def _comment(self, body: str, pieces: list[SpeechPiece]) -> None:
-        tag = body.strip().lower()
-        if self._before_cue is not None and not (_TONE.fullmatch(tag) or _CUE_DIRECTIVE.fullmatch(tag)):
+        raw_body = body.strip()
+        tag = raw_body.lower()
+        if self._before_cue is not None and not self._protocol.accepts_comment(raw_body):
             self._release_stop(pieces)
         if self._reminder_comment(body):
             return
@@ -345,7 +327,7 @@ class VoiceProtocolParser:
         elif tag == "/core" and self._core:
             self._emit(pieces)
             self._core -= 1
-        elif (tone := _TONE.fullmatch(tag)) and tone[1] in CHAT_TONES:
+        elif (resolved := self._protocol.resolve_tone(raw_body)) is not None:
             # Keep the base voice and scope any inflection to this aside.
             if self._nospeak or self._technical_line or self.muted or self._tone_left:
                 return
@@ -354,15 +336,12 @@ class VoiceProtocolParser:
                 return
             if preceding:
                 self._emit(pieces)
-            if not self._last_had_tone:
-                self._direction = CHAT_TONES[tone[1]]
-                if tone[3]:
-                    self._direction += tone[3] + "。"
-                self._tone_left = int(tone[2] or 1)
-        elif cue := cue_directive(body.strip()):
+            if self._protocol.allow_consecutive_tones or not self._last_had_tone:
+                self._direction, self._tone_left = resolved
+        elif cue := self._protocol.cue_directive(raw_body):
             if self._speech and not self._speech[-1].isspace():
                 self._say(" ", pieces)
-            reaction = CHINESE_REACTIONS.get(cue)
+            reaction = self._protocol.reaction_for(cue)
             self._say(reaction.tag if reaction else cue, pieces, reaction=reaction)
             self._say(" ", pieces)
         elif (settings_match := _V2_SETTINGS_DIRECTIVE.fullmatch(body.strip())) is not None:
@@ -415,7 +394,7 @@ class VoiceProtocolParser:
         # comment boundary at EOF or when the parser's lookahead limit is reached.
         return first_end if final or len(data) > limit else -1
 
-    def _parse(self, *, final: bool) -> ParsedDelta:
+    def _parse(self, *, final: bool, reviewed: bool = False, clause_boundary: bool = False) -> ParsedDelta:
         visible: list[str] = []
         pieces: list[SpeechPiece] = []
         data = self._pending
@@ -509,7 +488,10 @@ class VoiceProtocolParser:
                         token = data[i:end]
                         visible.append(token)
                         literal = token[run:-run].strip()
-                        self._say(literal if _CUE.fullmatch(literal) or _readable_code(literal) else " ", pieces)
+                        self._say(
+                            literal if self._protocol.fullmatch_inline_cue(literal) or _readable_code(literal) else " ",
+                            pieces,
+                        )
                         self._previous = "\x60"
                         self._line_start = False
                         i = end
@@ -543,7 +525,7 @@ class VoiceProtocolParser:
                             continue
                     atom = _ASCII_ATOM.match(remaining)
                     if atom:
-                        if atom.end() == len(remaining) and not final and atom.end() <= _MARKUP_LIMIT:
+                        if atom.end() == len(remaining) and not (final or clause_boundary) and atom.end() <= _MARKUP_LIMIT:
                             break
                         relative = atom[0].rstrip(".")
                         if "\\" in relative or relative.count("/") >= 2 or (
@@ -555,17 +537,32 @@ class VoiceProtocolParser:
                             self._line_start = False
                             i += len(relative)
                             continue
-                    if not final and len(remaining) <= _MAX_ADDRESS_PREFIX and (
+                    if not (final or clause_boundary) and len(remaining) <= _MAX_ADDRESS_PREFIX and (
                         any(prefix.startswith(remaining.lower()) for prefix in _ADDRESS_PREFIXES)
                         or re.fullmatch(r"[A-Za-z]:?|/", remaining)
                     ):
                         break
-                if c == "." and len(remaining) == 1 and not final:
+                # A raw delta can split a punctuation run, closing quote, or following cue comment.
+                # Companion already inspected the following character.
+                if not final and self._stream_target and c in "。！？!?" and (
+                    self._protocol.cues or self._protocol.cue_pattern
+                ):
+                    tail = data[i + 1:].lstrip(" \t")
+                    if len(remaining) <= _MARKUP_LIMIT and (
+                        (not tail and not reviewed)
+                        or (tail and ("<!--".startswith(tail) or (tail.startswith("<!--") and "-->" not in tail)))
+                    ):
+                        break
+                if (not final and len(remaining) == 1 and
+                        (c == "." or self._stream_target and not reviewed and c in "。！？!?")):
                     break
 
             visible.append(c)
             if self._fence is None and c not in "*_~#>\x60":
-                self._say(c, pieces, remaining[1:2])
+                before_cue = bool(
+                    self._stream_target and c in "。！？!?" and self._has_following_cue(data, i + 1)
+                )
+                self._say(c, pieces, remaining[1:2], before_cue=before_cue)
             self._previous = c
             self._line_start = c == "\n"
             if self._line_start:
@@ -578,20 +575,32 @@ class VoiceProtocolParser:
             self._emit(pieces)
         return ParsedDelta("".join(visible), tuple(pieces))
 
-    @staticmethod
-    def _brackets(text: str, final: bool) -> tuple[int, str] | None:
+    def _has_following_cue(self, data: str, pos: int) -> bool:
+        if not self._protocol.cues and not self._protocol.cue_pattern:
+            return False
+        if not _NEXT_CUE.match(data, pos):
+            return False
+        start = data.find("<!--", pos)
+        end = data.find("-->", start + 4)
+        if end < 0:
+            return False
+        return self._protocol.cue_directive(data[start + 4:end]) is not None
+
+    def _brackets(self, text: str, final: bool) -> tuple[int, str] | None:
         if text.startswith("!(") or (text.startswith("!") and not text.startswith("![")):
             return None if text == "!" and not final else (0, "")
         image = text.startswith("![")
-        cue = _CUE.match(text)
+        cue = self._protocol.match_inline_cue(text)
         if cue:
             return cue.end(), cue[0]
         if text.startswith("("):
             # Hold a potential vocal cue without delaying ordinary parentheses.
-            prefix = text[1:].lower()
-            possible = any(name.startswith(prefix) or prefix.startswith(name) for name in _CUE_NAMES)
-            if possible and ")" not in text and "\n" not in text and not final and len(text) <= _MARKUP_LIMIT:
-                return None
+            prefixes = self._protocol.inline_paren_prefixes
+            if prefixes:
+                prefix = text[1:].lower()
+                possible = any(name.startswith(prefix) or prefix.startswith(name) for name in prefixes)
+                if possible and ")" not in text and "\n" not in text and not final and len(text) <= _MARKUP_LIMIT:
+                    return None
             return 0, ""
         close = text.find("]")
         if close < 0 or close + 1 == len(text):
@@ -763,8 +772,18 @@ def _boundary(text: str, end: int, *, strict: bool) -> int | None:
     return None
 
 
+def _blocked_asr_aliases(targets) -> set[str]:
+    return {
+        re.sub(r"[-_\s]", "", name.casefold())
+        for name, update in targets
+        if name and "asr_engine" in update and update["asr_engine"] is None
+    }
+
+
 def _custom_target(text: str, pos: int, targets):
     for name, update in targets:
+        if "asr_engine" in update and update["asr_engine"] is None:
+            continue
         if name and text[pos:pos + len(name)].casefold() == name.casefold():
             kind = "asr" if "asr_engine" in update else ("profile" if "profile_id" in update else "model")
             yield kind, dict(update), pos + len(name)
@@ -772,6 +791,7 @@ def _custom_target(text: str, pos: int, targets):
 
 def _match_target(text: str, pos: int, targets=()):
     """Return (kind, update, end) for the first target phrase at ``pos``."""
+    blocked_asr = _blocked_asr_aliases(targets)
     yield from _custom_target(text, pos, targets)
     for pattern, update in _MODEL_TARGETS:
         if match := pattern.match(text, pos):
@@ -784,11 +804,14 @@ def _match_target(text: str, pos: int, targets=()):
             yield "profile", {"profile_id": profile}, match.end()
     for pattern, engine in _ENGINE:
         if match := pattern.match(text, pos):
+            if re.sub(r"[-_\s]", "", match[0].casefold()) in blocked_asr:
+                continue
             yield "asr", {"asr_engine": engine}, match.end()
 
 
 def _match_item(text: str, pos: int, *, need_verb: bool, targets=()):
     """Match one control item at ``pos``; return (update, end) or None."""
+    blocked_asr = _blocked_asr_aliases(targets)
     # Noun-led forms and complete command phrases carry their own verbs.
     if match := re.compile(_ASR_NOUN, re.I).match(text, pos):
         for kind, update, target_end in _custom_target(text, match.end(), targets):
@@ -796,6 +819,8 @@ def _match_item(text: str, pos: int, *, need_verb: bool, targets=()):
                 return update, end
         for pattern, engine in _ENGINE:
             if target := pattern.match(text, match.end()):
+                if re.sub(r"[-_\s]", "", target[0].casefold()) in blocked_asr:
+                    continue
                 if (end := _boundary(text, target.end(), strict=True)) is not None:
                     return {"asr_engine": engine}, end
     if match := _EFFORT_NOUN.match(text, pos):

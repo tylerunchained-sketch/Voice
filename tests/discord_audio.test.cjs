@@ -63,7 +63,9 @@ test("short first burst bridges a late second chunk without silence or cursor dr
   s.send("end", 1);
   s.clock.advance(400);
   assert.deepEqual(s.packets.slice(0, 12), Array.from({ length: 12 }, (_, i) => [60 + 20 * i, 1]));
-  assert.equal(s.events[0].ms, 80);
+  assert.equal(s.events[0].started, true);
+  assert.equal(s.events[0].ms, 20);
+  assert.equal(s.events[1].ms, 80);
   assert.equal(s.events.at(-1).ms, 240);
   assert.equal(s.packets.length, 17);
 });
@@ -116,6 +118,41 @@ test("rebuffer only after starvation and cancel a priming generation without lea
   assert.equal(s.allocated(), 0);
 });
 
+test("slow supply can bridge a late refill, but never hold a short clip indefinitely", () => {
+  for (const bufferMs of [100, 480]) {
+    const s = sink();
+    s.playback.receive({ type: "pcm", gen: 1, bufferMs, pcm: Buffer.alloc(5 * FRAME_BYTES, 1).toString("base64") });
+    s.clock.advance(175);
+    s.send("pcm", 1, FRAME_BYTES * 10);
+    s.send("end", 1);
+    s.clock.advance(600);
+    assert.equal(s.events.filter(e => e.started).length, 1);
+    assert.equal(s.events.filter(e => e.underruns === 1 && e.gapMs === undefined).length, bufferMs === 100 ? 1 : 0);
+    assert.equal(s.packets.filter(([, v]) => v === 1).length, 15);
+    assert.equal(s.packets[0][0], bufferMs === 100 ? 0 : 175);
+  }
+  const s = sink();
+  s.playback.receive({ type: "pcm", gen: 1, bufferMs: 10000, pcm: Buffer.alloc(FRAME_BYTES, 1).toString("base64") });
+  s.clock.advance(240);
+  assert.deepEqual(s.packets, [[240, 1]]);
+});
+
+test("a starvation episode spans padding and rebuffering, excluding intentional pauses", () => {
+  const s = sink();
+  s.send("pcm", 1, 5 * FRAME_BYTES);
+  s.clock.advance(200);
+  s.send("pause", 1);
+  s.clock.advance(600);
+  s.send("resume", 1);
+  s.clock.advance(100);
+  s.send("pcm", 1, 5 * FRAME_BYTES);
+  s.send("end", 1);
+  s.clock.advance(300);
+  assert.deepEqual(s.events.filter(e => e.gapMs !== undefined).map(e => e.gapMs), [220]);
+  assert.equal(s.events.at(-1).ms, 200);
+  assert.equal(s.events.filter(e => e.started).length, 1);
+});
+
 test("split PCM, final partial packet, five silence frames and dispatch-only cursor", () => {
   const s = sink();
   s.send("pcm", 1, 173);
@@ -128,7 +165,7 @@ test("split PCM, final partial packet, five silence frames and dispatch-only cur
   assert.equal(voiced.length, 15);
   assert.deepEqual(voiced.slice(0, 3), [[40, 1], [60, 1], [80, 1]]);
   assert.deepEqual(s.packets.slice(-5).map(([, v]) => v), [248, 248, 248, 248, 248]);
-  assert.deepEqual(s.events.filter(e => e.type === "cursor").map(e => e.ms), [100, 220, 281]);
+  assert.deepEqual(s.events.filter(e => e.type === "cursor").map(e => e.ms), [20, 100, 220, 281]);
   assert.deepEqual(s.events.at(-1), { type: "drained", gen: 1, ms: 281, failed: false, uncertain: false });
   assert.equal(s.states.at(-1), false);
   assert.equal(s.allocated(), 0);

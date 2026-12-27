@@ -23,6 +23,8 @@ def synthesize(name: str, text: str, volume: int, rate: int) -> bytes:
     if not 0 <= volume <= 100 or not -10 <= rate <= 10:
         raise ValueError("音量或语速超出范围")
     engine: plugins.TTS = plugins.load("tts", name)
+    if not callable(getattr(engine, "synthesize", None)):
+        raise ValueError(f"{name} 仅支持在 Voice 运行时中流式合成")
     data = engine.synthesize(text, volume=volume, rate=rate)
     validate_wav(data)
     return data

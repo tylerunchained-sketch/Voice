@@ -8,9 +8,15 @@ from . import plugins
 from .configuration import profile_name, values
 
 
-def bundle(root=None):
+_BUNDLES = ("companion", "ming-tiny")
+
+
+def bundle(root=None, name="companion"):
+    if name not in _BUNDLES:
+        return None
     root = root or Path(sys.executable).resolve().parent.parent
-    wheels = list((root / "addons" / "companion").glob("voice_companion-*-py3-none-any.whl"))
+    package = "voice_" + name.replace("-", "_")
+    wheels = list((root / "addons" / name).glob(f"{package}-*-py3-none-any.whl"))
     return wheels[0] if len(wheels) == 1 else None
 
 
@@ -30,7 +36,7 @@ def commands_for_addons(commands):
     registry = commands.add_parser("plugins", help="列出组件，或在便携版中安装、更新和回退插件")
     sub = registry.add_subparsers(dest="operation", required=True)
     sub.add_parser("list")
-    install = sub.add_parser("install", help="本地插件、可信 PyPI 项目或随包的 companion")
+    install = sub.add_parser("install", help="本地插件、可信 PyPI 项目或随包的 " + "、".join(_BUNDLES))
     install.add_argument("source")
     install.add_argument("--offline", action="store_true")
     install.add_argument("--index", action="store_true")
@@ -42,10 +48,11 @@ def commands_for_addons(commands):
     addon.add_argument("--data", help="JSON 参数文件，或用 - 从标准输入读取")
 
 
-def change_registry(registry, args, wheel):
-    if args.operation == "install" and args.source == "companion" and not args.index:
+def change_registry(registry, args, bundles):
+    if args.operation == "install" and args.source in _BUNDLES and not args.index:
+        wheel = bundles.get(args.source)
         if not wheel:
-            raise ValueError("便携包中缺少官方扩展，请检查解压目录。")
+            raise ValueError(f"无法确定随包的 {args.source} 安装文件，请检查解压目录。")
         registry.change("install", str(wheel), offline=True)
     elif args.operation != "list":
         registry.change(args.operation, getattr(args, "source", None),
@@ -66,11 +73,11 @@ def execute_addon(settings, args, parse):
 
     root = Path(sys.executable).resolve().parent.parent
     portable = (root / "runtime" / "python315._pth").is_file() and (root / "app" / "package_plugins.py").is_file()
-    wheel = bundle(root)
-    info = dict(portable=portable, bundled=["companion"] if wheel else [])
+    bundles = {name: wheel for name in _BUNDLES if (wheel := bundle(root, name))}
+    info = dict(portable=portable, bundled=list(bundles))
     if portable:
         from package_plugins import Registry
-        info["installed"] = change_registry(Registry(root), args, wheel)
+        info["installed"] = change_registry(Registry(root), args, bundles)
     elif args.operation != "list":
         raise ValueError("开发环境请使用运行 Voice 的 Python 环境安装或移除插件。")
     if args.operation == "list":

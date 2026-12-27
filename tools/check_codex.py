@@ -60,11 +60,15 @@ def script(replies=None):
                             id=f"fc_test_{n}", call_id=f"call_test_{n}", status="completed")
                 send("response.output_item.added", output_index=0, item=dict(item, arguments="", status="in_progress"))
             else:
-                text = result
+                chunks = [result] if isinstance(result, str) else result
                 item = dict(type="message", role="assistant", phase="final_answer", id=f"msg_{n}",
-                            status="completed", content=[dict(type="output_text", text=text, annotations=[])])
+                            status="completed", content=[])
                 send("response.output_item.added", output_index=0, item=dict(item, content=[], status="in_progress"))
-                send("response.output_text.delta", item_id=item["id"], output_index=0, content_index=0, delta=text)
+                text = ""
+                for delta in chunks:
+                    send("response.output_text.delta", item_id=item["id"], output_index=0, content_index=0, delta=delta)
+                    text += delta
+                item["content"] = [dict(type="output_text", text=text, annotations=[])]
             send("response.output_item.done", output_index=0, item=item)
             usage = dict(input_tokens=250, output_tokens=20, total_tokens=270,
                          input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))

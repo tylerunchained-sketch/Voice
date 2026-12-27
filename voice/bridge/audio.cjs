@@ -78,8 +78,8 @@ class Playback {
     this.silence = null;
   }
 
-  report(stream, type = "cursor", failed = false) {
-    this.emit({ type, gen: stream.gen, ms: stream.frames / 48, uncertain: failed, failed });
+  report(stream, type = "cursor", failed = false, timing = {}) {
+    this.emit({ type, gen: stream.gen, ms: stream.frames / 48, uncertain: failed, failed, ...timing });
   }
 
   retire({ failed = false, notify = false, silence = false } = {}) {
@@ -123,12 +123,17 @@ class Playback {
       this.active = {
         gen, frames: 0, audio: [], tail: Buffer.alloc(0), paused: false, ended: false,
         next: now, lastReport: now, padding: 0, primed: false, waited: 0,
+        target: READY_FRAMES, starvation: null, underruns: 0, held: 0,
       };
     }
     const stream = this.active;
     try {
       if (!this.connection()) throw new Error("Disconnected");
       if (type === "pause" || type === "resume") {
+        if (!stream.paused && type === "pause") stream.held = this.clock.now();
+        if (stream.paused && type === "resume" && stream.starvation !== null) {
+          stream.starvation += this.clock.now() - stream.held;
+        }
         stream.paused = type === "pause";
       } else if (type === "pcm") {
         if (stream.ended || typeof event.pcm !== "string") throw new Error("Unexpected audio");
@@ -140,6 +145,9 @@ class Playback {
           stream.audio.push(joined.subarray(i, i + FRAME_BYTES));
         }
         stream.tail = joined.subarray(i);
+        if (Number.isFinite(event.bufferMs)) {
+          stream.target = Math.max(READY_FRAMES, Math.min(24, Math.ceil(event.bufferMs / 20)));
+        }
       } else if (type === "end") {
         if (stream.ended) return;
         if (stream.tail.length % 4) throw new Error("Misaligned PCM");
@@ -152,7 +160,7 @@ class Playback {
       // Before the first packet there is no dispatch cadence to preserve.
       // Wake as soon as the buffer fills or the entire short clip arrives.
       if (stream.timer && !stream.frames && !stream.paused && stream.audio.length &&
-          (stream.ended || stream.audio.length >= READY_FRAMES) && stream.next > this.clock.now()) {
+          (stream.ended || stream.audio.length >= stream.target) && stream.next > this.clock.now()) {
         this.clock.cancel(stream.timer);
         stream.timer = null;
         stream.next = this.clock.now();
@@ -185,9 +193,17 @@ class Playback {
         this.clock.now() < stream.next + REFILL_GRACE_MS) {
       return this.schedule(stream, true);
     }
-    // Only short, unfinished bursts wait at startup or after an underrun.
+    // Count starvation once per empty run, excluding holds and final padding.
+    if (stream.primed && !stream.paused && !stream.ended && !stream.audio.length) {
+      stream.primed = false;
+      stream.waited = 0;
+      stream.starvation = stream.next;
+      this.report(stream, "cursor", false, { underruns: ++stream.underruns });
+    }
+    // Bound startup even if the whole first clause is shorter than the reserve.
     if (!stream.paused && !stream.primed && stream.audio.length) {
-      stream.primed = stream.ended || stream.audio.length >= READY_FRAMES || stream.waited >= MAX_WAIT_TICKS;
+      const limit = Math.max(MAX_WAIT_TICKS, Math.ceil(stream.target / 2));
+      stream.primed = stream.ended || stream.audio.length >= stream.target || stream.waited >= limit;
       if (!stream.primed) stream.waited++;
     }
     if (!stream.paused && stream.primed && stream.audio.length) {
@@ -202,11 +218,14 @@ class Playback {
       if (!conn.playOpusPacket(packet)) throw new Error("Audio dispatch failed");
       stream.frames += data.length / 4;
       stream.padding = 5;
-    } else if (stream.padding > 0) {
-      if (!stream.paused && !stream.audio.length) {
-        stream.primed = false;
-        stream.waited = 0;
+      if (stream.frames === data.length / 4) {
+        this.report(stream, "cursor", false, { started: true, underruns: 0 });
+      } else if (stream.starvation !== null) {
+        const gapMs = Math.max(0, Math.round(this.clock.now() - stream.starvation));
+        this.report(stream, "cursor", false, { gapMs, underruns: stream.underruns });
+        stream.starvation = null;
       }
+    } else if (stream.padding > 0) {
       if (!conn.playOpusPacket(SILENCE)) throw new Error("Silence dispatch failed");
       stream.padding--;
       if (!stream.padding) conn.setSpeaking(false);

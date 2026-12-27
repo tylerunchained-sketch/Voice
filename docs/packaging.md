@@ -9,6 +9,8 @@
 
 便携包中的 `VoiceCtl.exe` 供用户和 Agent 操作同一份设置。根目录有 `AGENTS.md` 快速指引。可选的[陪伴扩展](companion.md)及依赖放在 `addons/companion`，从面板或 `VoiceCtl.exe plugins install companion` 离线安装。插件注册前，启动和基础语音均不加载扩展。
 
+可选的 [Ming 合成插件](engines.md#可选的-ming-30-tts-tiny)位于 `addons/ming-tiny`。运行 `VoiceCtl.exe plugins install ming-tiny` 即可离线安装，也可在 Plugins.exe 中选择该目录的 wheel。插件使用独立的推理环境，便携包没有模型、参考声音或 CUDA 运行库。安装不会自动选用该引擎。
+
 需要隔离试用设置时，可以在独立的解压目录里创建纯文本文件 `Voice.profile`，写入一个只含字母、数字、短横线和下划线的名称。重开后用 `VoiceCtl.exe list` 核对配置名。设置文件位于 `%LOCALAPPDATA%\VoiceFramework\Profiles`。独立配置仍会使用同一台电脑的全局热键、音频设备和本机端口，请先退出会产生冲突的同类应用。
 
 ### 可选的 ASIO 驱动
@@ -59,6 +61,8 @@ python -B -X utf8 tools/package.py
 构建程序从项目的 voice 包、桥的 .cjs 文件及 npm 清单组装应用。仅从经过 SHA-256 校验的官方 Node 压缩包取出 npm 运行 npm ci，禁用安装脚本，按 package-lock.json 的完整性值获取依赖。npm 自身不随应用分发。内嵌 Python 的 python315._pth 只指向包内路径，忽略系统 Python、用户 site 和 PYTHONPATH。桌面进程与语音进程使用同一个 runtime/python.exe，保留 QProcess 的标准输入输出管道及动态插件发现。
 
 每次构建都会核对文件名、构建机路径和逐文件 SHA-256。程序重新解压到另一个带中文和空格的目录，离屏运行两个启动器的 --check，使用临时设置构造面板，启动独立语音进程、加载系统引擎并在内存合成语音，检查 Node 模块导入，并离线验证示例插件安装、更新、卸载和恢复。还会检查 `VoiceCtl.exe` 的参数转义、跨进程读写、撤销、空白扩展初始化、设置发现和插件回退。自检不会启用桌面集成、注册全局快捷键、开麦、外放、连接 Discord 或发送消息。实际硬件、热键和账号体验仍需另行验收。
+
+自检还会核对两个可选包内的模块与对应源码，验证原生 ASR 和 TTS 指引、Ming 选项发现与版本去重、两个插件同时安装、移除和回退。推理依赖未安装时仍须能完成这些检查。
 
 dist 目录生成 Windows 便携 zip、Voice-Qt-sources-….zip 和各自的 .sha256 校验文件。文件名带 SHA-256 前缀。可用 Get-FileHash -Algorithm SHA256 检查 zip，解压后的 SHA256SUMS 列出应用文件。Windows 自带编译器会生成新的程序集标识，构建过程可复跑，两次 zip 的哈希可能不同。
 

@@ -145,6 +145,7 @@ class OptionsDialog(QDialog):
         layout.addWidget(scroll, 1)
         if kind == "tts":
             self.sample = QLineEdit("你好，这是一段声音试听。欢迎使用 Voice。")
+            self._samples = {"zh": self.sample.text(), "en": "Hello, this is a voice sample. Welcome to Voice."}
             self.sample.setAccessibleName("试听文字")
             self.sample.setPlaceholderText("请输入适合此声音的试听文字")
             self.sample.textChanged.connect(lambda s: self.test.setEnabled(bool(s.strip()) and self.save.isEnabled()))
@@ -196,6 +197,12 @@ class OptionsDialog(QDialog):
                 self.scroll.ensureWidgetVisible(self.fields[key])
             else:
                 self.hint.setText(str(error))
+                if (self.kind, self.name) == ("tts", "breeze"):
+                    from .breeze import missing_reference
+                    missing = missing_reference(self.options())
+                    if missing:
+                        self._section(self.section_for[missing[0]])
+                        self.fields[missing[0]].setFocus()
             return
         super().accept()
 
@@ -251,6 +258,7 @@ class OptionsDialog(QDialog):
         self.specs = {}
         section = "基本"
         forms = {}
+        reference_forms = {}
         for spec in fields:
             key = spec["key"]
             if isinstance(spec.get("section"), str) and spec["section"].strip():
@@ -262,14 +270,28 @@ class OptionsDialog(QDialog):
                 form.setContentsMargins(0, 0, 0, 0)
                 form.setSpacing(8)
                 self.form.addWidget(page)
-            form = forms[section]
+            form = reference_forms.get(key, forms[section])
             self.specs[key] = {"type": "string", **spec, "default": default(spec)}
             kind = spec.get("type", "string")
             label = spec.get("label", key)
             value = self.saved.get(key, spec.get("default"))
             if kind != "bool":
                 form.addWidget(_label(label, "rowTitle"))
-            if kind == "bool":
+            if (self.kind, self.name, key) == ("tts", "breeze", "ref_language"):
+                from .breeze import REFERENCES
+                self.reference_switch = _Segmented([(code, label) for label, code in spec["choices"]],
+                                                   self._select_reference)
+                field = self.reference_switch.widget
+                read = lambda: self._reference_language
+                self._reference_pages = {}
+                for language, keys in REFERENCES.items():
+                    page = self._reference_pages[language] = QWidget(objectName="page")
+                    pair = QVBoxLayout(page)
+                    pair.setContentsMargins(0, 0, 0, 0)
+                    pair.setSpacing(8)
+                    for k in keys:
+                        reference_forms[k] = pair
+            elif kind == "bool":
                 field = _Check(label)
                 field.setChecked(bool(value))
                 read = field.isChecked
@@ -322,6 +344,11 @@ class OptionsDialog(QDialog):
                 _row(form, field, browse, expand=field)
             else:
                 form.addWidget(field)
+            if key == "ref_language" and hasattr(self, "reference_switch"):
+                for page in self._reference_pages.values():
+                    form.addWidget(page)
+                form.addWidget(_caption("两套音频和逐字稿分别保存。选中哪一套，保存后就用哪一套。"))
+                self._select_reference(value)
             if spec.get("hint"):
                 form.addWidget(_caption(spec["hint"]))
             form.addSpacing(4)
@@ -346,6 +373,15 @@ class OptionsDialog(QDialog):
             self.fields["provider"].activated.connect(self._switch_provider)
             self.hint.setText("各后端分别保存程序、模型和参数，工作目录共用。")
         self._scan_state(False)
+
+    def _select_reference(self, language):
+        previous = getattr(self, "_reference_language", "zh")
+        self._samples[previous] = self.sample.text()
+        self._reference_language = language
+        self.reference_switch.update(language)
+        for code, page in self._reference_pages.items():
+            page.setVisible(code == language)
+        self.sample.setText(self._samples[language])
 
     def _section(self, selected):
         if not self.tabs or selected not in self.sections:
@@ -435,7 +471,8 @@ class OptionsDialog(QDialog):
                 field.setText(value)
         missing = list(selected["missing"])
         if group == "tts.breeze":
-            missing.extend(k for k in ("ref_audio", "ref_text") if not self.values[k]().strip())
+            from .breeze import missing_reference
+            missing.extend(missing_reference(self.options()))
         if missing:
             self._section(self.section_for.get(missing[0]))
         else:

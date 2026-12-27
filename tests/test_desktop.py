@@ -64,6 +64,178 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.panel._films()
         self.assertEqual(json.loads(self.settings.value(key)), {**options, **dialog.return_value.changes})
 
+    def test_single_start_without_tts_does_not_change_next_start(self):
+        p = self.panel
+        p.preload_asr.setChecked(True)
+        p.preload_tts.setChecked(True)
+        p.auto_connect_discord.setChecked(True)
+        p.channel.setCurrentIndex(p.channel.findData("discord"))
+        with patch.dict(os.environ, VOICE_START_WITHOUT_TTS="1"), patch("voice.desktop.Background"), \
+                patch.object(p.service, "preload") as warm, patch.object(p.service, "connect_channel") as connect:
+            p.enable_desktop()
+            self.assertEqual([c.args[0] for c in warm.call_args_list], ["asr"])
+            self.assertTrue(connect.call_args.kwargs["tts_unloaded"])
+            self.assertFalse(connect.call_args.kwargs["muted"])
+            self.assertNotIn("VOICE_START_WITHOUT_TTS", os.environ)
+            warm.reset_mock()
+            p.enable_desktop()
+            self.assertEqual([c.args[0] for c in warm.call_args_list], ["asr", "tts"])
+            self.assertFalse(connect.call_args.kwargs["tts_unloaded"])
+
+    def test_disabled_selection_still_releases_channel_and_failed_close_blocks_background(self):
+        p = self.panel
+        p.service.bridge = 45
+        p.tts.setCurrentIndex(p.tts.findData(""))
+        p._refresh()
+        configure, load, unload = p._picker_widgets["tts"]
+        self.assertTrue(unload.isEnabled())
+        self.assertFalse(load.isEnabled() or configure.isEnabled())
+        p.text.setPlainText("sample")
+        with patch.object(p.service, "request") as request, patch.object(p, "background", Mock()) as bg:
+            unload.click()
+            self.assertEqual(request.call_args.kwargs["channel_id"], 45)
+            p._event(dict(id=3, event="error", text="卸载未确认", tts_unloaded=True, tts_unconfirmed=True))
+            bg.clear.assert_called_once()
+            p.tts.setCurrentIndex(p.tts.findData("windows"))
+            p._lost_preloads()
+            p._refresh()
+            self.assertFalse(bg.available or p.read.isEnabled())
+            self.assertIn("卸载未确认", p.engine_label.text())
+            self.assertEqual(p._load_labels["tts"].text(), "卸载未确认")
+            p._request("chat", text="hello")
+            self.assertTrue(request.call_args.kwargs["tts_unloaded"])
+            p._event(dict(id=4, event="done"))
+            load.click()
+            p._event(dict(id=5, event="done", tts_unloaded=False))
+            self.assertTrue(bg.available and p.read.isEnabled())
+            self.assertNotIn("未确认", p.engine_label.text())
+
+    def test_channel_attach_failure_stops_automatic_reading_until_manual_retry(self):
+        panel = self.panel
+        panel.text.setPlainText("example")
+        _, load, _ = panel._picker_widgets["tts"]
+        with patch.object(panel.service, "request"), patch.object(panel, "background", Mock()) as bg:
+            for status in ("error", "stopped"):
+                load.click()
+                panel._event(dict(id=1, event=status, text="attach failed", tts_unloaded=True))
+                self.assertFalse(panel.read.isEnabled() or bg.available)
+                self.assertEqual(panel._load_labels["tts"].text(), "已卸载")
+                self.assertFalse(panel._tts_unconfirmed)
+                load.click()
+                panel._event(dict(id=2, event="done", text="引擎已就绪", tts_unloaded=False))
+                self.assertTrue(panel.read.isEnabled() and bg.available)
+                self.assertEqual(panel._load_labels["tts"].text(), "已就绪")
+            self.assertEqual(bg.clear.call_count, 2)
+
+    def test_manual_tts_buttons_only_suspend_this_run(self):
+        panel = self.panel
+        panel.preload_tts.setChecked(True)
+        panel.preload_asr.setChecked(True)
+        panel.text.setPlainText("sample")
+        _, load, unload = panel._picker_widgets["tts"]
+        with patch.object(panel.service, "request") as request, patch.object(panel.service, "preload") as warm:
+            unload.click()
+            self.assertTrue(request.call_args.kwargs["manual_tts"])
+            panel._event(dict(id=1, event="done", text="已卸载"))
+            self.assertFalse(panel.read.isEnabled())
+            self.assertTrue(panel.preload_tts.isChecked())
+            self.assertFalse(panel.mute.isChecked())
+            panel._preload()
+            self.assertEqual([c.args[0] for c in warm.call_args_list], ["asr"])
+            with patch.object(panel.service, "connect_channel") as connect:
+                panel._request("connect")
+                self.assertTrue(connect.call_args.kwargs["tts_unloaded"])
+            load.click()
+            panel._event(dict(id=2, event="error", text="failed"))
+            self.assertFalse(panel.read.isEnabled())
+            load.click()
+            panel._event(dict(id=3, event="done", text="引擎已就绪"))
+            self.assertTrue(panel.read.isEnabled())
+            self.assertEqual(panel._load_labels["tts"].text(), "已就绪")
+            panel._request("unload", kind="tts")
+            self.assertNotIn("manual_tts", request.call_args.kwargs)
+            panel._event(dict(id=4, event="done", text="仍有会话使用中"))
+            self.assertTrue(panel.read.isEnabled())
+            self.assertEqual(panel._load_labels["tts"].text(), "仍有会话使用中")
+
+    def test_retrying_a_failed_unload_clears_warning_only_after_a_confirmed_release(self):
+        panel = self.panel
+        panel.text.setPlainText("sample")
+        _, load, unload = panel._picker_widgets["tts"]
+        with patch.object(panel.service, "request"), patch.object(panel, "background", Mock()) as bg:
+            unload.click()
+            panel._event(dict(id=1, event="error", text="卸载未确认", tts_unloaded=True, tts_unconfirmed=True))
+            self.assertEqual(panel._load_labels["tts"].text(), "卸载未确认")
+            unload.click()
+            panel._event(dict(id=2, event="done", text="已卸载", tts_unloaded=True))
+            self.assertEqual(panel._load_labels["tts"].text(), "已卸载")
+            self.assertFalse(bg.available or panel.read.isEnabled())
+            self.assertFalse(panel._tts_unconfirmed)
+            self.assertTrue(panel._tts_unloaded and load.isEnabled())
+
+    def test_companion_watch_interval_ui_and_runtime_sync_respect_open_dialog(self):
+        import sys
+        companion_dir = str(Path(__file__).resolve().parents[1] / "extensions/companion")
+        if companion_dir not in sys.path:
+            sys.path.insert(0, companion_dir)
+        from voice_companion.settings import fields as companion_fields
+
+        dialog = OptionsDialog(self.panel, "extension", "companion",
+                               dict(game_capture_interval=15, game_send_interval=45,
+                                    screen_capture_interval=30, screen_send_interval=90, watch_silent=True),
+                               schema=companion_fields())
+        self.addCleanup(dialog.reject)
+        self.assertEqual(dialog.options()["game_capture_interval"], 15)
+        self.assertEqual(dialog.options()["game_send_interval"], 45)
+        self.assertEqual(dialog.options()["screen_capture_interval"], 30)
+        self.assertEqual(dialog.options()["screen_send_interval"], 90)
+        self.assertTrue(dialog.options()["watch_silent"])
+
+        key = option_key("extension", "companion")
+        self.settings.setValue(key, json.dumps(dict(enabled=True, game_capture_interval=30)))
+        with patch("voice.desktop.plugins.names", return_value=["companion"]), \
+                patch("voice.desktop.configuration.schema",
+                      return_value={f["key"]: {"type": "string", **f, "default": f.get("default", "")}
+                                    for f in companion_fields()}):
+            dialog.show()
+            self.app.processEvents()
+            self.panel._channel_event(dict(event="extension_settings", extension="companion",
+                                           fields={"game_capture_interval": 20}))
+            self.assertEqual(json.loads(self.settings.value(key))["game_capture_interval"], 30)
+            dialog.hide()
+            self.app.processEvents()
+            self.panel._channel_event(dict(event="extension_settings", extension="companion",
+                                           fields={"game_capture_interval": 20, "game_send_interval": 50}))
+            saved = json.loads(self.settings.value(key))
+            self.assertEqual(saved["game_capture_interval"], 20)
+            self.assertEqual(saved["game_send_interval"], 50)
+            # Out-of-range value is rejected and leaves saved values untouched.
+            self.panel._channel_event(dict(event="extension_settings", extension="companion",
+                                           fields={"game_capture_interval": 1}))
+            self.assertEqual(json.loads(self.settings.value(key))["game_capture_interval"], 20)
+            # Disallowed sensitive fields, other extensions, or malformed non-string names are rejected without raising.
+            self.panel._channel_event(dict(event="extension_settings", extension="companion",
+                                           fields={"enabled": False, "computer_binding": "forged"}))
+            self.panel._channel_event(dict(event="extension_settings", extension=["companion"],
+                                           fields={"game_capture_interval": 15}))
+            self.panel._channel_event(dict(event="extension_settings", extension={"name": "companion"},
+                                           fields={"game_capture_interval": 15}))
+            self.assertTrue(json.loads(self.settings.value(key))["enabled"])
+            self.assertNotIn("computer_binding", json.loads(self.settings.value(key)))
+            self.assertEqual(json.loads(self.settings.value(key))["game_capture_interval"], 20)
+
+        # Channel barge toggles persist to desktop settings, while unrelated or malformed options are ignored.
+        self.panel.barge.setChecked(True)
+        self.settings.setValue("barge", True)
+        self.panel._channel_event(dict(event="settings", options={"barge": False, "agent": {"name": "evil"}}))
+        self.assertFalse(self.panel.barge.isChecked())
+        self.assertFalse(self.settings.value("barge", type=bool))
+        self.panel._channel_event(dict(event="settings", options={"barge": "yes"}))
+        self.assertFalse(self.panel.barge.isChecked())
+        self.panel._channel_event(dict(event="settings", options={"barge": True}))
+        self.assertTrue(self.panel.barge.isChecked())
+        self.assertTrue(self.settings.value("barge", type=bool))
+
     def test_folder_detection_runs_outside_panel_and_does_not_replace_voice_or_tuning(self):
         from voice.breeze import Breeze
         folder = self.root / "本地 引擎"
@@ -97,6 +269,54 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(dialog.options(), dict(before, root=str(folder), model=choice, external=False,
                          executable=str(folder / "runtime/portable/breeze-server.exe")))
         self.assertFalse(self.settings.contains(option_key("tts","breeze")))
+
+    def test_breeze_reference_switch_saves_both_drafts_and_cancel_preserves_selection(self):
+        from voice.breeze import Breeze, reference
+        panel = self.panel
+        panel.tts.setCurrentIndex(panel.tts.findData("breeze"))
+        key = option_key("tts", "breeze")
+        old = dict(ref_audio="原声.wav", ref_text="早上好。", top_k=31, external=True)
+        self.settings.setValue(key, json.dumps(old))
+        dlg = OptionsDialog(panel, "tts", "breeze", old, schema=Breeze.fields())
+        self.addCleanup(dlg.close)
+        dlg.show()
+        dlg.tabs.buttons["音色"].click()
+        switch = dlg.reference_switch.buttons
+        self.assertTrue(switch["zh"].isChecked())
+        self.assertEqual(reference(dlg.options()), ("原声.wav", "早上好。"))
+        dlg.sample.setText("我的中文试听")
+        switch["en"].click()
+        self.assertFalse(dlg.fields["ref_text"].isVisible())
+        self.assertTrue(dlg.fields["ref_audio_en"].isVisible())
+        self.assertEqual(reference(dlg.options()), ("", ""))
+        self.assertIn("Hello", dlg.sample.text())
+        dlg.fields["ref_audio_en"].setText("second.wav")
+        dlg._preview()
+        self.assertFalse(dlg.preview)
+        self.assertTrue(dlg.isVisible())
+        self.assertIn("英文", dlg.hint.text())
+        dlg.fields["ref_text_en"].setPlainText("Good morning.")
+        switch["zh"].click()
+        self.assertEqual(dlg.sample.text(), "我的中文试听")
+        self.assertEqual(reference(dlg.options()), ("原声.wav", "早上好。"))
+        switch["en"].click()
+        self.assertEqual(reference(dlg.options()), ("second.wav", "Good morning."))
+        self.assertEqual(json.loads(self.settings.value(key)), old)
+        dlg.accept()
+        self.assertEqual(dlg.result(), dlg.DialogCode.Accepted)
+        with patch("voice.desktop.OptionsDialog", return_value=dlg), patch.object(dlg, "exec", return_value=1), \
+                patch.object(panel.service, "bridge", 15), patch.object(panel.service, "bridge_control") as send:
+            panel._options("tts")
+            saved = panel.spec("tts")["options"]
+            send.assert_called_once_with("breeze_reference", options=saved)
+        self.assertEqual(reference(saved), ("second.wav", "Good morning."))
+        self.assertEqual(saved["top_k"], 31)
+        again = OptionsDialog(panel, "tts", "breeze", saved, schema=Breeze.fields())
+        self.assertTrue(again.reference_switch.buttons["en"].isChecked())
+        again.reference_switch.buttons["zh"].click()
+        self.assertEqual(reference(again.options()), ("原声.wav", "早上好。"))
+        again.reject()
+        self.assertEqual(panel.spec("tts")["options"], saved)
 
     def test_automatic_model_fields_replace_stale_weights_but_keep_the_users_vocabulary(self):
         from voice.model_discovery import discover
@@ -138,6 +358,11 @@ class DesktopIntegrationTests(unittest.TestCase):
                         self.assertTrue(tab.isChecked())
                         self.assertEqual(dlg.scroll.horizontalScrollBar().maximum(), 0)
                         seen.update(k for k, field in dlg.fields.items() if field.isVisible())
+                        if name == "breeze" and key == "音色":
+                            dlg.reference_switch.buttons["en"].click()
+                            self.app.processEvents()
+                            seen.update(k for k, field in dlg.fields.items() if field.isVisible())
+                            dlg.reference_switch.buttons["zh"].click()
                     self.assertEqual(seen, specs.keys())
                     self.assertEqual(dlg.options(), {key: spec["default"] for key, spec in specs.items()})
                     if name == "breeze":
@@ -426,6 +651,142 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(self.settings.value("asr"), "omni_30b")
         self.assertFalse(self.settings.contains(option_key("asr", "qwen3_asr")))
         self.assertTrue(self.panel.hotkey.isChecked())
+
+    def test_history_dialog_uses_snapshot_when_new_transcript_arrives_mid_selection(self):
+        p = self.panel
+        p.remember("第一条历史", "已保留")
+        self.assertEqual(p.history.text(), "历史 (1)")
+
+        def pick(parent, title, label, choices, index, editable):
+            p.remember("新插入的第二条", "已输入")
+            return choices[0], True
+
+        with patch("voice.desktop.QInputDialog.getItem", side_effect=pick):
+            p._history()
+        self.assertEqual(p.transcript.toPlainText(), "第一条历史")
+        self.assertEqual(p.transcript_note.text(), "已保留")
+        self.assertEqual(p.history.text(), "历史 (2)")
+
+    def test_update_recent_targets_exact_session_id_even_for_duplicate_text(self):
+        p = self.panel
+        p.remember("重复文本", "发送失败")
+        p.tag_recent("sess-old")
+        p.remember("重复文本", "已保留")
+        p.tag_recent("sess-new")
+        p.update_recent("sess-old", "已发往 T3")
+        self.assertEqual(p._recent[0][1], "已保留")
+        self.assertEqual(p._recent[0][3], "sess-new")
+        self.assertEqual(p._recent[1][1], "已发往 T3")
+        self.assertEqual(p._recent[1][3], "sess-old")
+
+    def test_retry_button_stays_visible_until_new_recording_produces_text_and_clicks_through(self):
+        from concurrent.futures import Future
+        from voice.t3_integration import BeforeSend, ForegroundWindow
+
+        p = self.panel
+        p.asr.setCurrentIndex(p.asr.findData("omni_30b"))
+        p.direct.setChecked(True)
+        p.show()
+        self.app.processEvents()
+        window = ForegroundWindow(8, 19, "T3 Code.exe", "Chat", "t3code://app/#/local/chat", "main", (4, 1))
+        cursor = Future()
+        cursor.set_result(window)
+        cli = Mock()
+        cli.send.side_effect = [BeforeSend("offline"), "started", "queued"]
+        with patch.object(p.service, "dictate"), patch.object(p.service, "end_dictation"), \
+                patch.object(p.dictation, "_snapshot", return_value=cursor), \
+                patch("voice.dictation_ui.read_foreground_window", return_value=window), \
+                patch("voice.dictation_ui.local_environment_id", return_value="local"), \
+                patch("voice.dictation_ui.CLI", return_value=cli):
+            # A fails with retryable BeforeSend -> retry button visible.
+            p.dictation.gesture("toggle")
+            first = p.dictation.recording
+            p.dictation.gesture("toggle")
+            p.dictation.handle(dict(event="transcript", id=first.key, text="第一条失败"))
+            self.wait_for(lambda: not p.dictation.sessions)
+            self.assertTrue(p.retry.isVisible())
+            self.assertEqual(p.transcript.toPlainText(), "第一条失败")
+
+            # B starts and releases without text yet -> retry button stays visible and clickable.
+            p.dictation.gesture("toggle")
+            second = p.dictation.recording
+            self.app.processEvents()
+            self.assertTrue(p.retry.isVisible())
+            p.dictation.gesture("toggle")
+            self.app.processEvents()
+            self.assertTrue(p.retry.isVisible())
+
+            # Clicking the real retry button resends A without stealing latest from B.
+            p.retry.click()
+            self.wait_for(lambda: first.key not in p.dictation.sessions)
+            self.assertFalse(p.retry.isVisible())
+            self.assertIs(p.dictation.latest, second)
+            self.assertEqual(p._recent[0][1], "已发往 T3")
+
+            # B finishes normally and takes over the textbox.
+            p.dictation.handle(dict(event="transcript", id=second.key, text="第二条正常"))
+            self.wait_for(lambda: not p.dictation.sessions)
+            self.assertEqual(p.transcript.toPlainText(), "第二条正常")
+            self.assertFalse(p.retry.isVisible())
+
+            # When a new recording emits partial text, any stale retry button hides.
+            cli.send.side_effect = [BeforeSend("offline2")]
+            p.dictation.gesture("toggle")
+            third = p.dictation.recording
+            p.dictation.gesture("toggle")
+            p.dictation.handle(dict(event="transcript", id=third.key, text="第三条失败"))
+            self.wait_for(lambda: not p.dictation.sessions)
+            self.assertTrue(p.retry.isVisible())
+            p.dictation.gesture("toggle")
+            fourth = p.dictation.recording
+            self.assertTrue(p.retry.isVisible())
+            p.dictation.handle(dict(event="partial", id=fourth.key, text="第四条前段"))
+            self.app.processEvents()
+            self.assertFalse(p.retry.isVisible())
+            p.dictation.cancel()
+
+    def test_selecting_other_history_item_clears_stale_retry_across_next_recording(self):
+        from concurrent.futures import Future
+        from voice.t3_integration import BeforeSend, ForegroundWindow
+
+        p = self.panel
+        p.asr.setCurrentIndex(p.asr.findData("omni_30b"))
+        p.direct.setChecked(True)
+        p.show()
+        self.app.processEvents()
+        p.remember("更早的历史记录", "已输入")
+        window = ForegroundWindow(8, 19, "T3 Code.exe", "Chat", "t3code://app/#/local/chat", "main", (4, 1))
+        cursor = Future()
+        cursor.set_result(window)
+        cli = Mock()
+        cli.send.side_effect = [BeforeSend("offline"), "started"]
+        with patch.object(p.service, "dictate"), patch.object(p.service, "end_dictation"), \
+                patch.object(p.dictation, "_snapshot", return_value=cursor), \
+                patch("voice.dictation_ui.read_foreground_window", return_value=window), \
+                patch("voice.dictation_ui.local_environment_id", return_value="local"), \
+                patch("voice.dictation_ui.CLI", return_value=cli):
+            # A fails -> retry button visible.
+            p.dictation.gesture("toggle")
+            first = p.dictation.recording
+            p.dictation.gesture("toggle")
+            p.dictation.handle(dict(event="transcript", id=first.key, text="失败的 A"))
+            self.wait_for(lambda: not p.dictation.sessions)
+            self.assertTrue(p.retry.isVisible())
+
+            # User switches textbox to older history item -> retry hides and stale binding clears.
+            with patch("voice.desktop.QInputDialog.getItem", side_effect=lambda _p, _t, _l, choices, *_: (choices[1], True)):
+                p._history()
+            self.assertEqual(p.transcript.toPlainText(), "更早的历史记录")
+            self.assertFalse(p.retry.isVisible())
+
+            # Starting and stopping B must NOT resurrect A's retry button or allow resending A.
+            p.dictation.gesture("toggle")
+            p.dictation.gesture("toggle")
+            self.app.processEvents()
+            self.assertFalse(p.retry.isVisible())
+            p.dictation.retry()
+            self.assertEqual(cli.send.call_count, 1)
+            p.dictation.cancel()
 
     @unittest.skipUnless(os.environ.get("VOICE_TEST_QWEN"), "requires a public Qwen3-ASR model")
     def test_choosing_existing_model_proves_it_loads_before_enabling(self):

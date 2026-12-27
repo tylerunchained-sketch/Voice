@@ -45,6 +45,10 @@
 ```powershell
 .\VoiceCtl.exe list
 .\VoiceCtl.exe schema tts.breeze
+.\VoiceCtl.exe tts-skill
+.\VoiceCtl.exe tts-skill breeze
+.\VoiceCtl.exe asr-skill
+.\VoiceCtl.exe asr-skill omni_30b
 .\VoiceCtl.exe get tts.breeze temperature cfg_scale top_k top_p seed
 .\VoiceCtl.exe setup tts.breeze --option temperature=0.74 --option cfg_scale=1.1 --keep-selection
 .\VoiceCtl.exe set desktop speed=1.15 volume=70
@@ -64,6 +68,19 @@
 | `extension.名称` | 已安装扩展声明的设置，包括 `extension.companion` 的角色和留存选项 |
 
 以实际安装的 `list` 输出为准。`schema 组名` 包含字段名、标签、类型、范围、选项和默认值。`get 组名 字段…` 可以只读必要的参数。文件名、项目、参考逐字稿和人格资料可能包含本人信息，请勿直接粘贴到公开日志或工单。
+
+### Breeze 中英文参考音色
+
+`tts.breeze` 的 `ref_language` 默认是 `zh`。中文沿用原来的 `ref_audio` 与 `ref_text`，英文使用 `ref_audio_en` 与 `ref_text_en`。可用 `apply` 一次写入同一套的音频路径和逐字稿。切换前用 `verify` 临时选用英文核验，成功后再切换。返回的 `undo_id` 可用于撤销。
+
+```powershell
+.\VoiceCtl.exe get tts.breeze ref_language
+.\VoiceCtl.exe verify tts.breeze --option ref_language=en
+.\VoiceCtl.exe set tts.breeze ref_language=en
+.\VoiceCtl.exe set tts.breeze ref_language=zh
+```
+
+`--language` 只指定试读样句的语言。未指定时，Breeze 使用所选音色对应的语言生成样句。
 
 ### 一次修改、验证和恢复
 
@@ -108,7 +125,7 @@ if ($room -and -not $room.pending) {
 
 ### 插件
 
-陪伴扩展的影视设置属于 `extension.companion`。用 `afterimage` 开关接入，`afterimage_program` 指向可信的程序文件，`afterimage_home` 留空沿用资料库默认位置。可以分别查询、预演、应用和撤销。见[影视讨论](companion.md#影视讨论)。
+陪伴扩展的影视设置属于 `extension.companion`。用 `afterimage` 开关接入，`afterimage_program` 指向可信的程序文件，`afterimage_home` 留空沿用资料库默认位置。陪看频率也可在同一设置组通过 `game_capture_interval`、`game_send_interval`、`screen_capture_interval`、`screen_send_interval` 和 `watch_silent` 查询、预演、应用和撤销。见[影视讨论](companion.md#影视讨论)和[主动展示](companion.md#主动展示)。
 
 ```powershell
 .\VoiceCtl.exe plugins list
@@ -117,5 +134,7 @@ if ($room -and -not $room.pending) {
 .\VoiceCtl.exe setup tts.my_voice --from "E:\Models\MyVoice"
 .\VoiceCtl.exe verify tts.my_voice --text "你好，今天风很轻。"
 ```
+
+随包插件可用 `plugins install companion` 或 `plugins install ming-tiny` 离线安装。Ming 的参数用 `schema tts.ming-tiny` 查询，原生表达说明用 `tts-skill ming-tiny` 读取。卸载用 `plugins remove voice-ming-tiny`。
 
 例子里的插件名和参数由实际安装包决定。首次安装后新命令立即可用。已运行的 Voice 从托盘完全退出并重新打开后加载新插件。开发自定义后端可参考[插件约定](plugins.md)和[可运行示例](../examples/voice_demo/README.md)。使用者只需告诉 Agent 要接入的模型或希望达到的效果，Agent 可以自己查询各个字段。

@@ -15,6 +15,7 @@ class ChannelOutput:
         self.controller = self.writer = None
         self._text = {}
         self._snapshots = {}
+        self._progress = {}
         self.extensions = None
         self._turn = None
         self._resampler = None
@@ -69,8 +70,11 @@ class ChannelOutput:
         audio = self._resampler.push(floats(pcm), self.runtime.volume, final=final)
         if not audio:
             return
+        event = {"type": "pcm", "gen": turn.playback_gen_id, "pcm": audio}
+        if target := getattr(self.controller, "buffer_target_ms", None):
+            event["bufferMs"] = target(turn, self._sent - self._played)
         self._sent += len(audio) / 192
-        self.enqueue({"type": "pcm", "gen": turn.playback_gen_id, "pcm": audio})
+        self.enqueue(event)
 
     def finish_audio(self, turn):
         if self._turn == turn:
@@ -88,6 +92,7 @@ class ChannelOutput:
             self._control(turn, "stop")
 
     def stop(self, turn):
+        self._progress.pop(turn.turn_id, None)
         self._text.pop(turn.turn_id, None)
         if self._snapshots.pop(turn.turn_id, None) is not None:
             self._control(turn, "cancel_text")
@@ -101,6 +106,20 @@ class ChannelOutput:
         if self._turn == turn:
             self._control(turn, "resume")
 
+    def publish_progress(self, turn, stage, *, refresh=False):
+        if (not turn.discord_channel_id or not getattr(self.channel, "text_enabled", True)
+                or not getattr(self.channel, "partial_replies", False)
+                or not refresh and self._progress.get(turn.turn_id) == stage):
+            return
+        label = {"waiting": "还在处理，请稍等…", "compacting": "正在压缩上下文，完成后会继续回答…",
+                 "resuming": "上下文已压缩，正在继续回答…"}[stage]
+        self._progress[turn.turn_id] = stage
+        self._snapshots[turn.turn_id] = asyncio.get_running_loop().time()
+        preview = "".join(self._text.get(turn.turn_id, ())).strip()
+        self.enqueue(dict(type="text", channel=turn.discord_channel_id,
+                          text=label + ("\n\n" + preview if preview else ""),
+                          gen=turn.playback_gen_id, final=False, progress=True))
+
     def publish_text(self, turn, delta, *, final):
         self.emit("reply", text=delta, final=final, turn=turn.turn_id)
         self._text.setdefault(turn.turn_id, []).append(delta)
@@ -109,17 +128,28 @@ class ChannelOutput:
         now = asyncio.get_running_loop().time()
         if final:
             text = "".join(self._text.pop(turn.turn_id)).strip()
-            self._snapshots.pop(turn.turn_id, None)
+            self._progress.pop(turn.turn_id, None)
+            draft = self._snapshots.pop(turn.turn_id, None) is not None
             if text and enabled:
                 event = dict(type="text", channel=turn.discord_channel_id, text=text)
                 if snapshots:
                     event.update(gen=turn.playback_gen_id, final=True)
                 if self.extensions:
                     self.extensions.expect_reply(turn, event)
+                # A separate notification has its own receipt and cannot
+                # replace the draft that was posted under this generation.
+                if draft and "gen" not in event:
+                    self.enqueue(dict(type="cancel_text", gen=turn.playback_gen_id, completed=True))
                 self.enqueue(event)
-            elif self.extensions:
-                self.extensions.voice_only(turn, text)
+            else:
+                if draft:
+                    self.enqueue(dict(type="cancel_text", gen=turn.playback_gen_id, completed=True))
+                if self.extensions:
+                    self.extensions.voice_only(turn, text)
         elif enabled and snapshots and now - self._snapshots.get(turn.turn_id, -2) >= 1.5:
+            if stage := self._progress.get(turn.turn_id):
+                self.publish_progress(turn, stage, refresh=True)
+                return
             text = "".join(self._text[turn.turn_id]).strip()
             if text:
                 self._snapshots[turn.turn_id] = now
@@ -150,8 +180,12 @@ class ChannelOutput:
                 return
             self._played = max(self._played, float(event.get("ms", 0)))
             self._advanced.set()
+            underruns, gap = event.get("underruns"), event.get("gapMs")
             await self.controller.handle_event(
                 StreamEvent.for_turn(turn, EventKind.PLAYBACK_CURSOR, position_ms=self._played,
+                                     playback_started=event.get("started") is True and self._played > 0,
+                                     underruns=underruns if type(underruns) is int and underruns >= 0 else None,
+                                     gap_ms=gap if type(gap) is int and gap >= 0 else None,
                                      uncertain=bool(event.get("uncertain"))))
             if event["type"] == "drained":
                 self._turn = None

@@ -85,7 +85,9 @@ def check_contract(kind, name):
         check_method(engine, "stream_context", 2, ("prompt", "interaction"))
         methods.append("stream_context")
     optional = {"fields": 0, "configure": 1, "start": 0, "close": 0}
-    optional.update({"agent": {"interrupt_turn": 1}, "tts": {"cancel_and_retire": 1},
+    optional.update({"agent": {"interrupt_turn": 1},
+                     "asr": {"asr_protocol": 0, "asr_skill": 0},
+                     "tts": {"cancel_and_retire": 1, "tts_protocol": 0, "tts_skill": 0},
                      "channel": {"send_event": 1}}.get(kind, {}))
     for method, nargs in optional.items():
         if hasattr(engine, method):
@@ -93,7 +95,26 @@ def check_contract(kind, name):
     if hasattr(engine, "fields") and inspect.iscoroutinefunction(engine.fields):
         raise TypeError("fields() 必须同步返回配置项")
     fields = list(engine.fields()) if hasattr(engine, "fields") else []
-    return {"kind": kind, "name": name, "methods": methods, "fields": check_fields(fields)}
+    report = {"kind": kind, "name": name, "methods": methods, "fields": check_fields(fields)}
+    if kind == "asr":
+        from voice.asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_for
+
+        display = plugins.label("asr", name)
+        protocol = asr_protocol_for(engine, name=name, label=display)
+        skill = asr_skill_for(engine, name=name, label=display, strict=True)
+        report["asr_protocol"] = protocol.to_dict()
+        if skill is not None:
+            report["asr_skill_revision"] = skill.revision
+    if kind == "tts":
+        from voice.tts_skill import protocol_for, skill_for
+
+        display = plugins.label("tts", name)
+        protocol = protocol_for(engine, name=name, label=display)
+        skill = skill_for(engine, name=name, label=display, strict=True)
+        report["tts_protocol"] = protocol.to_dict()
+        if skill is not None:
+            report["tts_skill_revision"] = skill.revision
+    return report
 
 
 async def check_sample(kind, name, options, *, text=None, wav=None):

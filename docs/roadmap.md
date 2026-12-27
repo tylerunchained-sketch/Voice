@@ -1,5 +1,27 @@
 # Voice 迁移与验收清单
 
+## 0.4.0 公开版验收
+
+以 0.3.0 的使用方式为基线。默认仅启用 Windows 系统语音。插件与引擎说明随包提供，模型、账号、声音和个人资料由使用者自行准备。实际构建的文件摘要、测试范围和未测项目随发行附件记录。
+
+| 用户操作与预期结果 | 旧行为和修复 | 证据 |
+| --- | --- | --- |
+| 连续听写后找回前一条，受保护的剪贴板原样保留 | 旧实现会在后一次录音开始后漏报前一条，慢速应用还可能在剪贴板恢复后粘贴到受保护的原文。现按会话保留状态，受保护内容不读取正文、不触发 Ctrl+V。诊断只记录进程类别和必要的状态字段，打包时排除轮转备份 | `test_dictation_ui`、`test_text_input`、`test_packaging`。按键和剪贴板使用替身 |
+| 交替使用不同 ASR 和合成引擎，保持文字原样，语气只作用于指定句子 | 移除核心对单个引擎的假设。Ming 按原生标签集合处理，普通的 `[OK]` 等照常合成，首句指令不再延续到后文 | `test_asr_skill`、`test_tts_skill`、`test_ming_tiny` 和 `test_voice_routes` |
+| 可选安装 Ming，失败后能释放并重试 | 托管服务用独立进程和本次启动的凭据，参考逐字稿走私有管道。旧进程退出后不复用失效的引擎，主进程退出时清理所属子进程 | 真实 Windows 子进程及本机替身推理，检查多次加载、取消、身份不匹配、关闭与恢复。未测真实 CUDA 推理和人声听感 |
+| 误收音期间静音或卸载，原回复只继续显示文字，识别和频道仍可用 | 暂存的回答过去仍可恢复播报。现在同步停止合成并等候插件释放。慢插件取消后仍按原频道归属控制，释放失败明确提示，保留手动重试 | `test_controller`、`test_service`、`test_channel`、`test_desktop`，含独立工作进程、离屏面板和内存音频 |
+| 取消预加载、切换引擎或关闭异常后再次卸载，只有真正释放后才显示成功 | 先前引擎从选择列表移除后会丢失关闭错误。现在保留失败记录，重试未完成的清理，不干扰仍有其他使用方的引擎。工作进程分离后按实际持有者复用已加载的频道语音 | `test_lifecycle`、`test_runtime`、`test_service`、`test_desktop`，覆盖启动失败、关闭取消、重复释放、跨进程回执和重试 |
+| 切换合成引擎时保持面板和频道状态一致 | 原引擎退出前加载失败时保留它。若原引擎已退出，新引擎在接入频道前失效或用户取消切换，停止自动朗读并允许重试。清理也失败时显示「卸载未确认」 | `test_channel` 与 `test_desktop` 使用替身复现两次启动之间退出、中途取消、清理失败和重试 |
+| 短暂掉线可以恢复，离开、移出或权限失效后结束原陪看 | 断线时的离场或面板操作可能被略过。现在按事件顺序撤销，重新核对成员及语音频道权限，迟到的面板回执不会覆盖后续退出 | `discord_bridge.test.cjs`、`test_companion_lifecycle`。真实频道送达和实际画面待测 |
+
+## 开发阶段记录
+
+2026-12-26 语音合成卸载。桌面与频道共用模型时，原面板只释放桌面引用便显示“已卸载”。手动卸载现停止本轮音频并释放两处引用，识别、频道连接和文字回复保留。重连、静音切换和后台朗读不会重新加载，点“加载”后恢复，正常重启继续按原启动设置加载。改参数时的内部清理只释放桌面引用，其他会话仍占用时显示“仍有会话使用中”。外部自行启动的服务仍由其所有者管理。隔离验收见 test_channel、test_service、test_desktop，覆盖播报中卸载、取消、重试与启动设置。线上发言与播报听感未测。
+
+补充回归覆盖连续两次误收音、暂停释放后立刻再次收音、清理进度时消息被删除或无法编辑、陪看通知单独投递。要求首段声音只播一次且能回到空闲，进度清理失败不掉线，独立通知结束旧进度，不覆盖可能已经送达的回答。见 `test_controller`、`test_channel`、`discord_bridge.test.cjs`。
+
+Discord 语音验收补充（2026-12-22）。本人说完一句，助手尚未开口时误触发收音，空结果、语气词、幻觉或识别失败应自动接着回答。保留原请求，等有效插话再替换，不能重放工具或绕过停止、切频道、重置。压缩开始或等待 8 秒时，在原回复位置显示文字进度，最终正文与播报不混入提示。覆盖见 `test_controller`、`test_companion_computer`、`test_agent_protocol`、`discord_bridge.test.cjs`。隔离 Codex 续聊与窗口复原见 `test_companion_codex`。实际 Discord 听感及线上长对话仍待验收。
+
 目标是在独立 Windows 应用中保留成熟版的日常操作和实际听感。用户自己选择模型、声音、Agent、项目与渠道。只用转录、只听朗读、完整实时对话都应可行。私人身份、真实记忆与日记、专属素材、项目绑定和个人迁移工具不随产品分发。通用的记忆、阅读、独处和主动联系能力作为官方可选开源扩展随项目维护，安装后仍在同一个 Voice 中使用。
 
 从干净的预览版开始，按功能提取代码、解耦依赖、复用测试。表内来源是参考实现的模块或测试名，不是运行依赖。任何阶段都不能把暂时缺失的功能改写为可选目标。原有 7 项测试只覆盖基础面板、插件发现、整段任务、取消与系统合成。
@@ -22,7 +44,7 @@
 | 14 | Discord 自选文字与语音频道，可对话和插话，与桌面会话隔离 | 渠道适配、桥接与隔离测试，解耦 | `discord`、`channel`、`bridge`、`attachments` 支持选择频道和用户、收发、语音及打断。`test_channel`、`test_attachments`、`test_sessions` 与 Node 测试覆盖协议、Opus、权限变化、队列、撤销、重连和隔离。线上 DAVE 协商与实际送达待测。 |
 | 15 | 第三方按稳定接口接入 ASR、TTS、Agent 与渠道，附配置、示例、兼容测试 | 插件规范和测试，新增 | [插件约定](plugins.md)、`tools/check_plugin.py` 和两个独立示例可用。`test_plugin_contracts` 核验四种入口、配置、关闭、故障与安装包。真实 Piper 到 Zipformer、内存回环已测。 |
 | 16 | 下载 Windows 包直接打开，无需 Python、账号或强制下载模型；可装、更新、移除插件 | 独立分发、干净环境验证，新增 | [便携版构建](packaging.md) 检查桌面、插件管理器和 VoiceCtl 三个入口、中文路径、隔离运行时、离线 wheel 安装、更新、移除和回滚。`test_packaging` 核验冲突、依赖锁定、配置占用和校验。独立干净 Windows 机器上的体验待测。 |
-| 17 | 可公开的仓库、历史和产物，检查私有绑定、素材、依赖许可、发布说明 | 发布检查，新增 | Voice 自有代码采用 [MIT](../LICENSE)。程序包列出实际依赖及许可，配套 Qt 源码压缩包。源码和历史按发布分支检查，程序包按文件清单验证。签名、推送和公开发布未执行。 |
+| 17 | 可公开的仓库、历史和产物，检查私有绑定、素材、依赖许可、发布说明 | 发布检查，新增 | Voice 自有代码采用 [MIT](../LICENSE)。程序包列出实际依赖及许可，配套 Qt 源码压缩包。源码和历史按发布分支检查，程序包按文件清单验证。公开版本和各批次验收记录见 [GitHub Releases](https://github.com/tylerunchained-sketch/Voice/releases)。本地构建的启动器未签名。 |
 | 18 | 不装 CapsWriter，Voice 直接调用 Qwen3-ASR 或 Omni。右 Alt 单击开始，再按停止，不因按键重复触发；保留顶部不抢焦点的录音中、计时 / 05:00、右 Alt 停止。到时保留转录，不发送。普通输入框原位输入，T3 直聊主对话发送，草稿和 Side Chat 只填文字 | RecordingIndicator、原快捷键与 T3 客户端行为，原生集成 | `dictation_ui`、`qwen_asr`、`text_input` 已接通。便携包、内嵌 Python 和真实 Qwen3-ASR 通过输入、回执和五分钟实时时钟测试。`test_dictation_text` 覆盖可选热词、简繁、标点和替换。真实物理按键、设备及应用间输入待测。 |
 | 19 | Agent 发现、配置、试跑、切换、查证和撤回 ASR / TTS，桌面面板调整的选项均可管理 | 同一份参数定义、配置事务、独立推理和常驻模型复用 | `test_onboarding`、`test_settings_cli`、`test_preload` 已验证空白配置、目录、离线导入、下载替身、失败恢复、运行中修改、撤销冲突和重启。`test_portable_flow` 已从空白 ZIP 通过 `VoiceCtl.exe` 安装两个示例引擎，用真实模型识别、合成、重开、撤销与回退。 |
 | 20 | 同一段带情绪的语音，听写正文、直接投递、填入、复制、重试均为干净文字，Discord 可见转录不带语气，模型输入保留语气。用户亲手输入的方括号保留 | 分段识别、听写、会话控制器、渠道和 Agent 输入 | `test_voice_routes` 用同一识别序列逐项比对 T3 替身进程实收、输入框、重试、剪贴板、Discord 事件、Agent 和合成请求。真实客户端投递待授权。 |
@@ -112,6 +134,100 @@
 ## 0.3.0 发行验收
 
 新解压的程序应直接使用系统语音。右 Alt 单击起停，直聊、自动连接和预加载由用户自行开启。安装陪伴扩展后仍应由用户决定是否启用及绑定。此前打包检查只确认扩展未启用，且会直接写入测试配置名，可能掩盖误带的配置标记。`tools/package.py` 现在先检查原始目录，再在隔离配置中通过 VoiceCtl 逐项核对上述开关、引擎、影视资料路径和桌面授权。每次构建的结果与未测项目见同批次验收记录。
+
+## Discord 语音恢复与连读（0.3.1）
+
+重建连接等待离场回执时，如果机器人被移往其他频道，取消待执行的自动加入。接收流已销毁但订阅表未清理时，即使传输就绪也要继续检查恢复超时。两种时序均已在修复前用虚拟时钟复现，并加入桥接回归测试。
+
+双方留在原频道时，短暂故障后应能继续说话。此前 SDK 单次报错或接收流关闭会直接触发离开。改为按连接状态处理、重建接收流，保留移出、主动退出与加密检查。用 `discord_bridge.test.cjs` 模拟暂断、重试、移出、重复失败和恢复。
+
+日常长回复不应只念一句就等后文。此前陪伴扩展先交付首句，余文整轮结束才核验。0.3.1 先用整轮核验后起播的方式避免首句孤立，等待移到了开播前。后续改进见下节。`test_controller` 验证长等待后的追问与短间隔续说分开处理，均保留前文。
+
+## Discord 逐段播报（2026-12-22）
+
+用户说完后，正常生成的长答复应尽早出声，边生成边连续播放。插话后，已播、可能听到和未播内容分别保留。未修改人格或开场措辞。陪伴扩展按标点检查累积的原文、显示和朗读内容，控制器按最近文字速度和已合成但未发出的音频量调整分句。沿用单回合有界队列、Breeze 按序 flush、音频背压和取消机制。无速度样本时保持原有 100 毫秒预缓冲，慢速时最高 480 毫秒，短段等待上限随之从 60 调整到 240 毫秒，结束后直接送完。
+
+同机实时时钟对照0.3.0 首句版与后续开发阶段的整轮等待版。匿名输入共 11 句 110 字符，每 200 毫秒一个字符。Breeze 本机 WebSocket 替身每段等 120 毫秒，每字符给两块 100 毫秒测试 PCM，约每 13 毫秒给一块。经过实际客户端、1 倍速处理、重采样、Node 桥和 Opus 编码，接收端在内存计时。三次拼回合成请求均与输入逐字一致。
+
+| 相对开始时间（毫秒） | 历史首句版 | 修改前 | 修改后 |
+| --- | ---: | ---: | ---: |
+| 首个文字增量 | 210 | 201 | 206 |
+| 替身收到首段 flush | 2209 | 22016 | 2215 |
+| 渠道首块 PCM | 2332 | 22147 | 2335 |
+| 首包发出 | 2365 | 22172 | 2386 |
+| 模型流结束 | 22013 | 22013 | 22005 |
+| 播放完成回执 | 43451 | 45386 | 27650 |
+
+历史版首句后断流 17728 毫秒，另两版均未观察到发包中断。新版合成 9 段，首帧 2335 毫秒，8 处段间静音均为 270 毫秒，缓冲耗尽 0 次。`discord_audio.test.cjs` 另用虚拟时钟模拟首批 100 毫秒、第二批第 175 毫秒到达，固定缓冲耗尽一次，慢速预缓冲耗尽零次。另用三句话每 50 毫秒一字，第 12 字后故意停 5 秒，记录耗尽一次、恢复耗时 3433 毫秒，接收端测得 3423 毫秒。
+
+复核中用锁竞争复现误收音后吞句或合成提前退出，以及校验和登记之间打断丢失未播句。现在生产者拿锁后重查挂起状态，打断快照包含已交付但尚未登记的内容和未闭合标记前的正文。用 `test_controller` 与 `test_companion_computer` 覆盖生成、合成、首块 PCM、结束事件与打断竞态。用 `test_companion_output` 覆盖跨块复合标点、引号、核心点闭合、代码与后段回执过滤。长分句可先交给 TTS，显示端暂留逗号，若后半句被过滤可正确收句。
+
+`test_companion_codex` 用实际 Codex 和阻塞的本机 Responses 端点检查首句提前合成。`test_companion_computer`、`test_companion_output`、`test_controller` 覆盖后续分段、语气、过滤、打断和诊断。以上结果未验证真实模型推理、Breeze 参考人声、在线 Discord 或远端听感。实际延迟需在配套版本启用后另测，指标见[语音延迟](discord.md#查看语音延迟)。
+
+### 逐段播报的三个边界
+
+- 操作对象在逗号之后才出现时，先保留可能构成回执的动作，等对象明确再过滤。例如“然后我已经帮你关闭了，游戏模式。”不会提前读出半句，前后的正常句子保留句末标点。英文句号后的空格也会保留。
+- 前文含未确认回执、末尾是完整的 Markdown 代码块时，闭合围栏后无需额外换行。保留可显示的代码，朗读跳过代码。未闭合的围栏不按完整代码块处理。
+- 已核验分句以 Python 等英文词结尾时，暂留给显示端的逗号或分号也能确定词尾。达到分句长度即可提交合成，Dataset、offset 的词尾不会被当成操作动词 set。分块到达的网址、路径和长标识符仍跳过朗读。
+
+`test_companion_output` 核对显示和朗读，`test_companion_computer` 让模型等到本机 Breeze WebSocket 替身收到以 Python 结束的分句后才继续生成。另用 37 组匿名文本逐个移动分块位置，按 30、60、96 三档分句目标检查了 3417 种组合。未使用真实频道或模型权重。
+
+### Breeze 中英文参考音色
+
+在「配置 → 音色」选中文或英文，音频路径和逐字稿一起切换。旧设置直接作为中文使用，两套可分别编辑，保存时保留另一套和原调音。已连接的同一 Breeze 会话在下一次合成时应用新选择，当前播报保持原声。切换无需重新连接 Discord 或加载权重。
+
+`test_desktop` 覆盖旧值、切换草稿、试听样句、缺项、重开和取消。`test_settings_cli` 与 `test_onboarding` 检查查询、切换、验证和选择性撤销。`test_breeze` 在本机 WebSocket 替身上核对中文、英文、中文的实际注册参数与起播请求，覆盖播报中切换、旧连接消息和服务地址不一致。主观听感仍需本人试听。
+
+### 游戏模式与屏幕陪看自定义频率、缓存去重、静默观察与自然表达（2026-12-24）
+
+用户希望自定义游戏模式和屏幕陪看的截图间隔与批量发送最短间隔，支持语音动态调整，定时画面先在内存缓存并做相似度去重（画面未变化时不重复发图），定时观察默认静默吸收不主动插话，同时去掉机械固定回执，把开关状态、剩余时间和频率参数做成模型可随时查询的实时状态，让助手用自己的话回复。
+
+- 面板「陪看」与 `VoiceCtl` 共用 `game_capture_interval`、`game_send_interval`、`screen_capture_interval`、`screen_send_interval` 和 `watch_silent`（默认开启）。
+- `daily_view` 采样时生成 32×32 灰度指纹并做均值差与变化像素比例判断，画面停留在同一处时跳过入队与发送；变化画面按时间顺序在内存缓存（单批上限 8 张），到发送间隔时批量静默送入当前会话，发送计时锚定发包起点且不因推理耗时漂移；本人开口时用最新相似帧更新时间戳并在回合完成且图片未被超时移除时才提交消费，中断、失败或超时丢图均不误消缓存。指定 `game_exe` 路径独立按采集前扣减预算严格上限 3 帧。
+- `voice_view` 升级至 v3 支持 `configure` 与随时只读 `status`，并与 `recall_context`（`陪看：{...}`）及直接口令路径统一受单轮写入互斥、显式口令参数优先与数值范围约束，日常自然表达与 ASR 识别标点差异交由模型自主判断，兼容 v0/v1/v2 旧 Codex 会话和文字频道（v0 旧会话开启/续看仍保留原口令直启路径）；双向调频立即按上次采集/发送时刻重算下一次触发时间，并通过白名单 `extension_settings` 仅允许同步四个陪看间隔字段到本机配置（配置窗口打开时不覆盖未保存草稿，畸形类型直接忽略）。
+- 游戏模式、屏幕陪看、续看、停止、查询、调频、陪玩、跟随、指定程序启动与看一眼均将核验后的实时状态交给模型自由表达；主屏陪看与单帧测试继续等待本轮语音实际播完（非纯隐藏文本）或绑定文字送达后再启动采集，说「别看了」先立即停采再由模型自然回复；`daily_output` 按细粒度 `view_claims`（切换或停止时同步撤销旧权限）并在谓词局部范围核对陪看间隔前缀，放行已核验的陪看表达，拦截未核验的陪看/记忆/提醒/新开对话/本机路径声称。
+- `test_companion_lifecycle.ScreenTests`、`test_companion_output`、`test_companion_codex`（真实 `codex.exe` 隔离回环）、`test_desktop` 与 `test_settings_cli` 覆盖缓存、去重、静止旧帧替换、超时丢图不误消、中断保帧、指定程序三帧预算、主屏播完/送达门控与自然表达、语音/文字与复合时长调频、静默观察、双向调频、慢观察重叠、v0/v2 旧会话兼容与单轮防重、局部谓词细粒度过滤、白名单与畸形事件防护，以及 `VoiceCtl` 实测 schema/set/get/undo。真实游戏画面与线上语音听感待本人实测验收。
+
+### 游戏模式抗断连、设置热更新、窗口绑定与打断持久化（2026-12-25）
+
+线上长对话排查发现四类根因导致游戏模式频繁中断、隐性暂停或配置回退：短暂语音自动恢复（如 `gateway_lost`、`transport_lost`）即触发 `voice_epoch` 递增并终止持续陪看；在桌面面板修改陪看间隔触发全量 `reconfigure()` 销毁扩展并静默关闭陪看；开口时游戏尚未切到前台被 `onset` 拒绝，或误绑其他最大化窗口后持续 `paused` 且状态未暴露绑定程序与暂停原因；Discord 渠道切换插话打断未持久化到配置；以及 `voice_metrics.image_inputs` 统计早于陪看插图、`turn_diag` 缺少断连细粒度状态码。
+
+- `ExtensionHost` 将一次性回合防重计数 `voice_epoch` 与持续陪看会话 `voice_session` 分离，对 `transport_lost`、`receiver_retry`、`gateway_lost`、`session_restart` 提供有界恢复宽限（单次 20 秒、连续上限 35 秒）。恢复期间暂停采样不取图、保留已缓存帧，恢复 `ready` 后自动续跑；用户离场、被移出、手动静音、离开或宽限超时仍立即结束陪看。
+- `ExtensionHost.reconfigure` 与 `CompanionRuntime` 支持仅修改四个陪看间隔和 `watch_silent` 时的原地热更新，不销毁 `SharedView` 或撤销授权，且 `ChannelSession.update_extensions` 深拷贝入参、语音调频同步回写会话快照以免与面板改动互冲；改动其他安全或人格选项仍走全量重建。
+- `SharedView` 在实时状态与说明中暴露 `window_process`（仅文件名，不含本地路径）、`window_title` 与 `pause_reason`（`voice_recovering` / `window_not_foreground`）；同时记录发言结束时的前景最大化窗口 `utterance_window`，允许说一半切回最大化游戏再开启，仍拦截模型思考期间切窗；`daily_view.maximized_foreground` 兼容无边框全屏的 1 像素 DPI 舍入与负边距窗口框，继续拒绝非全屏小窗。
+- Discord 渠道切换 `barge` 同步发出白名单 `settings` 事件并在 `desktop.py` 持久化回 `barge` 开关。
+- `voice_metrics.image_inputs` 移至 `screen.prepare()` 之后统计；`bridge.cjs` / `media.cjs` 与 `CompanionRuntime.voice_diagnostic` 在 `turn_diag.eou_reason` 记录严格白名单/ASCII 格式的断连细粒度码（如 `shard_reconnecting`、`guild_unavailable`、`ready:no_dave`、`disconnected:4006`、`ECONNRESET`），不记录异常正文。
+- 回归覆盖见 `test_companion_lifecycle.ScreenTests`、`test_companion_lifecycle.DailyViewTests`、`test_companion_computer`、`test_sessions`、`test_desktop` 与 `discord_bridge.test.cjs`（Python 802 项通过、Node 65 项通过）。真实线上 Discord 长时间语音与实际游戏窗口热更新待更新运行包后实测验收。
+
+### 模块化 TTS 协议与按需原生 Skill（2026-12-25）
+
+此前 Breeze TTS 2 的语气预设、别名表、长叹规避及整段提示词（`CONTINUOUS_DELIVERY_CONTEXT`）硬编码在 Voice 核心与陪伴扩展中，导致接入其他支持原生副语言或自由风格指令的引擎（如 Ming-3.0-tts-tiny）时被迫经过中间翻译层，且普通纯文本引擎每轮也会附带无关的 Breeze 提示词。
+
+- 新增 [tts_skill.py](../voice/tts_skill.py) 定义引擎中立的 `TTSProtocol`、`TTSSkill`、按需加载与 12 位 SHA-256 内容版本号校验；在 `voice.v1.tts` 契约中新增可选同步方法 `tts_protocol()` 与 `tts_skill()`（并支持第三方插件包自动发现同级 `SKILL.md`），未声明协议的插件沿用纯文本路径。
+- 将 Breeze 专属预设、别名、`cue_seed`、`pace_long_sigh`、`。`→`……` 等规避逻辑从核心移入 [breeze_protocol.py](../voice/breeze_protocol.py)，随包提供内置原生 [Breeze Skill](../voice/skills/breeze/SKILL.md)；`VoiceProtocolParser`、`SentencePause`、`Speech`、`SessionController`、`LocalOutput.read` 与陪伴扩展 `daily_output` 统一按当前活跃 TTS 的 `TTSProtocol` 驱动，支持 `none` / `presets` / `free` 三档模式及 `<!-- tone: ... -->`（兼容 `<!-- direction: ... -->`）+ `<!-- cue: ... -->` 原生透传。
+- 陪伴扩展日常与读书会话改为在上下文中仅注入 1–2 行当前 TTS 引擎动态索引与 Skill 版本号，复用既有 `recall_context(topic='语音：{"action":"skill"}')`（支持 `known` 同版去重）按需读取原生 Skill，兼容新旧 Codex 会话且不新增工具定义；无工具会话（桌面/普通 Discord/技术频道）自动回落到当前引擎自带的精简提示或空提示；`VoiceCtl tts-skill` 与 `tools/check_plugin.py` 同步支持查询与契约检查。
+- 提供面向 `extensions/ming_tiny` 的原生 [Ming-3.0-tts-tiny Skill 模板](tts-skills/ming-tiny-SKILL.md)（完整列出 14 种原生副语言标签与自由风格指令用法及插件侧对接示例）。
+- 回归覆盖见 `test_tts_skill`、`test_protocol`、`test_breeze`、`test_companion_output`、`test_voice_routes`、`test_controller`、`test_plugin_contracts` 与 `test_packaging`（全量 Python 819 项通过、20 项硬件/模型环境测试按条件跳过）。当时尚未接入 Ming。当前版本的插件验收见本页 0.4.0 记录，真实多引擎听感待测。
+
+### 右 Alt 听写重叠转录保护、识别中提示、剪贴板粘贴加固与诊断日志（2026-12-26）
+
+实机使用 `Qwen3-Omni-30B` 长段右 Alt 听写时，释放右 Alt 后顶部录音条立即消失且无「识别中」反馈，用户误以为已完成并切往面板查看，既破坏当前输入框焦点校验导致改为保留不自动填入，又在面板只看到前段 `partial` 或旧记录；此时立刻再按右 Alt 补录会提前覆盖 `DictationUI.latest`，使前一条尚未解码完的转录或报错既不更新「最近转录」也不弹窗提示，看起来像丢失了整段录音。此外，长录音期间麦克风流在 `stop()` 时未立即释放硬件句柄、`latency="low"` 易在重 CPU 推理时触发偶发 `input_overflow`、剪贴板粘贴 `_stage` 遇瞬时占用无重试且对 Windows 剪贴板历史策略标记回落到 `VK_PACKET`，以及缺少隐私安全的听写诊断日志导致无法回溯异常原因。
+
+- `DictationUI` 新增不抢焦点、点击穿透的顶部被动指示条 `ProcessingIndicator`（保持原 `RecordingIndicator` 释放与 5 分钟到时即隐的既有契约），仅在释放后仍有解码/投递任务时显示「识别中… 保持当前输入框焦点」；同时立即刷新面板状态文案。
+- 修复 `DictationUI._finish` / `handle` / `retry` 的重叠会话吞字、重试夺权与静默丢错：后一条录音尚未产出文本时，前一条完成后立即更新「最近转录」；前一条未自动输入（`held` / `limit` / `error` / `failed` / `unknown`）时必弹通知并按会话绑定未查看保留标记，待后一条覆盖文本框时在状态栏提示「上一条未自动输入的转录已在『历史』保留」，且无文本错误不再静默吞掉；重试旧会话不再改写 `latest`；会话级缓存最后一份 `partial` 供工作进程异常退出时保留前段；`VoicePanel` 为「历史」按钮显示条数、展示时间与状态，并在打开选择框时冻结快照避免新转录到达导致索引错位。
+- `Microphone.stop()` 在排空缓冲后立即关闭底层输入流句柄，并移除听写流的 `latency="low"` 以降低 Windows 下 `llama-server` CPU 峰值导致的偶发丢帧。
+- `text_input.paste_text` 在 `_stage` 增加 `OpenClipboard` 短重试、可完整还原的允许标记在恢复或回滚时原样保留。禁止历史或云同步、包含排除标记、富文本、图片、文件或无法无损还原时使用 `VK_PACKET`，并将粘贴后等待时间由 150ms 增至 250ms。
+- 新增隐私安全的轮转诊断日志 [dictation_log.py](../voice/dictation_log.py)（落盘于配置目录 `logs/dictation-<profile>.log`，仅按白名单记录会话时序、字数、焦点/路由失败码与投递状态，绝不记录转录正文、原始异常正文、进程 `stderr` 或凭据，并使用 `os.replace` 轮转）。
+- 回归覆盖见 `test_dictation_ui`、`test_text_input`、`test_runtime`、`test_dictation`、`test_desktop`、`test_service` 与 `test_packaging`。真实 T3 Code 新建草稿长段右 Alt 听写仍待实测验收。
+
+### 模块化 ASR 能力协议与按会话变更注入（2026-12-26）
+
+此前核心分块与清洗逻辑（`OMNI_CHUNK_SECONDS`、中性语气词过滤、方括号标签白名单）及陪伴扩展记忆/陪看提示写死了 Omni30B 的语气标注假设，而实时对话本身并未向模型动态声明当前活跃 ASR 的身份与输出特性，切换为纯文本 ASR 或第三方自定义标注格式时容易失配，且不适合每轮重复刷屏提示。
+
+- 新增 [asr_skill.py](../voice/asr_skill.py) 定义引擎中立的 `ASRProtocol`、`ASRSkill`、`ASRSessionTracker` 与可选 `SKILL.md` 自动发现；在 `voice.v1.asr` 契约中新增可选同步方法 `asr_protocol()` 与 `asr_skill()`，未声明协议的插件沿用原有识别接口。
+- 将 Omni30B 的中性语气词过滤、标签正则与内置说明 [omni_30b/SKILL.md](../voice/skills/omni_30b/SKILL.md) 归位至 [local_asr.py](../voice/local_asr.py)，并为 `qwen3_asr`、`capswriter`、`transducer` 补齐纯文本 `ASRProtocol` 声明；`asr_chunks`、`capture`、`controller` 与 `conversation` 统一按当前活跃 ASR 协议驱动分块长度、标注渲染、别名发现及 `asr_engine` 诊断记录，误触发/附和过滤改用无标注正文 `speech_text`。
+- `SessionController` 按真实会话身份（频道、陪伴 `session_key` 与驱动后端）及代次围栏跟踪当前运行期内已告知模型的 `(engine, state_revision)`：仅在首次语音输入、会话内切换 ASR、语音被文字补充合并、真实 `new_session`、扩展重建或 Codex 上下文压缩（含技术频道 `compacted=True`）后注入一次对应 ASR 的上下文说明（仅在当前代次回合完成后提交，防止流式响应期间压缩重置被延迟提交覆盖；进程重启恢复既有会话时首轮语音会重新校准一次）；未声明协议的旧插件采用稳定中性说明，不因单句是否带标签反复宣布切换；陪伴扩展 `recall_context(topic='识别：{"action":"skill"}')` 绑定当前回合实际 ASR 快照并在刚切换时标明 `next_engine`，同时移除 `recollections.py` 基于方括号猜测语气的逻辑与 `view.py` 对声学标签的硬编码假设；`VoiceCtl asr-skill` 与 `tools/check_plugin.py asr` 同步支持查询与校验。
+- 回归覆盖见 `test_asr_skill`（21 项）、`test_voice_routes`、`test_controller`、`test_agents`、`test_agent_protocol`、`test_protocol`、`test_discord_settings`、`test_local_asr`、`test_long_form_asr`、`test_companion_memory`、`test_tts_skill` 与 `test_packaging`（含陪伴扩展依赖环境下全量 Python 853 项通过、20 项硬件/模型环境测试按条件跳过）。真实线上 Omni30B 与纯文本 ASR 会话内往返切换及线上 Codex 压缩事件待实机验收。
 
 ## 记录规则
 

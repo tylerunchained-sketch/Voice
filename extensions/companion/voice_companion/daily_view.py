@@ -9,21 +9,93 @@ import time
 from datetime import datetime
 
 
+from hashlib import sha256
+
+
+THUMB_SIZE = (32, 32)
+SIMILAR_MEAN_DIFF = 2.5
+SIMILAR_PIXEL_DELTA = 12
+SIMILAR_CHANGED_RATIO = 0.03
+
+
 def local_time_text(t):
     return datetime.fromtimestamp(t, zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def image_thumb(image):
+    """Build a tiny 32x32 grayscale fingerprint directly from a PIL Image."""
+    from PIL import Image
+
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    with image.convert("L").resize(THUMB_SIZE, resampling) as small:
+        return small.tobytes()
+
+
 class CapturedFrame(str):
-    """Keep capture time attached through sampling, caching and delayed turns."""
-    def __new__(cls, data, at):
+    """Keep capture time and lightweight similarity signature attached in memory."""
+    def __new__(cls, data, at, thumb=None):
         frame = super().__new__(cls, data)
         frame.captured_at = at
+        frame.thumb = thumb
+        frame.digest = sha256(data.encode("ascii")).hexdigest()
         return frame
+
+
+def frame_signature(frame):
+    """Return (sha256_digest, grayscale_thumb_or_None) for fast perceptual deduplication."""
+    digest = getattr(frame, "digest", None) or sha256(str(frame).encode("ascii")).hexdigest()
+    thumb = getattr(frame, "thumb", None)
+    if thumb is None and isinstance(frame, str) and frame.startswith("data:image/") and "," in frame:
+        try:
+            from PIL import Image
+
+            raw = base64.b64decode(frame.split(",", 1)[1], validate=True)
+            with Image.open(BytesIO(raw)) as img:
+                thumb = image_thumb(img)
+            if isinstance(frame, CapturedFrame):
+                frame.thumb = thumb
+        except Exception:
+            thumb = None
+    return digest, thumb
+
+
+def frames_similar(first, second):
+    """Return True when two frames are identical or visually unchanged."""
+    if not first or not second:
+        return False
+    digest_a, thumb_a = first
+    digest_b, thumb_b = second
+    if digest_a and digest_a == digest_b:
+        return True
+    if not thumb_a or not thumb_b or len(thumb_a) != len(thumb_b):
+        return False
+    total = 0
+    changed = 0
+    for a, b in zip(thumb_a, thumb_b):
+        diff = a - b if a >= b else b - a
+        total += diff
+        if diff >= SIMILAR_PIXEL_DELTA:
+            changed += 1
+    size = len(thumb_a)
+    return (total / size) <= SIMILAR_MEAN_DIFF and (changed / size) <= SIMILAR_CHANGED_RATIO
 
 
 def frame_time(frame):
     at = getattr(frame, "captured_at", None)
     return f"截图时间 {local_time_text(at)}。" if at is not None else ""
+
+
+def frame_times(frames):
+    if not frames:
+        return ""
+    if len(frames) == 1:
+        return frame_time(frames[0])
+    parts = []
+    for index, frame in enumerate(frames, 1):
+        at = getattr(frame, "captured_at", None)
+        if at is not None:
+            parts.append(f"第 {index} 张 {local_time_text(at)}")
+    return ("各张截图时间：" + "；".join(parts) + "。") if parts else ""
 
 
 def foreground():
@@ -66,6 +138,23 @@ def window_exists(target):
                 and pid.value == owner)
 
 
+def window_title(hwnd):
+    """Best-effort short window title for state reporting; never raises."""
+    try:
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+        user.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        handle = wintypes.HWND(hwnd)
+        length = user.GetWindowTextLengthW(handle)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(min(length, 120) + 1)
+        written = user.GetWindowTextW(handle, buf, len(buf))
+        return " ".join(buf.value[:written].split())[:80]
+    except Exception:
+        return ""
+
+
 class _MonitorInfo(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT),
                 ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
@@ -89,7 +178,9 @@ def maximized_foreground():
         if (not monitor or not user.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info))
                 or not user.GetWindowRect(hwnd, ctypes.byref(rect))):
             return None
-        if any(getattr(rect, edge) != getattr(info.screen, edge) for edge in ("left", "top", "right", "bottom")):
+        # Accept borderless fullscreen windows even with 1px DPI rounding or negative DWM borders.
+        if (rect.left > info.screen.left + 1 or rect.top > info.screen.top + 1
+                or rect.right < info.screen.right - 1 or rect.bottom < info.screen.bottom - 1):
             return None
     return target if foreground() == target else None
 
@@ -167,9 +258,11 @@ def take_frame(module, mode, target):
         if target and foreground() != target:
             raise ValueError("View changed")
         image.thumbnail((module.MAX_EDGE_PX, module.MAX_EDGE_PX))
+        thumb = image_thumb(image)
         with image.convert("RGB") as rgb:
             rgb.save(stream, format="JPEG", quality=module.JPEG_QUALITY)
-        return CapturedFrame("data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii"), captured_at)
+        return CapturedFrame("data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode("ascii"),
+                             captured_at, thumb=thumb)
 
 
 class GameWindow:
