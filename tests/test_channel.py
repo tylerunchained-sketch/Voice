@@ -47,6 +47,321 @@ def request(key=1, action="connect", *, agent="test"):
                 channel={"name": "local"}, text="desktop")
 
 
+class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.events, self.trace = [], []
+        self.host = Runtime(self.events.append)
+        self.addAsyncCleanup(self.host.close)
+        self.transport = Transport()
+        self.transport.voice_enabled = True
+        self.starting, self.finish = asyncio.Event(), asyncio.Event()
+        self.addCleanup(self.finish.set)
+        self.enterContext(patch("voice.plugins.load", side_effect=self.load))
+
+    def load(self, kind, name):
+        if kind == "channel":
+            return self.transport
+        if kind == "agent":
+            return Echo()
+
+        async def start():
+            self.trace.append(("start", name))
+            if name == "slow":
+                self.starting.set()
+                await self.finish.wait()
+            if name == "broken":
+                raise RuntimeError("model failed")
+
+        async def close():
+            self.trace.append(("close", name))
+
+        return SimpleNamespace(name=name, start=start, close=close, transcribe=lambda _: "听到语音")
+
+    async def ready(self):
+        async with asyncio.timeout(3):
+            while not any(e["event"] == "ready_channel" for e in self.events):
+                await asyncio.sleep(.005)
+
+    async def change(self, kind, name=None, *, channel_id=1):
+        key = 20 + len(self.events)
+        await self.host.receive(dict(id=key, action="load" if name else "unload", kind=kind,
+                                     channel_id=channel_id, **{"manual_" + kind: True, kind: dict(name=name)}))
+        # A shielded unload must complete even if the model never finishes starting.
+        done, _ = await asyncio.wait([self.host.task], timeout=2)
+        self.assertTrue(done, self.trace)
+        return next(e for e in self.events if e["id"] == key and e["event"] in ("done", "error"))
+
+    async def cold_unload(self, kind, preload):
+        spec = dict(name="slow")
+        if preload:
+            await self.host.receive(dict(id=2, action="preload", kind=kind, **{kind: spec}))
+            await asyncio.wait_for(self.starting.wait(), 2)
+        await self.host.receive(dict(request(), **{kind: spec}))
+        await asyncio.wait_for(self.starting.wait(), 2)
+        async with asyncio.timeout(2):
+            while not self.host.bridge.bank._opening[kind]:
+                await asyncio.sleep(.005)
+        self.assertEqual((await self.change(kind))["event"], "done")
+        await self.ready()
+        self.assertEqual(self.trace, [("start", "slow"), ("close", "slow")])
+        self.assertNotIn(kind, self.host.bank.slots)
+        self.assertNotIn(kind, self.host.bridge.bank.slots)
+        self.assertFalse(self.host.bank._active)
+        await self.host.bridge.mute(True)
+        await self.host.bridge.mute(False)
+        self.assertEqual((await self.change(kind, "quick"))["event"], "done")
+        self.assertIs(self.host.bank.slots[kind][2], getattr(self.host.bridge, kind))
+        self.assertEqual(self.trace[2:], [("start", "quick")])
+
+    async def test_unload_during_channel_tts_start(self):
+        await self.cold_unload("tts", False)
+
+    async def test_unload_while_channel_is_queued_behind_tts_preload(self):
+        await self.cold_unload("tts", True)
+
+    async def test_unload_during_channel_asr_start(self):
+        await self.cold_unload("asr", False)
+
+    async def test_unload_while_channel_is_queued_behind_asr_preload(self):
+        await self.cold_unload("asr", True)
+
+    async def connected(self):
+        spec = dict(name="large")
+        await self.host.bank.get("asr", spec)
+        await self.host.receive(dict(request(), asr=spec, asr_choices={"large": spec, "small": dict(name="small")}))
+        await self.ready()
+        return self.host.bridge
+
+    async def test_shared_asr_switch_releases_old_model_before_start_and_resumes_channel(self):
+        session = await self.connected()
+        for name in ("small", "small", "large"):
+            result = await self.change("asr", name)
+            self.assertEqual(result["event"], "done")
+            self.assertIs(session.asr, self.host.bank.slots["asr"][2])
+            self.assertEqual(session.asr.name, name)
+            self.assertIsNotNone(session.frontend)
+            self.assertEqual(len(self.host.bank._active), 1)
+        self.assertEqual(self.trace, [("start", "large"), ("close", "large"), ("start", "small"),
+                                      ("close", "small"), ("start", "large")])
+        for _ in range(2):
+            result = await self.change("asr")
+            self.assertEqual(result["text"], "已卸载")
+            self.assertTrue(result["asr_unloaded"])
+        self.assertIsNone(session.frontend)
+        self.assertIsNone(session.asr)
+        self.assertFalse(self.host.bank._active)
+        self.assertEqual(self.trace.count(("close", "large")), 2)
+        await self.transport.received.put(dict(type="voice", active=True))
+        await self.transport.received.put(dict(type="audio", pcm=b"\x00\x40" * 8000))
+        await self.transport.received.put(dict(type="text", text="hello"))
+        self.assertEqual((await asyncio.wait_for(self.transport.sent.get(), 2))["text"], "hello")
+        self.assertIsNone(session.frontend)
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+        await self.transport.received.put(dict(type="audio", pcm=b"\x00\x40" * 8000))
+        await self.transport.received.put(dict(type="commit"))
+        self.assertIn("听到语音", (await asyncio.wait_for(self.transport.sent.get(), 3))["text"])
+
+    async def test_real_channel_capture_is_protected_but_idle_listener_can_be_released(self):
+        session = await self.connected()
+        await session.frontend.feed_pcm(b"\x00\x40" * 8000)
+        self.assertIsNotNone(session.controller.active_turn)
+        result = await self.change("asr")
+        self.assertEqual(result["event"], "error")
+        self.assertIn("频道", result["text"])
+        self.assertIs(session.asr, self.host.bank.slots["asr"][2])
+        self.assertEqual(self.trace, [("start", "large")])
+        await session.commit()
+        self.assertIn("听到语音", (await asyncio.wait_for(self.transport.sent.get(), 3))["text"])
+        self.assertEqual((await self.change("asr"))["text"], "已卸载")
+
+    async def test_failed_asr_replacement_keeps_text_and_allows_retry(self):
+        session = await self.connected()
+        failed = await self.change("asr", "broken")
+        self.assertEqual(failed["event"], "error")
+        self.assertTrue(failed["asr_unloaded"])
+        self.assertIsNone(session.asr)
+        self.assertIsNone(session.frontend)
+        self.assertFalse(self.host.bank._active)
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+        self.assertEqual(session.asr.name, "small")
+        self.assertFalse(self.transport.closed)
+
+    async def test_stale_channel_id_cannot_change_another_session(self):
+        session = await self.connected()
+        self.assertEqual((await self.change("asr", "small", channel_id=2))["event"], "error")
+        self.assertIs(session.asr, self.host.bank.slots["asr"][2])
+        self.assertEqual(self.trace, [("start", "large")])
+
+    async def test_session_only_asr_change_evicts_idle_desktop_copy_of_old_model(self):
+        session = await self.connected()
+        await session.adjust(session._selection(), "asr_engine", "small")
+        self.assertEqual(self.trace, [("start", "large"), ("close", "large"), ("start", "small")])
+        self.assertEqual(session.asr.name, "small")
+        self.assertEqual(len(self.host.bank._active), 1)
+
+    async def test_live_probe_blocks_switch_without_losing_the_previous_listener(self):
+        session = await self.connected()
+        probe = Engines(shared=self.host.bank)
+        self.addAsyncCleanup(probe.close)
+        await probe.get("asr", dict(name="large"), warm_only=True)
+        result = await self.change("asr", "small")
+        self.assertEqual(result["event"], "error")
+        self.assertIn("试运行", result["text"])
+        self.assertFalse(result["asr_unloaded"])
+        self.assertIs(session.asr, self.host.bank.slots["asr"][2])
+        self.assertEqual(self.trace, [("start", "large")])
+        await session.frontend.feed_pcm(b"\x00\x40" * 8000)
+        await session.commit()
+        self.assertIn("听到语音", (await asyncio.wait_for(self.transport.sent.get(), 3))["text"])
+        await probe.close()
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+
+    async def test_text_only_channel_cannot_hide_a_desktop_model_borrowed_by_a_probe(self):
+        self.transport.voice_enabled = False
+        session = await self.connected()
+        probe = Engines(shared=self.host.bank)
+        self.addAsyncCleanup(probe.close)
+        await probe.get("asr", dict(name="large"), warm_only=True)
+        result = await self.change("asr", "small")
+        self.assertEqual(result["event"], "error")
+        self.assertFalse(result["asr_unloaded"])
+        self.assertEqual(self.host.bank.slots["asr"][0], "large")
+        self.assertIsNone(session.frontend)
+        await probe.close()
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+        self.assertNotIn("asr", session.bank.slots)
+        self.assertEqual(self.host.bank.slots["asr"][0], "small")
+
+    async def test_disconnect_during_frontend_start_drops_new_desktop_decoder(self):
+        session = await self.connected()
+        await self.change("asr")
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+
+        async def opening():
+            entered.set()
+            await release.wait()
+
+        with patch.object(session, "_start_frontend", opening):
+            task = asyncio.create_task(self.change("asr", "small"))
+            await asyncio.wait_for(entered.wait(), 2)
+            stop = asyncio.create_task(self.host.close_bridge())
+            async with asyncio.timeout(2):
+                while not session._closing:
+                    await asyncio.sleep(.005)
+            release.set()
+            self.assertEqual((await task)["event"], "error")
+            await stop
+        self.assertFalse(self.host.bank._active)
+        self.assertEqual(self.trace[-1], ("close", "small"))
+
+    async def test_session_picker_cannot_retire_a_real_utterance(self):
+        session = await self.connected()
+        frontend = session.frontend
+        await frontend.feed_pcm(b"\x00\x40" * 8000)
+        await session.adjust(session._selection(), "asr_engine", "small")
+        self.assertEqual(self.trace, [("start", "large")])
+        self.assertIs(frontend, session.frontend)
+        self.assertTrue(any("正在收音" in e.get("text", "") for e in self.events))
+        await session.commit()
+        self.assertIn("听到语音", (await asyncio.wait_for(self.transport.sent.get(), 3))["text"])
+
+    async def test_session_picker_reclaims_idle_dictation_after_panel_suspension(self):
+        session = await self.connected()
+        await self.change("asr")
+        await self.host.bank.get("asr", dict(name="large"))
+        await session.adjust(session._selection(), "asr_engine", "small")
+        self.assertEqual(self.trace[-2:], [("close", "large"), ("start", "small")])
+        self.assertIsNotNone(session.frontend)
+        self.assertEqual(session.asr.name, "small")
+        self.assertFalse(self.host.bank.holds_asr())
+
+    async def test_session_failure_and_failed_rollback_leave_no_stale_decoder(self):
+        session = await self.connected()
+        with patch("voice.plugins.load", side_effect=RuntimeError("start failed")):
+            await session.adjust(session._selection(), "asr_engine", "small")
+        self.assertIsNone(session.frontend)
+        self.assertIsNone(session.asr)
+        self.assertTrue(session.asr_unloaded)
+        self.assertFalse(self.host.bank._active)
+        self.assertEqual((await self.change("asr", "large"))["event"], "done")
+
+    async def test_changing_tts_while_the_channel_starts_does_not_wait_for_the_old_model(self):
+        await self.host.receive(dict(request(), tts=dict(name="slow")))
+        await asyncio.wait_for(self.starting.wait(), 2)
+        self.assertEqual((await self.change("tts", "quick"))["event"], "done")
+        await self.ready()
+        self.assertEqual(self.trace, [("start", "slow"), ("close", "slow"), ("start", "quick")])
+        self.assertIs(self.host.bank.slots["tts"][2], self.host.bridge.tts)
+
+    async def test_failed_asr_release_prevents_overlap_and_is_retried(self):
+        session = await self.connected()
+        close = session.asr.close = AsyncMock(side_effect=RuntimeError("still exiting"))
+        for name in ("small", None):
+            failed = await self.change("asr", name)
+            self.assertEqual(failed["event"], "error")
+            self.assertTrue(failed["asr_unconfirmed"])
+            self.assertIsNone(session.frontend)
+            self.assertEqual(self.trace, [("start", "large")])
+        close.side_effect = None
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+        self.assertEqual(close.await_count, 3)
+        self.assertEqual(self.trace[-1], ("start", "small"))
+
+    async def test_asr_unload_while_tts_starts_is_respected_after_connect_and_reconnect(self):
+        params = dict(request(), tts=dict(name="slow"), asr=dict(name="large"))
+        await self.host.receive(params)
+        await asyncio.wait_for(self.starting.wait(), 2)
+        self.assertTrue((await self.change("asr"))["asr_unloaded"])
+        self.finish.set()
+        await self.ready()
+        self.assertIsNone(self.host.bridge.frontend)
+        self.assertIsNotNone(self.host.bridge.tts)
+        await self.host.receive(dict(id=1, action="stop"))
+        self.events.clear()
+        await self.host.receive(dict(request(), asr=dict(name="large"), asr_unloaded=True))
+        await self.ready()
+        self.assertIsNone(self.host.bridge.asr)
+        self.assertNotIn(("start", "large"), self.trace)
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+        self.assertIsNotNone(self.host.bridge.frontend)
+
+    async def test_cancelled_asr_swap_does_not_leave_a_closed_decoder_attached(self):
+        session = await self.connected()
+        await self.host.receive(dict(id=17, action="load", kind="asr", asr=dict(name="slow"),
+                                     manual_asr=True, channel_id=1))
+        await asyncio.wait_for(self.starting.wait(), 2)
+        await self.host.receive(dict(id=17, action="stop"))
+        result, = [e for e in self.events if e["id"] == 17]
+        self.assertTrue(result["asr_unloaded"])
+        self.assertFalse(self.host.bank._active)
+        self.assertIsNone(session.frontend)
+        self.assertIsNone(session.asr)
+        self.assertEqual(self.trace[-1], ("close", "slow"))
+        self.assertEqual((await self.change("asr", "small"))["event"], "done")
+
+    async def test_unload_during_unmute_cancels_only_the_pending_attachment(self):
+        await self.host.receive(dict(request(), tts=dict(name="slow"), muted=True))
+        await self.ready()
+        change = asyncio.create_task(self.host.bridge.mute(False))
+        await asyncio.wait_for(self.starting.wait(), 2)
+        self.assertTrue((await self.change("tts"))["tts_unloaded"])
+        await change
+        self.assertTrue(self.host.bridge.tts_unloaded)
+        self.assertFalse(self.host.bridge.muted)
+        self.assertFalse(self.host.bank._active)
+        self.assertEqual(self.trace, [("start", "slow"), ("close", "slow")])
+
+    async def test_manual_unload_preserves_receive_only_channel_and_can_resume_without_agent(self):
+        await self.host.receive(dict(request(agent=""), asr=dict(name="large")))
+        await self.ready()
+        self.assertTrue((await self.change("asr"))["asr_unloaded"])
+        self.assertFalse((await self.change("asr", "small"))["asr_unloaded"])
+        self.assertIsNotNone(self.host.bridge.frontend)
+        self.assertFalse(self.transport.closed)
+        self.assertTrue(self.transport.sent.empty())
+
+
 class ChannelTests(unittest.IsolatedAsyncioTestCase):
     async def start_voice(self, tts, *, muted=False):
         events, models = [], []

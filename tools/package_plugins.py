@@ -1,7 +1,10 @@
 """Portable plugin manager. Each install starts in a new folder and switches atomically."""
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
+import hashlib
 from importlib.metadata import distributions
+from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +15,7 @@ import tempfile
 import time
 import tomllib
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 
 BASE_PATHS = (
@@ -21,6 +25,54 @@ BASE_PATHS = (
 HISTORY = "# previous: "
 EXTENSION = "../extensions/"
 APP_ROOT = Path(sys.executable).resolve().parent.parent
+ADDON_LIMIT = 64 * 1024 * 1024
+
+
+def companion_info(version, digest):
+    if (not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise ValueError("陪伴扩展清单无效，请重新解压完整的 Voice 主包。")
+    filename = f"Voice-Companion-{version}-windows-x64-{digest[:12]}.voiceaddon"
+    return dict(version=version, sha256=digest, filename=filename,
+                releases_page="https://github.com/tylerunchained-sketch/Voice/releases",
+                install=f'plugins install "{filename}" --offline')
+
+
+def unpack_companion(source, dest, expected):
+    """Only open the exact companion archive pinned by this copy of Voice."""
+    if not source.is_file():
+        raise ValueError("找不到 .voiceaddon 文件，请提供已下载文件的完整路径。")
+    if not expected:
+        raise ValueError("没有配套的陪伴扩展清单，请重新解压完整的 Voice 主包。")
+    # Hash the same bytes we parse, even if a downloader is replacing the file.
+    with source.open("rb") as stream:
+        data = stream.read(ADDON_LIMIT + 1)
+    if len(data) > ADDON_LIMIT or hashlib.sha256(data).hexdigest() != expected["sha256"]:
+        raise ValueError(f"陪伴扩展 SHA-256 不匹配，请使用此版本对应的 {expected['filename']}。")
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            if sum(item.file_size for item in archive.infolist()) > 4 * ADDON_LIMIT:
+                raise ValueError("陪伴扩展解压后过大。")
+            for item in archive.infolist():
+                root, *parts = item.orig_filename.split("/")
+                if (root != "Voice-Companion" or not parts
+                        or any(not re.fullmatch(r"[a-zA-Z0-9_+.-]+", part)
+                               or part.endswith(".") or re.match(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\.|$)", part)
+                               for part in parts)):
+                    raise ValueError("陪伴扩展包含无效路径。")
+                target = dest.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(item) as src, target.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+    except BadZipFile as error:
+        raise ValueError("陪伴扩展文件损坏，请重新下载。") from error
+    wheel = dest / "wheels" / f"voice_companion-{expected['version']}-py3-none-any.whl"
+    if not all(path.is_file() for path in (
+        wheel, dest / "browser/package.json", dest / "browser/node_modules/playwright-core/package.json",
+        dest / "licenses/playwright-LICENSE", dest / "THIRD_PARTY.json", dest / "LICENSE",
+    )):
+        raise ValueError("陪伴扩展缺少插件、浏览器依赖或许可文件。")
+    return wheel
 
 
 def canonical(name):
@@ -136,15 +188,33 @@ class Registry:
     def show(self):
         return [describe(self.directory / key) for key in self.read()[0]]
 
+    def standalone(self):
+        catalog = self.runtime.parent / "addons/catalog.json"
+        if not catalog.is_file():
+            return {}
+        data = json.loads(catalog.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("companion"), dict):
+            raise ValueError("陪伴扩展清单无效，请重新解压完整的 Voice 主包。")
+        item = data["companion"]
+        return {"companion": companion_info(item.get("version"), item.get("sha256"))}
+
     @contextmanager
     def _stage(self, source, offline, *, index=False):
         path = Path(source)
-        if not index and (path.is_file() or path.is_dir()):
+        standalone = path.suffix.lower() == ".voiceaddon"
+        if standalone and index:
+            raise ValueError(".voiceaddon 只能从本地文件离线安装。")
+        if not index and (standalone or path.is_file() or path.is_dir()):
             source = str(path.resolve())
         elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*(==[a-zA-Z0-9._+-]+)?", source):
-            raise ValueError("请选择本地插件文件夹、.whl 文件或输入 PyPI 包名，可指定 ==版本。")
+            raise ValueError("请选择本地插件文件夹、.voiceaddon、.whl 文件或输入 PyPI 包名，可指定 ==版本。")
         key = uuid4().hex
         with tempfile.TemporaryDirectory(dir=self.directory) as work:
+            if standalone:
+                addon = Path(work) / "addon"
+                expected = self.standalone().get("companion")
+                path = unpack_companion(path, addon, expected)
+                source, offline = str(path.resolve()), True
             site = Path(work) / "site"
             site.mkdir()
             # A uv target is empty by design. Supply the embedded runtime's package
@@ -178,6 +248,8 @@ class Registry:
                 argv.append("--offline")
                 if not index and path.is_file():
                     argv.extend(["--find-links", path.resolve().parent])
+            if standalone:
+                argv.extend(["--no-index", "--no-build"])
             proc = subprocess.run(
                 [*argv, source], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", cwd=work,
@@ -188,6 +260,14 @@ class Registry:
             for seed in seeds:
                 seed.rename(Path(work) / seed.name)
             info = describe(site)
+            if standalone:
+                if (canonical(info[0]), info[1], info[2]) != (
+                        "voice-companion", expected["version"], ["extension/companion"]):
+                    raise ValueError("陪伴扩展的名称、版本或入口不符，未更改配置。")
+                # Reader resources belong to this version. Rollback must restore
+                # its matching Playwright tree along with the Python packages.
+                for name in ("browser", "licenses", "THIRD_PARTY.json", "LICENSE"):
+                    (addon / name).rename(site / name)
             if index and canonical(info[0]) != replacing:
                 raise ValueError("插件包名与请求不符，未更改配置。")
             retained = [self.directory / item for item in self.read()[0]
@@ -272,7 +352,7 @@ def manager_window():
             row = QHBoxLayout()
             self.buttons = []
             for title, callback in (
-                ("插件文件夹…", self.folder), ("Wheel 文件…", self.wheel), ("PyPI…", self.index),
+                ("插件文件夹…", self.folder), ("插件文件…", self.wheel), ("PyPI…", self.index),
                 ("卸载", self.remove), ("恢复上次配置", self.restore),
             ):
                 button = QPushButton(title)
@@ -304,7 +384,7 @@ def manager_window():
             self.install(QFileDialog.getExistingDirectory(self, "选择含 pyproject.toml 的插件文件夹"))
 
         def wheel(self):
-            path, _ = QFileDialog.getOpenFileName(self, "安装插件", "", "Python Wheel (*.whl)")
+            path, _ = QFileDialog.getOpenFileName(self, "安装插件", "", "Voice 插件 (*.voiceaddon *.whl)")
             self.install(path)
 
         def index(self):
@@ -315,13 +395,14 @@ def manager_window():
         def install(self, source, *, index=False):
             if not source:
                 return
-            network = "仅使用本机文件。" if self.offline.isChecked() else "将按需从网络获取依赖。"
+            offline = self.offline.isChecked() or (not index and Path(source).suffix.lower() == ".voiceaddon")
+            network = "仅使用本机文件。" if offline else "将按需从网络获取依赖。"
             answer = QMessageBox.question(
                 self, "信任此插件？", f"{source}\n\n{network}安装会运行第三方代码，并更新同名插件。",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if answer == QMessageBox.StandardButton.Yes:
                 flags = ["--index"] if index else []
-                if self.offline.isChecked():
+                if offline:
                     flags.append("--offline")
                 self.start("install", *flags, "--", source)
 

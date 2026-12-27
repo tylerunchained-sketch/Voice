@@ -81,6 +81,8 @@ class PanelTests(unittest.TestCase):
 
     def test_mute_and_navigation(self):
         panel = self.panel
+        self.assertFalse(panel.nav.buttons["reader"].isVisible())
+        panel._enable_tts(panel.tts.findData("windows"))
         panel.nav.buttons["reader"].click()
         self.assertEqual(panel.pages.currentIndex(), 1)
         self.assertFalse(panel.read.isEnabled())

@@ -36,8 +36,8 @@ def commands_for_addons(commands):
     registry = commands.add_parser("plugins", help="列出组件，或在便携版中安装、更新和回退插件")
     sub = registry.add_subparsers(dest="operation", required=True)
     sub.add_parser("list")
-    install = sub.add_parser("install", help="本地插件、可信 PyPI 项目或随包的 " + "、".join(_BUNDLES))
-    install.add_argument("source")
+    install = sub.add_parser("install", help="独立 .voiceaddon、插件 wheel、可信 PyPI 项目或随包的 ming-tiny")
+    install.add_argument("source", help="陪伴扩展请提供下载的 .voiceaddon 文件路径，自动离线安装")
     install.add_argument("--offline", action="store_true")
     install.add_argument("--index", action="store_true")
     sub.add_parser("remove").add_argument("source")
@@ -49,15 +49,40 @@ def commands_for_addons(commands):
 
 
 def change_registry(registry, args, bundles):
-    if args.operation == "install" and args.source in _BUNDLES and not args.index:
-        wheel = bundles.get(args.source)
+    if args.operation == "install" and args.source.casefold() in _BUNDLES and not args.index:
+        name = args.source.casefold()
+        wheel = bundles.get(name)
         if not wheel:
+            if name == "companion":
+                raise ValueError('请用 plugins list 查询配套的独立文件，再运行 plugins install "文件路径.voiceaddon" --offline。')
             raise ValueError(f"无法确定随包的 {args.source} 安装文件，请检查解压目录。")
         registry.change("install", str(wheel), offline=True)
     elif args.operation != "list":
         registry.change(args.operation, getattr(args, "source", None),
                         offline=getattr(args, "offline", False), index=getattr(args, "index", False))
+    return _registered(registry)
+
+
+def _registered(registry):
     return [dict(package=n, version=v, entries=e) for n, v, e in registry.show()]
+
+
+def _portable():
+    root = Path(sys.executable).resolve().parent.parent
+    bundles = {name: wheel for name in _BUNDLES if (wheel := bundle(root, name))}
+    if (root / "runtime/python315._pth").is_file() and (root / "app/package_plugins.py").is_file():
+        from package_plugins import Registry
+        return Registry(root), bundles
+    return None, bundles
+
+
+def plugin_status():
+    registry, bundles = _portable()
+    info = dict(portable=registry is not None, bundled=list(bundles), standalone={},
+                available={kind: plugins.names(kind) for kind in plugins.KINDS})
+    if registry is not None:
+        info.update(installed=_registered(registry), standalone=registry.standalone())
+    return info
 
 
 def execute_addon(settings, args, parse):
@@ -71,20 +96,13 @@ def execute_addon(settings, args, parse):
                                       identity=identity(settings))
         return dict(extension=args.name, operation=args.operation, result=result)
 
-    root = Path(sys.executable).resolve().parent.parent
-    portable = (root / "runtime" / "python315._pth").is_file() and (root / "app" / "package_plugins.py").is_file()
-    bundles = {name: wheel for name in _BUNDLES if (wheel := bundle(root, name))}
-    info = dict(portable=portable, bundled=list(bundles))
-    if portable:
-        from package_plugins import Registry
-        info["installed"] = change_registry(Registry(root), args, bundles)
-    elif args.operation != "list":
-        raise ValueError("开发环境请使用运行 Voice 的 Python 环境安装或移除插件。")
     if args.operation == "list":
-        info["available"] = {kind: plugins.names(kind) for kind in plugins.KINDS}
-    else:
-        info.update(restart_required=True, note="新命令可立即使用。已打开的 Voice 完全退出后再启动即可生效。")
-    return info
+        return plugin_status()
+    registry, bundles = _portable()
+    if registry is None:
+        raise ValueError("开发环境请使用运行 Voice 的 Python 环境安装或移除插件。")
+    return dict(portable=True, bundled=list(bundles), installed=change_registry(registry, args, bundles),
+                restart_required=True, note="新命令可立即使用。已打开的 Voice 完全退出后再启动即可生效。")
 
 
 def open_panel():

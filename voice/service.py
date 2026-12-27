@@ -10,6 +10,8 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signa
 from .environment import KEYS, requested_keys
 from .plugins import BUILTINS
 
+MODEL_LABELS = {"asr": "语音识别", "tts": "语音合成"}
+
 
 def isolate_access(child):
     environment = QProcessEnvironment.systemEnvironment()
@@ -26,16 +28,29 @@ def interpreter():
 
 
 @dataclass
-class _TTSSwitch:
+class _ModelSwitch:
     request: dict
     pending: set[int] = field(default_factory=set)
     exiting: set[QProcess] = field(default_factory=set)
     error: str = ""
     result: dict | None = None
+    unloading_next: bool = False
 
     @property
     def waiting(self):
         return bool(self.pending or self.exiting)
+
+    @property
+    def kind(self):
+        return self.request["kind"]
+
+    @property
+    def label(self):
+        return MODEL_LABELS[self.kind]
+
+    def unconfirmed(self, reason):
+        return dict(id=self.request["id"], event="error", text=f"{self.label}卸载未确认。{reason}",
+                    **{self.kind + "_unloaded": True, self.kind + "_unconfirmed": True})
 
 
 class Service(QObject):
@@ -51,8 +66,11 @@ class Service(QObject):
         self.sequence = 0
         self.bridge = self.active = None
         self._tts_workers = set()
-        self._tts_switch = None
+        self._asr_workers = set()
+        self._model_switch = None
         self._connecting_voice = self._channel_voice = None
+        self._channel_asr = None
+        self._channel_decoders = {}
         self.dictations = set()
         self._preloads = {}
         self._probes = {}
@@ -61,6 +79,18 @@ class Service(QObject):
         self._stopped = set()
         self._stalled = set()
         self._plugin_inputs = set()
+
+    @property
+    def has_asr(self):
+        return bool(self._asr_workers or "asr" in self._preloads.values())
+
+    @property
+    def has_tts(self):
+        return bool(self._tts_workers or self.warming_tts or self._channel_voice)
+
+    @property
+    def warming_tts(self):
+        return "tts" in self._preloads.values() or bool(self._connecting_voice)
 
     def start(self, *, owner=None):
         if self.process is not None:
@@ -104,18 +134,24 @@ class Service(QObject):
         if candidates.difference(BUILTINS["asr"]) or plugin_preload:
             self._plugin_inputs.add(message["id"])
         key = message["id"]
-        if message.get("manual_tts"):
+        if message.get("manual_tts") or message.get("manual_asr"):
             bridge = message.get("channel_id")
             if bridge != self.bridge or (bridge is not None and (
                     bridge not in self._owners or bridge in self._stopped)):
-                self._terminal(key, dict(id=key, event="error", text="频道连接已变化，请重试语音合成操作。"))
+                label = MODEL_LABELS[message["kind"]]
+                self._terminal(key, dict(id=key, event="error", text=f"频道连接已变化，请重试{label}操作。"))
                 return
             if bridge is not None:
                 self._owners[key] = self._owners[bridge]
             else:
                 self.start(owner=key)
             if key in self._owners:
-                self._switch_tts(message)
+                # The worker cancels its own cold start. Retire the UI receipt
+                # now so a late warmup cannot overwrite the manual result.
+                for pending, kind in self._preloads.items():
+                    if kind == message["kind"]:
+                        self._preloads[pending] = None
+                self._switch_model(message)
             return
         cleanup = message["action"] == "unload" and message.get("kind") == "tts"
         reuse = message["action"] == "read" and self._channel_voice == message.get("tts")
@@ -124,10 +160,13 @@ class Service(QObject):
         # that just forced a detach. A manual switch still releases both banks.
         if cleanup and self.process not in self._tts_workers:
             reuse = not any(self._owners.get(k) is channel_worker for k in self._stopped & self._preloads.keys())
-        if (channel_worker is not None and self.bridge not in self._stopped and self._channel_voice
-                and reuse):
-            # Keep using the explicitly warmed engine even if dictation has
-            # moved to a fresh worker. Never move an ASR or agent session.
+        reuse_asr = (message["action"] in ("dictate", "record", "transcribe") and self._channel_asr
+                     and self._channel_asr == message.get("asr")
+                     and not any(self._owners.get(k) is channel_worker for k in self._plugin_inputs & self._stopped))
+        if (channel_worker is not None and self.bridge not in self._stopped
+                and ((self._channel_voice and reuse) or reuse_asr)):
+            # A previous stall may have detached this worker. Reuse the
+            # explicitly loaded model without moving an agent session.
             self._owners[key] = channel_worker
         else:
             self.start(owner=key)
@@ -135,15 +174,25 @@ class Service(QObject):
             message["detached_channel"] = True
         if key in self._owners and message.get("tts", {}).get("name") and message["action"] != "connect":
             self._tts_workers.add(self._owners[key])
+        if key in self._owners and name and message["action"] != "connect":
+            self._asr_workers.add(self._owners[key])
         self._send(message)
 
-    def _switch_tts(self, message):
+    def _workers(self, kind):
+        return self._asr_workers if kind == "asr" else self._tts_workers
+
+    def _released(self, kind, worker):
+        if kind == "asr" and any(self._owners.get(key) is worker for key in self.dictations):
+            return  # A new recording may already be waiting for the model lock.
+        self._workers(kind).discard(worker)
+
+    def _switch_model(self, message):
         # A detached channel still owns its own bank and the old desktop slot.
         # Release any other desktop copies. Only the channel worker may load.
-        switch = self._tts_switch = _TTSSwitch(message)
+        switch = self._model_switch = _ModelSwitch(message)
         owner = self._owners[message["id"]]
         live = {child for key, child in self._owners.items() if key not in self._stopped}
-        for child in self._tts_workers - {owner}:
+        for child in self._workers(switch.kind) - {owner}:
             if child is self.process or child in live:
                 self.sequence += 1
                 self._owners[self.sequence] = child
@@ -155,9 +204,9 @@ class Service(QObject):
         if message["action"] == "unload" or not switch.waiting:
             self._send(message)
         for key in tuple(switch.pending):
-            self._send(dict(id=key, action="unload", kind="tts", cleanup_tts=True))
+            self._send(dict(id=key, action="unload", kind=switch.kind, **{"cleanup_" + switch.kind: True}))
 
-    def _tts_reply(self, switch, key, event):
+    def _switch_reply(self, switch, key, event):
         request = switch.request
         main = request["id"]
         if key == main:
@@ -168,20 +217,20 @@ class Service(QObject):
         else:
             switch.pending.remove(key)
             owner = self._owners.pop(key)
-            if event["event"] == "done" and event.get("tts_released") is True:
-                self._tts_workers.discard(owner)
+            if event["event"] == "done" and event.get(switch.kind + "_released") is True:
+                self._released(switch.kind, owner)
             else:
                 switch.error = event.get("text") or "桌面语音进程未确认释放。"
                 # Retire the failed bank. _collect waits for independent
                 # recordings and a subsequent switch must still wait for exit.
                 if owner is not self._owners.get(self.bridge):
                     self._detach(owner)
-        return self._advance_tts(switch)
+        return self._advance_switch(switch)
 
-    def _advance_tts(self, switch):
+    def _advance_switch(self, switch):
         request = switch.request
         main = request["id"]
-        if switch.waiting and not (switch.result and switch.result["event"] == "error"):
+        if switch.waiting:
             return
         if switch.result is None:
             if request["action"] == "unload":
@@ -190,34 +239,42 @@ class Service(QObject):
                     and self.bridge not in self._stopped):
                 self._send(request)
                 return
-            switch.result = dict(id=main, event="error", text="频道连接已变化，请重试语音合成操作。")
+            switch.result = dict(id=main, event="error", text=f"频道连接已变化，请重试{switch.label}操作。")
         result = switch.result
+        unloaded = switch.kind + "_unloaded"
         if switch.error and request["action"] == "load":
             # Cleanup failed before the load was sent. Keep the previous
             # channel state, including any explicit suspension already in force.
-            result = dict(id=main, event="error", text=f"桌面语音合成清理未确认，未切换频道引擎。{switch.error}")
+            result = dict(id=main, event="error", text=f"桌面{switch.label}清理未确认，未切换频道引擎。{switch.error}")
+            if switch.kind == "asr":
+                result["asr_unchanged"] = True
         elif switch.error:
             if (result.get("tts_unloaded") and self.bridge is not None
                     and self.bridge == request.get("channel_id") and self.bridge not in self._stopped):
                 self.bridge_control("tts_release_failed", operation=main)
-            result = dict(id=main, event="error", text=f"语音合成卸载未确认。{switch.error}",
-                          tts_unloaded=True, tts_unconfirmed=True)
+            result = switch.unconfirmed(switch.error)
         elif result["event"] == "done":
             unload = request["action"] == "unload"
-            if (result.get("tts_unloaded") is not unload or request.get("channel_id") != self.bridge
+            if (result.get(unloaded) is not unload or request.get("channel_id") != self.bridge
                     or self.bridge in self._stopped):
-                result = dict(id=main, event="error", text="语音合成操作未确认，请检查频道连接后重试。")
+                result = dict(id=main, event="error", text=f"{switch.label}操作未确认，请检查频道连接后重试。")
             elif unload:
-                self._tts_workers.discard(self._owners[main])
+                self._released(switch.kind, self._owners[main])
+            elif self.bridge is not None and switch.kind == "asr":
+                self._channel_asr = deepcopy(request["asr"])
+                self._channel_decoders[self._channel_asr["name"]] = self._channel_asr
             elif self.bridge is not None:
                 self._connecting_voice = None
                 self._channel_voice = deepcopy(request["tts"])
-        if result.get("tts_unloaded") and request.get("channel_id") == self.bridge:
-            self._connecting_voice = self._channel_voice = None
-        self._tts_switch = None
-        if request["action"] == "unload" and result["event"] == "error":
+        if result.get(unloaded) and request.get("channel_id") == self.bridge:
+            if switch.kind == "tts":
+                self._connecting_voice = self._channel_voice = None
+            else:
+                self._channel_asr = None
+        self._model_switch = None
+        if request["action"] == "unload" and result["event"] == "error" and unloaded not in result:
             # A lost pipe, including after Esc, is not a cancellation receipt.
-            result.update(tts_unloaded=True, tts_unconfirmed=True)
+            return switch.unconfirmed(result["text"])
         return result
 
     def _read(self, child):
@@ -241,6 +298,13 @@ class Service(QObject):
             key = event.get("id")
             if not isinstance(key, (str, int)) or self._owners.get(key) is not child:
                 continue
+            # A failed open and a failed decode leave different amounts of
+            # work behind. Only the worker can tell whether a decoder remains.
+            resident = event.pop("_desktop_asr", None)
+            if resident is True:
+                self._asr_workers.add(child)
+            elif resident is False:
+                self._asr_workers.discard(child)
             if event["event"] in ("done", "error", "stopped"):
                 self._terminal(key, event)
                 self._collect(child)
@@ -248,16 +312,21 @@ class Service(QObject):
                 if key == self.bridge:
                     # Only this connection's worker can confirm attachment.
                     # A muted connection may first acquire TTS on unmute.
-                    if event["event"] == "controls" and event.get("tts") is True and self._connecting_voice:
-                        self._channel_voice, self._connecting_voice = self._connecting_voice, None
+                    if event["event"] == "controls":
+                        if not event.get("voice"):
+                            self._connecting_voice = None
+                        elif event.get("tts") is True and self._connecting_voice:
+                            self._channel_voice, self._connecting_voice = self._connecting_voice, None
+                        self._channel_asr = (self._channel_decoders.get(event.get("asr_engine"))
+                                             if event.get("listening") else None)
                     self.channel.emit(event)
                 elif key in self.dictations or key == self.active:
                     self.result.emit(event)
 
     def _terminal(self, key, event):
-        switch = self._tts_switch
+        switch = self._model_switch
         if switch and (key == switch.request["id"] or key in switch.pending):
-            event = self._tts_reply(switch, key, event)
+            event = self._switch_reply(switch, key, event)
             if event is None:
                 return
             key = switch.request["id"]
@@ -268,19 +337,18 @@ class Service(QObject):
         self._stalled.discard(key)
         if key in self._stopped:
             self._stopped.discard(key)
-            # The user may press Esc after a shared TTS switch has committed.
-            if "tts_unloaded" not in event:
+            # The user may press Esc after a shared switch has committed.
+            if "tts_unloaded" not in event and "asr_unloaded" not in event:
                 event = dict(id=key, event="stopped", text="已停止")
         self._release(key, event)
 
     def _release(self, key, event):
-        if self._tts_switch and key == self._tts_switch.request["id"]:
-            switch, self._tts_switch = self._tts_switch, None
+        if self._model_switch and key == self._model_switch.request["id"]:
+            switch, self._model_switch = self._model_switch, None
             for pending in switch.pending:
                 self._stop(pending)
             if switch.request["action"] == "unload":
-                event = dict(id=key, event="error", text="语音合成卸载未确认，请检查插件后重试。",
-                             tts_unloaded=True, tts_unconfirmed=True)
+                event = switch.unconfirmed("请检查插件后重试。")
         if key in self._probes:
             callback = self._probes.pop(key)
             if callback is not None:
@@ -292,6 +360,8 @@ class Service(QObject):
         elif key == self.bridge:
             self.bridge = None
             self._connecting_voice = self._channel_voice = None
+            self._channel_asr = None
+            self._channel_decoders.clear()
             self.channel.emit(event)
         elif key in self.dictations:
             self.dictations.remove(key)
@@ -314,6 +384,7 @@ class Service(QObject):
         if self._buffers.pop(child, None) is None:
             return
         self._tts_workers.discard(child)
+        self._asr_workers.discard(child)
         child.deleteLater()
         for key, owner in list(self._owners.items()):
             if owner is child:
@@ -324,10 +395,10 @@ class Service(QObject):
                 else:
                     reason = "语音进程已退出，请检查模型或插件后重试。"
                 self._terminal(key, dict(id=key, event="error", text=reason))
-        switch = self._tts_switch
+        switch = self._model_switch
         if switch and child in switch.exiting:
             switch.exiting.remove(child)
-            if result := self._advance_tts(switch):
+            if result := self._advance_switch(switch):
                 self._terminal(switch.request["id"], result)
 
     def _send(self, message):
@@ -335,10 +406,11 @@ class Service(QObject):
         if child is not None:
             if keys := requested_keys(message):
                 message = dict(message, _access=keys)
-            if message.get("manual_tts") and message["action"] == "load":
-                self._tts_workers.add(child)
+            manual = message.get("manual_tts") or message.get("manual_asr")
+            if manual and message["action"] == "load":
+                self._workers(message["kind"]).add(child)
             written = child.write(json.dumps(message).encode("ascii") + b"\n")
-            if written == -1 and (message.get("manual_tts") or message.get("cleanup_tts")):
+            if written == -1 and (manual or message.get("cleanup_tts") or message.get("cleanup_asr")):
                 self._terminal(message["id"], dict(id=message["id"], event="error", text="语音进程未接收请求。"))
 
     def probe(self, check, callback):
@@ -387,7 +459,12 @@ class Service(QObject):
     def connect_channel(self, **params):
         self.sequence += 1
         self._channel_voice = None
-        self._connecting_voice = deepcopy(params.get("tts")) if not params.get("tts_unloaded") else None
+        voice = params.get("tts") or {}
+        self._connecting_voice = deepcopy(voice) if voice.get("name") and not params.get("tts_unloaded") else None
+        self._channel_asr = None
+        self._channel_decoders = deepcopy(params.get("asr_choices", {}))
+        if name := params.get("asr", {}).get("name"):
+            self._channel_decoders[name] = deepcopy(params["asr"])
         self.bridge = self.sequence
         self._begin(dict(action="connect", id=self.bridge, **params))
 
@@ -409,7 +486,9 @@ class Service(QObject):
         if self.active is not None:
             self._send(dict(action=action, id=self.active, **params))
 
-    def stop(self):
+    def stop(self, *, unloading_next=False):
+        if unloading_next and self._model_switch:
+            self._model_switch.unloading_next = True
         if self.active is not None:
             self._stop(self.active)
 
@@ -418,7 +497,7 @@ class Service(QObject):
         if child is None or key in self._stopped:
             return
         self._stopped.add(key)
-        switch = self._tts_switch
+        switch = self._model_switch
         if (switch and key == switch.request["id"] and switch.waiting
                 and switch.request["action"] == "load"):
             # No foreground command was sent yet, so there will be no reply.
@@ -427,17 +506,19 @@ class Service(QObject):
             self._stopped.discard(key)
             self._collect(child)
             return
-        self._send(dict(id=key, action="stop"))
+        if not (switch and key == switch.request["id"] and switch.result is not None):
+            self._send(dict(id=key, action="stop"))
 
         def retire_stalled(*, grace=True):
             if key not in self._stopped or self._owners.get(key) is not child:
                 return
-            switch = self._tts_switch
-            if (grace and switch and key == switch.request["id"] and switch.request["action"] == "unload"
+            switch = self._model_switch
+            if (grace and switch and key == switch.request["id"]
+                    and (switch.request["action"] == "unload" or switch.unloading_next)
                     and self._owners.get(self.bridge) is child):
                 # A shared shutdown can outlast the generic cancellation timer.
                 # Detaching here would strand the channel in the old worker.
-                self.result.emit(dict(id=key, event="notice", text="正在等待频道释放语音合成引擎。"))
+                self.result.emit(dict(id=key, event="notice", text=f"正在等待频道释放{switch.label}引擎。"))
                 QTimer.singleShot(15000, self, lambda: retire_stalled(grace=False))
                 return
             self._stalled.add(key)
@@ -450,6 +531,7 @@ class Service(QObject):
             if retire_worker:
                 if child is self._owners.get(self.bridge) and key == self.active:
                     self._channel_voice = None
+                    self._channel_asr = None
                 self._detach(child)
             # Keep outstanding recording/channel pipes live. A late completion
             # from this worker cannot change a replacement worker's state.
@@ -480,7 +562,10 @@ class Service(QObject):
         self._stalled.clear()
         self._plugin_inputs.clear()
         self._tts_workers.clear()
-        self._tts_switch = self._connecting_voice = self._channel_voice = None
+        self._asr_workers.clear()
+        self._channel_asr = None
+        self._channel_decoders.clear()
+        self._model_switch = self._connecting_voice = self._channel_voice = None
         self._preloads.clear()
         self._probes.clear()
         self.bridge = self.active = self.process = None

@@ -191,6 +191,7 @@ class MingTiny:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             self._cancelled.set()
+            self.client.abort_start()
             await asyncio.gather(task, return_exceptions=True)
             raise
 
@@ -361,5 +362,6 @@ class MingTiny:
                 loop.call_soon_threadsafe(async_stop.set)
         self._active_stops.clear()
         if self.client is not None:
+            self.client.abort_start()
             await asyncio.to_thread(self.client.stop)
             self.client = None

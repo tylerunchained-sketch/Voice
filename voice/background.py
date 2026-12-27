@@ -20,12 +20,11 @@ class Background(QObject):
         self.shortcuts.dictate.connect(panel.dictation.gesture)
         self.shortcuts.error.connect(panel._notify)
         self.tray = QSystemTrayIcon(panel.windowIcon(), self)
-        self.tray.setToolTip("Voice (Alt + 反引号停止播报)")
         menu = QMenu(panel)
         menu.addAction("打开 / 隐藏面板", self.toggle)
-        menu.addAction("停止播报", panel.stop)
+        self.stop_action = menu.addAction("停止播报", panel.stop)
         menu.addAction("切换 T3 直聊", panel.direct.click)
-        menu.addAction("切换静音", panel.mute.click)
+        self.mute_action = menu.addAction("切换静音", panel.mute.click)
         menu.addAction("重启 Discord 语音桥", panel.restart_bridge)
         menu.addSeparator()
         menu.addAction("退出 Voice", QApplication.instance().quit)
@@ -53,14 +52,18 @@ class Background(QObject):
 
     def configure(self):
         panel = self.panel
+        speech = bool(panel.tts.currentData())
+        self.stop_action.setVisible(speech)
+        self.mute_action.setVisible(speech)
         keys = (bool(panel.asr.currentData() and panel.hotkey.isChecked()), panel.hold.isChecked(),
-                panel.global_stop.isChecked())
+                speech and panel.global_stop.isChecked())
+        self.tray.setToolTip("Voice (Alt + 反引号停止播报)" if keys[2] else "Voice")
         if keys != self._shortcuts:
             self._shortcuts = keys
             self.shortcuts.start(dictation=keys[0], hold=keys[1], stop=keys[2])
             if keys[0]:
                 panel.service.start()
-        projects = tuple(name for name, enabled in panel.projects.items() if enabled)
+        projects = tuple(name for name, enabled in panel.projects.items() if enabled) if speech else ()
         launcher = panel.settings.value("t3/launcher", "")
         self.narrate = panel.narration.isChecked()
         changed = self.projects != projects

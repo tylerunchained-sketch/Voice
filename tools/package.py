@@ -313,13 +313,13 @@ def demo_plugin(target, cache, work):
     shutil.copyfile(wheel, example / wheel.name)
 
 
-def addon_wheel(target, work, slug, files, *, readme=False):
+def addon_wheel(target, work, slug, files, *, readme=False, output=None):
     """Build only reviewed sources, outside the default Python search path."""
     module = "voice_" + slug.replace("-", "_")
     source = PROJECT / "extensions" / slug.replace("-", "_")
     staged = work / (slug + "-source")
     staged.mkdir()
-    output = target / "addons" / slug
+    output = output or target / "addons" / slug
     output.mkdir(parents=True)
     for name in ("pyproject.toml", "LICENSE"):
         shutil.copyfile(source / name, staged / name)
@@ -356,10 +356,13 @@ def addon_wheel(target, work, slug, files, *, readme=False):
 
 
 def companion(target, cache, work, offline):
-    wheel = addon_wheel(target, work, "companion", lock.COMPANION_FILES)
+    """Keep the extension, dependencies and notices wholly outside the Voice ZIP."""
+    folder = work / "Voice-Companion"
+    output = folder / "wheels"
+    wheel = addon_wheel(target, work, "companion", lock.COMPANION_FILES, output=output)
     source = PROJECT / "extensions/companion"
-    output = wheel.parent
-    licenses = target / "licenses/companion"
+    shutil.copyfile(source / "LICENSE", folder / "LICENSE")
+    licenses = folder / "licenses"
     licenses.mkdir()
     for name, checksum in lock.EXTENSION_WHEELS.items():
         path = fetch(cache / "extension_wheels" / name, None, checksum, True)
@@ -373,7 +376,7 @@ def companion(target, cache, work, offline):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(package.read(member))
 
-    browser = output / "browser"
+    browser = folder / "browser"
     browser.mkdir()
     for name in ("package.json", "package-lock.json"):
         shutil.copyfile(source / "browser" / name, browser / name)
@@ -393,8 +396,15 @@ def companion(target, cache, work, offline):
     (browser / "node_modules/.package-lock.json").unlink(missing_ok=True)
     for name in ("LICENSE", "NOTICE", "ThirdPartyNotices.txt"):
         shutil.copyfile(browser / "node_modules/playwright-core" / name, licenses / ("playwright-" + name))
-    return dict(package=wheel.name, sha256=sha(wheel), python=lock.EXTENSION_WHEELS,
-                browser=item, notices="licenses/companion")
+    version = wheel.name.split("-")[1]
+    manifest = dict(package=wheel.name, version=version, license="MIT", sha256=sha(wheel),
+                    python=lock.EXTENSION_WHEELS, browser=item, notices="licenses")
+    (folder / "THIRD_PARTY.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                                             encoding="utf-8", newline="\n")
+    expected = inventory(folder, work)
+    archive = work / f"Voice-Companion-{version}-windows-x64.voiceaddon"
+    zip_files(archive, folder.name, {name: folder / name for name in [*expected, "SHA256SUMS"]})
+    return archive, dict(version=version, sha256=sha(archive))
 
 
 def stage(target, cache, work, offline, version):
@@ -431,10 +441,11 @@ def stage(target, cache, work, offline, version):
     print("Collecting licenses and installing the locked Discord bridge", flush=True)
     notices(target, cache, offline)
     npm = discord_bridge(target, cache, work, offline)
-    addon = companion(target, cache, work, offline)
+    archive, addon = companion(target, cache, work, offline)
     ming = addon_wheel(target, work, "ming-tiny", lock.MING_TINY_FILES, readme=True)
+    (target / "addons/catalog.json").write_text(json.dumps({"companion": addon}, indent=2) + "\n",
+                                               encoding="utf-8", newline="\n")
     manifest = {
-        "optional_companion": addon,
         "optional_ming_tiny": dict(package=ming.name, sha256=sha(ming), license="MIT"),
         "Voice": {"version": version, "license": "MIT"},
         "CPython": {"version": PY_VERSION, "url": PY_URL, "sha256": PY_DIGEST},
@@ -444,6 +455,7 @@ def stage(target, cache, work, offline, version):
     }
     (target / "THIRD_PARTY.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                              encoding="utf-8", newline="\n")
+    return archive
 
 
 BANNED = {
@@ -493,13 +505,13 @@ def zip_files(zip_path, root, files, compress=True):
 
 def publish_local(file, output):
     digest = sha(file)
-    dest = output / f"{file.stem}-{digest[:12]}.zip"
+    dest = output / f"{file.stem}-{digest[:12]}{file.suffix}"
     if not dest.exists():
         with dest.open("xb") as out, file.open("rb") as source:
             shutil.copyfileobj(source, out)
     if sha(dest) != digest:
         raise ValueError(f"Existing output differs: {dest}")
-    sidecar = dest.with_suffix(".zip.sha256")
+    sidecar = dest.with_suffix(dest.suffix + ".sha256")
     if not sidecar.exists():
         with sidecar.open("x", encoding="ascii", newline="\n") as out:
             out.write(f"{digest}  {dest.name}\n")
@@ -544,7 +556,7 @@ def smoke_plugin(target, home):
     probe("1.0")
 
 
-def check_controller(target, home):
+def check_controller(target, home, addon):
     """The console companion and the GUI must bind to the same isolated profile."""
     marker = target / "Voice.profile"
     if marker.exists():
@@ -552,13 +564,13 @@ def check_controller(target, home):
     marker.write_text("packaging-check\n", encoding="ascii")
     env = plugins.build_env(home, target / "runtime")
 
-    def control(*args, patch=None):
+    def control(*args, patch=None, reject=False):
         result = subprocess.run([target / "VoiceCtl.exe", *args], cwd=home, env=env, timeout=45,
                                 input=json.dumps(patch, ensure_ascii=False).encode("utf8") if patch else b"",
-                                capture_output=True, check=True)
+                                capture_output=True)
         data = json.loads(result.stdout)
-        if not data["ok"]:
-            raise RuntimeError(data.get("error"))
+        if bool(result.returncode) != reject or data["ok"] != (not reject):
+            raise RuntimeError(data.get("error") or "Unexpected VoiceCtl result")
         return data
 
     try:
@@ -566,7 +578,7 @@ def check_controller(target, home):
             raise RuntimeError("Agent instructions were not included")
         first = control("list")
         defaults = {
-            "engines": dict(tts="windows", asr="", agent="", channel=""),
+            "engines": dict(tts="", asr="", agent="", channel=""),
             "desktop": dict(hotkey=True, hold=False, direct=False, auto_connect_discord=False,
                             preload_asr=False, preload_tts=False),
         }
@@ -590,14 +602,28 @@ def check_controller(target, home):
         location = home / "VoiceFramework/Profiles/Voice-packaging-check.ini"
         if not location.is_file() or control("get", "tts.breeze", "top_k")["values"]["top_k"] != 50:
             raise RuntimeError("VoiceCtl rollback or profile isolation failed")
+        catalog = control("plugins", "list")
+        descriptor = catalog["standalone"]["companion"]
+        digest = sha(addon)
         if ({"extension.companion", "tts.ming-tiny"}.intersection(first["groups"])
-                or control("plugins", "list")["bundled"] != ["companion", "ming-tiny"]):
+                or catalog["bundled"] != ["ming-tiny"]
+                or descriptor["sha256"] != digest
+                or descriptor["filename"] != f"{addon.stem}-{digest[:12]}{addon.suffix}"
+                or (target / "addons/companion").exists() or (target / "licenses/companion").exists()):
             raise RuntimeError("Unexpected extension in the default profile")
+        if control("guide", "--asr", "Qwen3-ASR", "--tts", "MeloTTS")["guide_version"] != 1:
+            raise RuntimeError("Missing model guide")
+        run_python(target, home, "-c", (
+            "from importlib.util import find_spec; "
+            "assert not any(find_spec(name) for name in ('voice_companion', 'PIL', 'pypdfium2', 'tzdata'))"
+        ))
         for command, engine in (("tts-skill", "breeze"), ("asr-skill", "omni_30b")):
             skill = control(command, engine)
             if not skill.get("skill") or not control(command, engine, "--known", skill["revision"]).get("unchanged"):
                 raise RuntimeError(f"Missing or inconsistent {engine} skill")
-        control("plugins", "install", "companion")
+        package = home / "独立 扩展.voiceaddon"
+        shutil.copyfile(addon, package)
+        control("plugins", "install", package, "--offline")
         if "extension.companion" not in control("list")["groups"]:
             raise RuntimeError("Official extension was not registered")
         blank = dict(enabled=False, afterimage=False, computer_binding="",
@@ -609,7 +635,18 @@ def check_controller(target, home):
         data = control("extension", "companion", "init")["result"]
         if not Path(data["books"]).resolve().is_relative_to(home.resolve()) or data["mapped"]:
             raise RuntimeError("The optional workspace was not initialized in isolation")
-        run_python(target, home, "-c", "import pypdfium2, PIL, tzdata, voice_companion.runtime")
+        package.write_bytes(b"truncated download")
+        rejected = control("plugins", "install", package, reject=True)
+        if "SHA-256" not in rejected["error"] or "extension.companion" not in control("list")["groups"]:
+            raise RuntimeError("Corrupt companion update affected the installed plugin")
+        run_python(target, home, "-c", (
+            "import pypdfium2, PIL, tzdata, voice_companion.runtime, subprocess; "
+            "from voice_companion.solitude_browser import installation; "
+            "node, package = installation(); "
+            "assert (package.parents[1] / 'licenses/playwright-LICENSE').is_file(); "
+            "subprocess.run([node, '-e', \"require('playwright-core').chromium.executablePath()\"], "
+            "cwd=package.parent, check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)"
+        ))
         control("plugins", "rollback")
         if "extension.companion" in control("list")["groups"]:
             raise RuntimeError("Companion is still active after rollback")
@@ -620,7 +657,7 @@ def check_controller(target, home):
         skill = control("tts-skill", "ming-tiny")
         if ("[Laughter]" not in skill.get("skill", "")
                 or not control("tts-skill", "ming-tiny", "--known", skill["revision"]).get("unchanged")
-                or control("get", "engines", "tts")["values"]["tts"] != "windows"):
+                or control("get", "engines", "tts")["values"]["tts"] != ""):
             raise RuntimeError("Ming skill or default engine mismatch")
         control("plugins", "remove", "voice-ming-tiny")
         if "tts.ming-tiny" in control("list")["groups"]:
@@ -636,7 +673,7 @@ def check_controller(target, home):
         marker.unlink()
 
 
-def verify_release(archive, work, expected):
+def verify_release(archive, work, expected, addon):
     print("Checking unpacked content, launchers, isolated workers and plugin lifecycle", flush=True)
     home = work / "clean"
     home.mkdir()
@@ -657,7 +694,7 @@ def verify_release(archive, work, expected):
             # With no Windows console attached the launcher cannot print diagnostics.
             run_python(target, home, "-m", "package_check", module)
             raise RuntimeError(f"{launcher}.exe returned {result.returncode}")
-    check_controller(target, home)
+    check_controller(target, home, addon)
     smoke_plugin(target, home)
 
 
@@ -699,7 +736,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="voice-dist-") as folder:
         work = Path(folder)
         target = work / "Voice"
-        stage(target, cache, work, args.offline, project["version"])
+        addon = stage(target, cache, work, args.offline, project["version"])
         expected = inventory(target, work)
         release = work / f"Voice-{project['version']}-windows-x64.zip"
         sources = work / "Voice-Qt-sources.zip"
@@ -708,8 +745,9 @@ def main():
         zip_files(sources, "Voice-Qt-sources", {
             name: cache / "sources" / name for name in lock.QT_SOURCES
         }, compress=False)
-        verify_release(release, work, expected)
+        verify_release(release, work, expected, addon)
         publish_local(sources, output)
+        publish_local(addon, output)
         publish_local(release, output)
 
 

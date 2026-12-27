@@ -87,6 +87,11 @@ class QwenRecognizer:
         self.start = engine.start
         self.transcribe, self.transcribe_chunk = engine.transcribe, engine.transcribe_chunk
 
+    def is_running(self):
+        if isinstance(self.engine, _Isolated):
+            return self.engine.child is not None and self.engine.child.returncode is None
+        return self.engine.model is not None
+
     def close(self):
         # A cleanup callback may have been captured before configure().
         return self.engine.close()

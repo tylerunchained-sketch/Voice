@@ -71,7 +71,7 @@ def fields(group, describe=plugins.describe):
             *(dict(key=k, type="bool", label=title, default=d) for k, (title, d) in SWITCHES.items()),
         ]
     if group == "engines":
-        return [dict(key=kind, type="choice", label=title, default="windows" if kind == "tts" else "",
+        return [dict(key=kind, type="choice", label=title, default="",
                      choices=[("不启用", "")] + [(plugins.label(kind, n), n) for n in plugins.names(kind)])
                 for kind, title in (("asr", "语音识别"), ("tts", "语音合成"), ("agent", "对话引擎"), ("channel", "渠道"))]
     if group == "audio":
@@ -119,7 +119,7 @@ def values(settings, group):
                     speed=settings.value("speed", 100, type=int) / 100,
                     **{k: settings.value(k, d, type=bool) for k, (_, d) in SWITCHES.items()})
     if group == "engines":
-        return {k: settings.value(k, "windows" if k == "tts" else "", type=str) for k in plugins.BUILTINS}
+        return {k: settings.value(k, "", type=str) for k in plugins.BUILTINS}
     if group in ("audio", "dictation"):
         return read_json(settings, group, {})
     if group == "t3":

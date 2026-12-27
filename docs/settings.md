@@ -4,12 +4,17 @@
 
 ## 最短路径
 
-要在一台空白电脑上启用中英文合成和听写，可以让 Agent 执行以下两条命令。首次使用会下载公开模型，先运行 `catalog` 可核对大小、来源和当前安装状态。
+在「设置」点「复制给 Agent」，把命令粘贴给能操作本机的 Agent，补充「帮我装 Qwen3-ASR，暂时只听写」。已经知道程序位置的 Agent 也可直接调用 `VoiceCtl.exe`。无需在 Voice 中指定同一个对话引擎。
+
+全新配置不启用 TTS 或陪伴。只接入 ASR 就能听写、录音和转录。以下命令依次查询、预演、下载并验证识别模型。核对具体型号、来源和下载量后再执行第三条。
 
 ```powershell
-.\VoiceCtl.exe setup melo-zh-en --download
+.\VoiceCtl.exe guide --asr Qwen3-ASR
+.\VoiceCtl.exe setup qwen3-asr --download --dry-run
 .\VoiceCtl.exe setup qwen3-asr --download
 ```
+
+要语音回复时，可用 `setup tts.windows` 启用本机系统音色，或用 `setup melo-zh-en --download` 下载中英文模型。用 `set engines tts=` 停用语音合成并隐藏相关控件，已有的模型文件和参数会保留。只需暂停播报时可用静音。
 
 已有模型时可以离线完成。下面的路径是例子。
 
@@ -21,6 +26,32 @@
 ```
 
 `setup` 先确定模型和参数，再执行实际推理，成功后才更新配置。只做一次选择或修改设置可以用 `set`。两者分别适用于「帮我接入并试一下」和「将已验证的选项切到这里」。
+
+## 让不同的 Agent 读取同一份接入计划
+
+```powershell
+.\VoiceCtl.exe guide
+.\VoiceCtl.exe guide --asr "Qwen3-ASR 0.6B" --tts "MeloTTS"
+.\VoiceCtl.exe guide --asr-dir "E:\Models\ASR" --tts-dir "E:\Models\TTS"
+```
+
+`guide` 按本机已安装的引擎、配套插件和公开下载项目生成 UTF-8 JSON。它不联网、不运行插件、不加载模型、不更改设置。参数可单独使用，也可把名称与对应目录一起提供。只传目录时按文件结构匹配。传入目录后，缺文件或目录不匹配都不会改用下载。名称按完整匹配处理，忽略大小写和常见的空格、连字符、下划线差异。无法确认的具体型号不会被同系列的其他版本替代。
+
+先检查 `ok` 与 `guide_version`（当前为 1）。`selected` 为当前选择，`engines` 列出可用引擎，`recipes` 给出下载项的准确名称，`plans` 只含本次请求的类别。命令数组包括子命令和参数，调用同一个 VoiceCtl 时请逐项传递，路径和文件名保持为单个参数。
+
+| `plans.asr.status` 或 `plans.tts.status` | 建议动作 |
+|---|---|
+| `planned` | 核对 `group`、具体型号、`source`、`download_bytes`。先运行 `dry_run`，确认无缺项再执行 `setup`。若已有选择，可先用 `verify_current` 检查是否满足需求 |
+| `needs_input` | 查看 `note`、`missing`、`choices` 或 `schema`，补齐目录、运行环境、参考声音等 |
+| `ambiguous` | 核对 `candidates`，改用准确的组名、模型短名或更具体的目录 |
+| `install_plugin`、`restart_required` | 查看插件来源与所需文件，安装后完全退出并重开面板，再查 `guide` |
+| `unknown` | 检查名称、支持的格式和 `entry_point`。另接模型可能需要兼容插件或[开发适配器](plugins.md) |
+
+每次执行 `setup` 都会单独验证并保存。两种模型要分别预演，写入时可带本次预演的 `--if-revision`。成功后再处理另一项，避免复用过期的设置版本。保留每步的 `undo_id`，如果需要整体恢复，按相反顺序撤销。已下载的文件仍留在本机。
+
+`companion.installed` 表示当前安装目录已注册陪伴扩展。`registration_pending` 为真时，面板与磁盘上的注册状态不同，需要从托盘完全退出后再打开。同名扩展更新也要重开，即使注册状态没变。
+
+### 查询和试运行选项
 
 | 命令或选项 | 结果 |
 |---|---|
@@ -36,7 +67,7 @@
 | `verify asr`、`verify tts` | 用当前选择进行实际推理。也可以直接验证完整的设置组名 |
 | `--language zh`、`--language en` | 选择测试语言。合成可以指定 `--text`，识别可以提供 `--wav` 和 `--expect`。耗时模型可调整 `--timeout` 秒数 |
 
-合成探测在内存检查非空音频、采样率、峰值、首段时间和正常结束，不通过扬声器播放。识别探测默认在内存生成测试样音。使用自己的 WAV 时返回长度和预期文字是否命中，命令结果不回显该文件的转录。无匹配系统声音时请提供同语言样音。第三方引擎仍按自身配置处理输入。
+合成探测在内存检查非空音频、采样率、峰值、首段时间和正常结束，不通过扬声器播放。识别探测默认借用 Windows 系统语音在内存生成样音，无需选中 TTS。没有合适的系统音色时，给 `setup` 或 `verify` 加 `--wav` 指定同语言的测试 WAV，即可完全跳过合成。命令只报告识别字数与预期文字是否命中，不回显该文件的转录。第三方引擎仍按自身配置处理输入。
 
 `verification.reused` 表示是否复用了桌面已驻留的内置引擎。如果已有服务不能复用，试运行可能需要独立加载并占用额外资源。引擎的启动与首段延迟在 `load_ms`、`first_audio_ms`、`total_ms` 中记录。核对 `verification.engine` 和测试内容后再确认接入。失败时原选项保持不变。
 
@@ -135,6 +166,8 @@ if ($room -and -not $room.pending) {
 .\VoiceCtl.exe verify tts.my_voice --text "你好，今天风很轻。"
 ```
 
-随包插件可用 `plugins install companion` 或 `plugins install ming-tiny` 离线安装。Ming 的参数用 `schema tts.ming-tiny` 查询，原生表达说明用 `tts-skill ming-tiny` 读取。卸载用 `plugins remove voice-ming-tiny`。
+陪伴扩展是单独下载的 `.voiceaddon` 文件。`guide` 的 `companion` 和 `plugins list` 的 `standalone.companion` 提供与主程序配套的文件名、版本及 SHA-256。核对来源和文件后执行 `plugins install "E:\Downloads\配套文件.voiceaddon" --offline`，再用 `extension companion help` 核验。见[安装、启用与卸载](companion.md)。
+
+随包的 Ming 用 `plugins install ming-tiny` 离线安装。参数用 `schema tts.ming-tiny` 查询，原生表达说明用 `tts-skill ming-tiny` 读取。卸载用 `plugins remove voice-ming-tiny`。
 
 例子里的插件名和参数由实际安装包决定。首次安装后新命令立即可用。已运行的 Voice 从托盘完全退出并重新打开后加载新插件。开发自定义后端可参考[插件约定](plugins.md)和[可运行示例](../examples/voice_demo/README.md)。使用者只需告诉 Agent 要接入的模型或希望达到的效果，Agent 可以自己查询各个字段。

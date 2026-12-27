@@ -215,6 +215,14 @@ class SessionPanelTests(unittest.TestCase):
         self.assertTrue(self.card.reset.isVisible())
         self.channel.assert_not_called()
 
+    def test_recognition_without_speech_has_no_playback_settings(self):
+        self.panel._channel_event(state(2, tts=False))
+        self.assertTrue(self.card.asr.isVisible() and self.card.outdoor.isVisible())
+        self.assertFalse(self.card.barge.isVisible() or self.card.barge_label.isVisible())
+        self.assertNotIn("播报", self.card.status.text())
+        self.panel._channel_event(state(3, tts=True))
+        self.assertTrue(self.card.barge.isVisible() and self.card.barge_label.isVisible())
+
 
 class LivePanelControlsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

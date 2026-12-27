@@ -45,7 +45,8 @@ class ConfigTests(unittest.TestCase):
             marker.write_text("../other", encoding="utf8")
             with self.assertRaises(ValueError):
                 config.profile_name()
-        self.assertEqual(self.call("list")["selected"], {"asr": "", "tts": "windows", "agent": "", "channel": ""})
+        self.assertEqual(self.call("list")["selected"], {"asr": "", "tts": "", "agent": "", "channel": ""})
+        self.assertEqual(self.call("schema", "engines")["fields"]["tts"]["default"], "")
         self.assertFalse(self.call("get", "desktop")["values"]["preload_asr"])
         self.assertFalse(self.call("get", "desktop")["values"]["preload_tts"])
 
@@ -349,6 +350,19 @@ class LiveConfigTests(unittest.TestCase):
                 self.assertTrue(result["error"])
         self.assertEqual(self.cli("status")["revision"], before)
 
+    def test_agent_guide_tracks_open_panel_without_exposing_its_options(self):
+        saved = self.cli("apply", "-", data={"engines": {"asr": "capswriter"},
+                                            "tts.breeze": {"ref_text": "私有逐字稿"}})
+        guide = self.cli("guide", "--asr", "CapsWriter", "--tts", "Windows 系统语音")
+        self.assertEqual(guide["guide_version"], 1)
+        self.assertEqual(guide["revision"], saved["revision"])
+        self.assertEqual(guide["selected"]["asr"], "capswriter")
+        self.assertFalse(guide["selected"]["tts"])
+        self.assertEqual(guide["plans"]["tts"]["setup"], ["setup", "tts.windows"])
+        self.assertNotIn("私有逐字稿", str(guide))
+        self.assertFalse(self.panel.tts.currentData())
+        self.assertIsNone(self.panel.service.process)
+
     def test_large_utf8_payload_round_trips_with_open_panel(self):
         sample = "语气、读音，标点。ABC\n" * 6500
         before = self.cli("get", "tts.breeze", "ref_text")
@@ -402,6 +416,7 @@ class LiveConfigTests(unittest.TestCase):
 
     def test_voice_check_reuses_the_panels_worker_without_opening_audio_output(self):
         p = self.panel
+        self.cli("set", "engines", "tts=windows")
         p._request("load", kind="tts")
         deadline = time.monotonic() + 12
         while p.action:
@@ -418,6 +433,20 @@ class LiveConfigTests(unittest.TestCase):
         self.assertIsNone(p.action)
         self.assertFalse(self.host.pending)
         self.assertFalse(p.service._probes)
+
+    def test_an_agent_can_enable_disable_and_undo_tts_without_changing_asr(self):
+        self.cli("set", "engines", "asr=capswriter")
+        enabled = self.cli("setup", "tts.windows")
+        self.assertEqual(enabled["verification"]["engine"], "tts.windows")
+        self.assertEqual(self.panel.tts.currentData(), "windows")
+        disabled = self.cli("set", "engines", "tts=")
+        self.assertFalse(self.panel.tts.currentData())
+        self.assertEqual(self.panel.asr.currentData(), "capswriter")
+        self.cli("undo", disabled["undo_id"])
+        self.assertEqual(self.panel.tts.currentData(), "windows")
+        self.cli("undo", enabled["undo_id"])
+        self.assertFalse(self.panel.tts.currentData())
+        self.assertEqual(self.panel.asr.currentData(), "capswriter")
 
     def test_edit_conflicts_and_in_progress_recording(self):
         dialog = OptionsDialog(self.panel, "tts", "breeze", {}, schema=config.fields("tts.breeze"))

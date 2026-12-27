@@ -39,6 +39,7 @@ class SessionControls(QFrame):
         self.effort.group.buttonPressed.connect(self._remember)
         self._labeled(body, "思考", self.effort.widget)
         self.asr = self._choice(body, "识别", "asr_engine")
+        self.asr.setPlaceholderText("未启用识别")
         self.barge = _Switch("插话打断")
         self.outdoor = _Switch("户外模式")
         for switch, field in ((self.barge, "barge"), (self.outdoor, "outdoor_enabled")):
@@ -47,7 +48,8 @@ class SessionControls(QFrame):
         self.voice_row = QFrame()
         bar = QVBoxLayout(self.voice_row)
         bar.setContentsMargins(0, 2, 0, 0)
-        _row(bar, _label("插话打断"), self.barge, _label("户外模式"), self.outdoor)
+        self.barge_label = _label("插话打断")
+        _row(bar, self.barge_label, self.barge, _label("户外模式"), self.outdoor)
         body.addWidget(self.voice_row)
         self.hide()
 
@@ -138,12 +140,15 @@ class SessionControls(QFrame):
         choices = [(label("asr", name), name) for name in state["asr_choices"]]
         _fill_combo(self.asr, choices, state["asr_engine"])
         self.voice_row.setVisible(voice)
+        self.barge_label.setVisible(state["tts"])
+        self.barge.setVisible(state["tts"])
         self.barge.setChecked(state["barge"])
         self.outdoor.setChecked(state["outdoor_enabled"])
         summary = [label("agent", agent) if agent else "仅接收"]
         if voice:
             summary.append("识别已就绪" if state["listening"] else "识别未启用")
-            summary.append("合成已就绪" if state["tts"] else "未启用播报")
+            if state["tts"]:
+                summary.append("合成已就绪")
         self.status.setText(" · ".join(summary))
         self.show()
 

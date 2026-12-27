@@ -534,6 +534,27 @@ def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instanc
             self.end_headers()
             self.wfile.write(body)
 
+        def _early_reply(self, status: int, data: dict[str, Any]) -> None:
+            """Reply without parsing a POST, then allow an in-flight body to finish."""
+            self._send_json(status, data)
+            # On Windows closing a socket with unread incoming data can reset
+            # it before the client sees our status. Never wait indefinitely or
+            # allocate a buffer based on an untrusted Content-Length.
+            try:
+                remaining = int(self.headers.get("Content-Length", "0"))
+                deadline = time.monotonic() + 0.25
+                while 0 < remaining <= 64 * 1024:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(remaining, 8192))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass  # The reply is already sent and this connection is closing.
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -567,10 +588,10 @@ def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instanc
                     or self.headers.get_content_type() != "application/json"
                     or (token and not secrets.compare_digest(
                         self.headers.get("Authorization", "").encode("latin-1"), ("Bearer " + token).encode("ascii")))):
-                self._send_json(403, {"ok": False, "error": "Forbidden"})
+                self._early_reply(403, {"ok": False, "error": "Forbidden"})
                 return
             if self.path == "/shutdown":
-                self._send_json(200, {"ok": True})
+                self._early_reply(200, {"ok": True})
                 shutdown_event.set()
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
@@ -587,7 +608,7 @@ def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instanc
 
             if self.path in ("/synthesize_stream", "/synthesize"):
                 if not runner.ready:
-                    self._send_json(503, {"ok": False, "error": runner.load_error or "模型仍在加载中"})
+                    self._early_reply(503, {"ok": False, "error": runner.load_error or "模型仍在加载中"})
                     return
                 try:
                     payload = self._read_json()
@@ -666,7 +687,7 @@ def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instanc
                     runner.unregister_cancel(req_id)
                 return
 
-            self._send_json(404, {"ok": False, "error": "not found"})
+            self._early_reply(404, {"ok": False, "error": "not found"})
 
     return Handler
 

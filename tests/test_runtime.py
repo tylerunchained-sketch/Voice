@@ -296,7 +296,7 @@ class RetirementTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await release.wait()
 
-        original = SimpleNamespace(_closing=False, set_channel_tts=Mock())
+        original = SimpleNamespace(_closing=False, request={}, cancel_attachment=Mock(), set_channel_tts=Mock())
         replacement = SimpleNamespace(_closing=False, set_channel_tts=Mock())
         runtime.bridge, runtime.bridge_id = original, 1
         engine = SimpleNamespace(start=start, close=Mock())

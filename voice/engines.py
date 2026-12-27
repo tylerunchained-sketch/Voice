@@ -51,7 +51,7 @@ class Engines:
         self._synthesis = shared._synthesis if shared else {}
         # Removing a selection prevents new speech. It does not prove that a
         # plugin finished releasing its process or GPU resources.
-        self._failed_tts_closes = shared._failed_tts_closes if shared else {}
+        self._failed_closes = shared._failed_closes if shared else {"asr": {}, "tts": {}}
         self.generations = shared.generations if shared else itertools.count(1)
 
     @asynccontextmanager
@@ -105,6 +105,8 @@ class Engines:
         async with self._select(kind):
             if kind == "asr":
                 self._managed_asr = True
+                if not warm_only and self.release_pending(kind):
+                    await self._retry_closes(kind, tuple(self._failed_closes[kind].items()))
             if kind == "tts":
                 self._managed_tts = True
             current = self.slots.get(kind)
@@ -131,23 +133,65 @@ class Engines:
                         return entry[3]
                 if warm_only:
                     return None
+            return await self._open(kind, name, options, access)
+
+    async def _open(self, kind, name, options, access=None):
+        with selected_access(None):
+            engine = await invoke(plugins.load, kind, name)
+        try:
             with selected_access(None):
-                engine = await invoke(plugins.load, kind, name)
-            try:
-                with selected_access(None):
-                    await optional(engine, "configure", dict(options))
-                with selected_access(access, component=(kind, name)):
-                    await optional(engine, "start")
-                if kind not in ("asr", "tts"):
-                    await self._drop(kind)
-            except BaseException:
-                # Startup may have acquired a process or a port. Keep the lock
-                # until cleanup completes, including when shutdown races stop.
-                await self._retire_engine(kind, engine)
-                raise
-            self.slots[kind] = name, dict(options), engine
-            if kind in ("asr", "tts"):
-                self._active[id(engine)] = ((kind, *self.slots[kind]), {self})
+                await optional(engine, "configure", dict(options))
+            with selected_access(access, component=(kind, name)):
+                await optional(engine, "start")
+            if kind not in ("asr", "tts"):
+                await self._drop(kind)
+        except BaseException:
+            # Startup may have acquired a process or a port. Keep the lock
+            # until cleanup completes, including when shutdown races stop.
+            await self._retire_engine(kind, engine)
+            raise
+        self.slots[kind] = name, dict(options), engine
+        if kind in ("asr", "tts"):
+            self._active[id(engine)] = ((kind, *self.slots[kind]), {self})
+        return engine
+
+    async def replace_asr(self, spec, *, peer=None):
+        """Change both idle owners under the decode lock. Never start two models during a swap."""
+        if spec is not None and not spec.get("name"):
+            raise ValueError("请先在设置中启用 ASR")
+        banks = (self, peer) if peer is not None else (self,)
+        async with self._select("asr"):
+            if any(entry[0] == "asr" and owners.difference(banks) for entry, owners in self._active.values()):
+                raise RuntimeError("识别引擎正在试运行，请在完成后重试。")
+            keep = None
+            if spec:
+                name, options = spec["name"], spec.get("options", {})
+                for bank in banks:
+                    current = bank.slots.get("asr")
+                    if (current and current[0] == name
+                            and await self._compatible("asr", name, current[1], options, current[2])):
+                        keep = current[2]
+                        break
+            # Retry old failures only. A new failure must reach the panel.
+            failed = tuple(self._failed_closes["asr"].items())
+            failure = None
+            for bank in banks:
+                current = bank.slots.get("asr")
+                if current and current[2] is not keep:
+                    try:
+                        await bank._drop("asr")
+                    except Exception as error:
+                        failure = failure or error
+            if failure:
+                raise failure
+            await self._retry_closes("asr", failed)
+            if spec is None:
+                return None
+            engine = keep if keep is not None else await self._open("asr", name, options)
+            for bank in banks:
+                bank._managed_asr = True
+                bank.slots["asr"] = name, dict(options), engine
+                self._active[id(engine)][1].add(bank)
             return engine
 
     async def _drop(self, kind):
@@ -175,14 +219,15 @@ class Engines:
                 else:
                     await optional(engine, "close")
             except (Exception, asyncio.CancelledError) as error:
-                if kind == "tts":
-                    self._failed_tts_closes[id(engine)] = engine
+                if kind in self._failed_closes:
+                    self._failed_closes[kind][id(engine)] = engine
                     if isinstance(error, asyncio.CancelledError):
-                        raise RuntimeError("合成引擎取消了资源释放") from error
+                        label = "合成" if kind == "tts" else "识别"
+                        raise RuntimeError(f"{label}引擎取消了资源释放") from error
                 raise
             else:
-                if kind == "tts":
-                    self._failed_tts_closes.pop(id(engine), None)
+                if kind in self._failed_closes:
+                    self._failed_closes[kind].pop(id(engine), None)
             finally:
                 self._synthesis.pop(id(engine), None)
 
@@ -210,15 +255,24 @@ class Engines:
                     self._require_tts(engine)
             yield
 
+    async def _retry_closes(self, kind, failed):
+        for key, engine in failed:
+            if key not in self._active:
+                await self._retire_engine(kind, engine)
+
+    def release_pending(self, kind):
+        return bool(self._failed_closes.get(kind))
+
+    def holds_asr(self):
+        return bool("asr" in self.slots or self._opening["asr"] or self.release_pending("asr"))
+
     async def unload(self, kind, *, retry_failed=False):
         async with self._locks[kind]:
             await self._drop(kind)
-            if kind == "tts":
+            if kind in self._failed_closes:
                 if retry_failed:
-                    for key, engine in tuple(self._failed_tts_closes.items()):
-                        if key not in self._active:
-                            await self._retire_engine(kind, engine)
-                if self._failed_tts_closes:
+                    await self._retry_closes(kind, tuple(self._failed_closes[kind].items()))
+                if self.release_pending(kind):
                     return False
             return not any(entry[0] == kind for entry, _ in self._active.values())
 

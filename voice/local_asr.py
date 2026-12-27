@@ -274,8 +274,13 @@ class LocalRecognizer:
         except (OSError, httpx.RequestError):
             return False
 
+    def is_running(self):
+        # External services have no managed child to retire or restart here.
+        return not self.options.get("executable") or bool(
+            self._job and self._process and self._process.poll() is None)
+
     async def start(self):
-        if self._process and self._process.poll() is None:
+        if self._job and self._process and self._process.poll() is None:
             return
         if not self.options.get("executable"):
             if not await self._reachable():
@@ -310,7 +315,7 @@ class LocalRecognizer:
         if self._job:
             self._job.close()
             self._job = None
-        process, self._process = self._process, None
+        process = self._process
         client, self._http = self._http, None
         try:
             if process:
@@ -323,7 +328,11 @@ class LocalRecognizer:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
                 finally:
-                    process.close()
+                    # On a timeout keep the handle. A second unload must
+                    # actually observe process exit before confirming release.
+                    if task.done() and not task.cancelled() and task.exception() is None:
+                        process.close()
+                        self._process = None
         finally:
             if client:
                 await client.aclose()

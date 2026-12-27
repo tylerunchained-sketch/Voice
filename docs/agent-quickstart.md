@@ -1,14 +1,25 @@
 # 让 Agent 配置 Voice
 
-用户说「接入一个中英双语 TTS」「改用这里的 ASR」「把这把声音调得更稳一些」时，可以直接在 Voice 目录运行 `.\VoiceCtl.exe`。源码环境可以用 `.\.venv\Scripts\python.exe -B -m voice.settings_cli`。输出是 UTF-8 JSON，退出码 0 表示命令成功。先看返回的 `ok`、`error`、`verification` 和 `saved`。
+任何能运行本机程序、读取 UTF-8 JSON 的 Agent 都可以配置 Voice。用户可点「设置 → 复制给 Agent」，粘贴后补上「只装 Qwen3-ASR」或「识别用 Qwen3-ASR，合成用 MeloTTS」。使用粘贴的程序路径，或在目标 Voice 目录运行以下命令。源码环境用 `.\.venv\Scripts\python.exe -B -m voice.settings_cli` 替换 `.\VoiceCtl.exe`。
 
-## 初次接入
+```powershell
+.\VoiceCtl.exe guide
+.\VoiceCtl.exe guide --asr Qwen3-ASR --tts MeloTTS
+.\VoiceCtl.exe guide --asr-dir "E:\Models\已有模型"
+```
 
-1. 运行 `list` 看当前配置和选中的引擎，运行 `catalog` 看已装引擎、模型来源、语言和下载大小。`devices` 只列设备。
-2. 已有模型时运行 `detect "模型目录"`。只有一个匹配项时用 `setup auto --from "模型目录"`。指定引擎时可用 `setup tts.vits --from "模型目录"`。有多个候选文件时，用 `--option` 明确指定。
-3. 需要新模型时，例如 `setup melo-zh-en --download`、`setup qwen3-asr --download`。按用户需要选择语言和许可，提前说明下载量。已有完整模型会复用。使用 `--archive` 可从本机导入。
-4. 上述 `setup` 可以先加 `--dry-run` 查看计划和缺项。正式执行会试跑，成功后才写入并选中。配置备用引擎加 `--keep-selection`，单独试跑加 `--verify-only`。合成测试不外放，识别默认使用合成样音。
-5. 需要插件时先看 `plugins list`。已信任的本地 wheel 用 `plugins install "插件.whl" --offline`，使用者的面板完全退出重开后加载。再用 `schema 类型.名称` 查参数，按普通引擎试跑。安装官方陪伴扩展可用 `plugins install companion`，之后用 `extension companion help` 查管理操作。随包的 Ming 插件用 `plugins install ming-tiny` 离线安装，再用 `schema tts.ming-tiny` 查参数。模型、上游源码和独立推理环境由用户另行准备。
+## 按请求接入模型
+
+1. `guide` 只查询。先核对 `profile`、`selected` 和 `guide_version`（当前为 1）。按需传 `--asr`、`--tts`、`--asr-dir`、`--tts-dir`，只处理用户要求的部分。全新配置不启用 TTS。只听写无需合成模型。想用系统朗读时执行 `setup tts.windows`。
+2. 检查 `plans.asr`、`plans.tts`。仅 `status=planned` 时有确定的方案。命令数组逐项传给 VoiceCtl，避免拼成脚本。先核对具体型号、语言、许可和下载量。`catalog` 列出来源与摘要。已有文件优先用目录或 `--archive`，目录匹配只说明文件结构相符。
+3. 逐个执行 `dry_run`，核对 `ok`、`error`、`missing`，再执行 `setup`，可追加 `--if-revision` 和本步预演的 `revision`。试跑成功才保存，检查 `verification`、`saved` 和 `list`，保留每步的 `undo_id`。第二步失败时第一步的成功结果仍保留。只试跑用 `--verify-only`，保留当前选择用 `--keep-selection`。
+4. `needs_input` 或 `ambiguous` 时查看 `schema 类型.名称` 和 `detect "模型目录"`。用 `--option 键=值` 明确指定候选文件。`unknown` 时核对名称和 `docs/plugins.md` 中的适配接口，不把未知模型名直接当成安装包。识别测试默认用 Windows 内存样音，无系统音色时追加 `--wav "测试.wav"`，可加 `--expect 预期文字`。合成试跑不外放。
+
+## 插件和陪伴扩展
+
+- `plugins list` 列出已装插件、随包插件和另行下载的附件。只安装用户信任的插件。安装后新命令立即可用，已打开的 Voice 需从托盘完全退出再启动。确认当前录音和草稿已处理，并按用户授权重启。插件回退用 `plugins rollback`。
+- 陪伴是单独的 `.voiceaddon` 文件。用 `guide` 返回的 `companion.filename` 和 `sha256` 核对配套文件，执行 `plugins install "文件的完整路径.voiceaddon" --offline`。用 `extension companion help` 核验，再按 `docs/companion.md` 配置。安装本身不会启用留存、主动联系或电脑权限。
+- `install_plugin` 时按计划检查插件。随包的 Ming 用 `plugins install ming-tiny`。普通本地 wheel 用 `plugins install "插件.whl" --offline`。安装并重启后重新查询 `guide` 和 `schema`。Ming 另需模型、上游源码和独立推理环境，或者已有的本机服务。
 
 已安装陪伴扩展时，`extension companion afterimage` 可查本机候选程序。用户同意让当前对话模型看到相关片名、字幕、描述和画面后，按 `docs/companion.md` 中的「影视讨论」核对资料库和接入。只读检索按当前聊天中的明确观看进度执行。
 
@@ -18,7 +29,7 @@
 - 需要查看当前启用（或指定）TTS 引擎的原生语气指令与副语言标签用法时，运行 `tts-skill`（或 `tts-skill 引擎名`，传 `--known 版本号` 可核对是否换版），按需读取对应引擎自带的 `SKILL.md`。查看当前或指定 ASR 引擎的能力协议与上下文说明可运行 `asr-skill`（或 `asr-skill 引擎名`）。
 - 小改动可以用 `setup tts.breeze --option temperature=0.72 --option top_k=42 --keep-selection`。保留用户的参考声音、逐字稿、模型位置和其他参数。对音色作判断时，要明确区分实际试听与波形检测。
 - 只改设置可用 `set desktop speed=1.1`。多组修改使用 `apply 配置.json`。打开面板时会交给它处理。可以先加 `--dry-run`，写入时带上最新的 `--if-revision`。
-- 操作后使用 `get` 或 `verify asr`、`verify tts` 核对。记下变更回执的 `undo_id`，必要时执行 `undo 编号`。若设置有冲突，重新读取后再决定。插件回退使用 `plugins rollback`。
+- 操作后使用 `get` 或 `verify asr`、`verify tts` 核对。必要时按相反顺序执行 `undo 编号`。若设置有冲突，重新读取后再决定。
 - 运行中的会话看 `status`。示例命令 `session channel effort=high --scope 状态标识`。`queued` 表示已提交，等 `pending` 清除后再查询实际值。
 
 ## 工作边界

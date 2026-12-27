@@ -297,6 +297,24 @@ class SharedEngineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timed_out_omni_exit_cannot_be_acknowledged_until_wait_succeeds(self):
+        ear = LocalRecognizer()
+        ear.configure({"executable": "managed"})
+        job = ear._job = Mock()
+        process = ear._process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [TimeoutError("still alive"), 0]
+        self.assertTrue(ear.is_running())
+        with self.assertRaises(TimeoutError):
+            await ear.close()
+        self.assertFalse(ear.is_running())
+        process.close.assert_not_called()
+        await ear.close()
+        job.close.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
+        process.close.assert_called_once()
+        self.assertIsNone(ear._process)
+
     async def test_managed_process_releases_port_before_close_returns(self):
         order = []
         ear = LocalRecognizer()

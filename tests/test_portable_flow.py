@@ -49,14 +49,26 @@ class PortableTests(unittest.TestCase):
 
             clean = run("list")
             self.assertEqual(clean["profile"], "portable-plugins")
+            self.assertEqual(clean["selected"]["tts"], "")
+            plan = run("guide", "--asr", "Qwen3-ASR", "--tts", "MeloTTS")
+            self.assertEqual(plan["guide_version"], 1)
+            self.assertEqual(plan["plans"]["asr"]["group"], "asr.qwen3_asr")
+            self.assertEqual(plan["plans"]["tts"]["group"], "tts.vits")
+            result = subprocess.run(
+                [target / "runtime/python.exe", "-B", "-X", "utf8", Path(__file__).resolve(),
+                 "--live-guide", source], cwd=home, env=env, timeout=150, capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-1200:])
+            self.assertEqual(clean["selected"], run("list")["selected"])
             self.assertNotIn("tts.demo-piper", clean["groups"])
             self.assertNotIn("asr.demo-zipformer", clean["groups"])
             run("plugins", "install", wheel, "--offline")
             engines = run("catalog")["engines"]
             undo = []
             for kind, name, folder in (
-                ("tts", "demo-piper", "vits-piper-en_US-lessac-medium"),
                 ("asr", "demo-zipformer", "sherpa-onnx-zipformer-small-en-2023-06-26"),
+                ("tts", "demo-piper", "vits-piper-en_US-lessac-medium"),
             ):
                 group = kind + "." + name
                 self.assertIn(group, engines)
@@ -75,6 +87,7 @@ class PortableTests(unittest.TestCase):
                     self.assertGreater(check["peak"], 0)
                 else:
                     self.assertIn("FOX", check["transcript"].upper())
+                    self.assertEqual(run("list")["selected"]["tts"], "")
                 run("setup", group, "--from", home, fail=True)
                 self.assertEqual(run("get", group, "model")["values"]["model"], str(source / folder))
             for key in reversed(undo):
@@ -110,9 +123,30 @@ class PortableTests(unittest.TestCase):
             def manage(operation, **data):
                 return run("extension", "companion", operation, "--data", "-", data=data)["result"]
 
+            def check_panel(installed):
+                # Reopen the actual packaged panel in a fresh interpreter after each registry change.
+                self.assertIs(run("guide")["companion"]["installed"], installed)
+                result = subprocess.run([
+                    target / "runtime/python.exe", "-B", "-X", "utf8", "-c",
+                    "from PySide6.QtWidgets import QApplication; "
+                    "from voice.configuration import user_settings; from voice.desktop import VoicePanel; "
+                    "app = QApplication([]); p = VoicePanel(user_settings()); p.show_page('settings'); p.show(); "
+                    "app.processEvents(); assert p.asr.isVisible() and not p.tts.isVisible(); "
+                    f"assert bool(hasattr(p,'film_link') and p.film_link.isVisible()) == {installed}; "
+                    "p.shutdown(); p.close()",
+                ], cwd=home, env=env, timeout=40, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(result.returncode, 0, result.stderr[-1200:])
+
             group = "extension.companion"
             self.assertNotIn(group, run("list")["groups"])
-            run("plugins", "install", "companion", "--offline")
+            check_panel(False)
+            self.assertFalse((target / "addons/companion").exists())
+            catalog = run("plugins", "list")["standalone"]["companion"]
+            addon = archive.with_name(catalog["filename"])
+            self.assertEqual(sha(addon), catalog["sha256"])
+            run("plugins", "install", "companion", "--offline", fail=True)
+            run("plugins", "install", addon, "--offline")
+            check_panel(True)
             self.assertFalse(run("get", group, "enabled")["values"]["enabled"])
             fields = run("schema", group)["fields"]
             self.assertIn("profile_topics", fields)
@@ -133,9 +167,11 @@ class PortableTests(unittest.TestCase):
             run("set", group, "enabled=false")
             self.assertFalse(manage("status")["enabled"])
             run("plugins", "remove", "voice-companion")
+            check_panel(False)
             self.assertNotIn(group, run("list")["groups"])
             run("extension", "companion", "status", fail=True)
             run("plugins", "rollback")
+            check_panel(True)
             self.assertFalse(manage("status")["enabled"])
             run("set", group, "enabled=true")
             self.assertEqual(manage("read", action="continue")["text"], book[3500:])
@@ -261,6 +297,11 @@ def prepare_from_archive(app, home, archive):
     try:
         panel.show()
         app.processEvents()
+        assert not panel.tts.currentData() and not panel.nav.buttons["reader"].isVisible()
+        assert not panel.playback_card.isVisible() and not hasattr(panel, "film_link")
+        panel.show_page("settings")
+        assert panel.asr.isVisible() and not panel.tts.isVisible()
+        panel.show_page("home")
         assert panel.quick_asr.isVisible() and not panel.asr.currentData()
         assert panel.hotkey.isChecked() and not panel.hold.isChecked() and not panel.direct.isChecked()
         with patch.object(QFileDialog, "getOpenFileName", return_value=(str(archive), "")):
@@ -350,6 +391,7 @@ def scenario(home, model, *, install=False):
             panel._load_pending_model()
             wait_for(lambda: panel.action is None)
         assert panel.asr.currentData() == "qwen3_asr", panel.notice.text()
+        assert not panel.tts.currentData() and not panel.mute.isVisible()
         # First run with absolutely no patches in the native worker.
         panel._request("transcribe", path=str(wave_file))
         wait_for(lambda: panel.action is None)
@@ -428,11 +470,80 @@ def scenario(home, model, *, install=False):
     print("PORTABLE_FLOW_OK")
 
 
+def live_guide(source):
+    """Follow the real VoiceCtl argv output from outside the application directory."""
+    from PySide6.QtWidgets import QApplication
+    from voice import configuration
+    from voice.control import panel_controller
+    from voice.desktop import VoicePanel
+
+    app = QApplication([])
+    settings = configuration.user_settings()
+    cli = Path(sys.executable).resolve().parent.parent / "VoiceCtl.exe"
+
+    def run(*args):
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen([cli, *args], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE,
+                                  creationflags=subprocess.CREATE_NO_WINDOW) as child:
+                deadline = time.monotonic() + 65
+                while child.poll() is None:
+                    app.processEvents()
+                    if time.monotonic() >= deadline:
+                        child.kill()
+                        raise TimeoutError(args)
+                    time.sleep(.003)
+                output.seek(0)
+                result = json.loads(output.read())
+                assert child.returncode == 0 and result["ok"], (args, result)
+                app.processEvents()
+                return result
+
+    with panel_controller(settings) as host:
+        assert host and host.available
+        panel = host.panel = VoicePanel(settings)
+        try:
+            panel.show()
+            app.processEvents()
+            assert run("status")["running"] and not panel.nav.buttons["reader"].isVisible()
+            plans = run("guide", "--asr", "Zipformer", "--asr-dir",
+                        source / "sherpa-onnx-zipformer-small-en-2023-06-26",
+                        "--tts", "Piper", "--tts-dir", source / "vits-piper-en_US-lessac-medium")["plans"]
+            undo = []
+            for kind in ("asr", "tts"):
+                plan = plans[kind]
+                assert plan["status"] == "planned", plan
+                preview = run(*plan["dry_run"])
+                assert not preview["saved"] and not preview.get("missing"), preview
+                result = run(*plan["setup"], "--if-revision", preview["revision"])
+                assert result["saved"] and result["running"] and result["applied"] == "ready", result
+                undo.append(result["undo_id"])
+                check = run(*plan["verify"])["verification"]
+                assert panel.record.isEnabled() and panel.asr.currentData() == "transducer"
+                if kind == "asr":
+                    assert "FOX" in check["transcript"].upper(), check
+                    assert not panel.nav.buttons["reader"].isVisible() and not panel.tts.currentData()
+                else:
+                    assert check["samples"] > 1600 and check["peak"] > 0, check
+                    assert panel.nav.buttons["reader"].isVisible() and panel.tts.currentData() == "vits"
+            panel.show_page("reader")
+            panel.text.setPlainText("draft")
+            run("undo", undo.pop())
+            assert panel.record.isVisible() and not panel.nav.buttons["reader"].isVisible()
+            assert panel.text.toPlainText() == "draft"
+            run("undo", undo.pop())
+            assert panel.quick_asr.isVisible()
+        finally:
+            panel.shutdown()
+            panel.close()
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--client"]:
         emulate_client(Path(sys.argv[2]))
     elif sys.argv[1:2] == ["--device"]:
         emulate_device(Path(sys.argv[2]))
+    elif sys.argv[1:2] == ["--live-guide"]:
+        live_guide(Path(sys.argv[2]))
     elif sys.argv[1:2] in (["--scenario"], ["--import-model"]):
         scenario(Path(sys.argv[2]), Path(sys.argv[3]), install=sys.argv[1] == "--import-model")
     else:

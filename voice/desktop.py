@@ -12,7 +12,7 @@ from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QFont, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QMenu, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import configuration, plugins
@@ -42,9 +42,11 @@ class VoicePanel(QMainWindow):
         self.service.invalidated.connect(self._lost_preloads)
         self._load_labels = {}
         self._loading_kind = None
+        self._asr_unloaded = self._asr_unconfirmed = False
         self._tts_unloaded = False
         self._tts_unconfirmed = False
-        self._manual_tts = False
+        self._manual_model = self._unload_after_stop = None
+        self._asr_selection_before = None
         self._deferred_config = set()
         self._channel_state = ""
         self._can_post = False
@@ -146,6 +148,8 @@ class VoicePanel(QMainWindow):
         return page
 
     def show_page(self, key):
+        if key == "reader" and not self.tts.currentData():
+            key = "home"
         self.pages.setCurrentIndex(self._page_keys.index(key))
         self.nav.update(key)
 
@@ -209,6 +213,7 @@ class VoicePanel(QMainWindow):
 
     def _home(self, page):
         card = self._card(page)
+        self.playback_card = card.parentWidget()
         self.status = _label("准备就绪", "headline")
         self.status.setWordWrap(True)
         self.status.setMinimumHeight(36)
@@ -227,18 +232,17 @@ class VoicePanel(QMainWindow):
             card.addWidget(field)
             field.slider.valueChanged.connect(self._levels)
 
-        self.direct = self._switch("direct", "T3 直聊", False)
-        card = self._card(page, "T3 直聊", "右 Alt 按一下开始，再按一下结束。主对话直接发送，"
-                          "Side Chat 和草稿只填文字，其他窗口照常输入。", self.direct)
+        card = self._card(page, "听写与转录", stretch=1)
         self.hint = _caption()
         card.addWidget(self.hint)
         self.quick_asr = _button("设置本地听写…", self._quick_asr, "primary")
-        card.addWidget(self.quick_asr)
+        self.quick_agent = _button("复制给 Agent", self._copy_guide)
+        self.quick_agent.setToolTip("把接入说明粘贴给 Agent，再写上想用的识别模型。")
+        _row(card, self.quick_asr, self.quick_agent, expand=self.quick_asr)
         self._field(card, "最近转录")
         self.transcript = QPlainTextEdit(readOnly=True, placeholderText="转录结果会显示在这里")
         self.transcript.setMinimumHeight(72)
-        self.transcript.setMaximumHeight(108)
-        card.addWidget(self.transcript)
+        card.addWidget(self.transcript, 1)
         self.retry = _button("重试发送", lambda: self.dictation.retry())
         self.retry.setToolTip("将这段转录重试发送到录音时的原 T3 对话")
         self.retry.hide()
@@ -249,7 +253,11 @@ class VoicePanel(QMainWindow):
         self.record = _button("开始录音", self._record, "primary")
         self.open_file = _button("选择 WAV 文件", self._choose_file)
         _row(card, self.record, self.open_file, expand=self.record)
-        page.addStretch()
+        self.cancel_task = _button("取消任务  (Esc)", self.stop, "danger")
+        card.addWidget(self.cancel_task)
+        self.direct = self._switch("direct", "T3 直聊", False)
+        self.direct.setToolTip("Side Chat 和新对话草稿只填入文字。")
+        self._switch_row(card, "T3 直聊", "仅向 T3 主对话发送，其他输入框只填文字。", self.direct)
 
     def _reader(self, page):
         card = self._card(page, "朗读", stretch=1)
@@ -332,6 +340,12 @@ class VoicePanel(QMainWindow):
         self.channel_controls = SessionControls("频道会话", self._adjust_channel, self._notify)
         page.addWidget(self.desktop_controls)
         page.addWidget(self.channel_controls)
+        self.plugin_manager = Path(sys.executable).resolve().parent.parent / "Plugins.exe"
+        self.has_manager = self.plugin_manager.is_file()
+        self.add_features = _button("添加功能…", self._add_features)
+        self.copy_guide = _button("复制给 Agent", self._copy_guide)
+        self.copy_guide.setToolTip("复制本机 Voice 的路径和接入命令，粘贴给你的 Agent 后补充想用的模型或插件。")
+        _row(page, self.add_features, self.copy_guide)
         for kind, label in (("asr", "语音识别"), ("tts", "语音合成"), ("agent", "对话引擎"), ("channel", "渠道")):
             card = self._card(page, label)
             picker = self._picker(kind)
@@ -345,6 +359,9 @@ class VoicePanel(QMainWindow):
                 if kind == "tts":
                     unload.setToolTip("本次停止桌面和频道播报，保留识别与文字回复。点击加载可恢复。")
                     load.setToolTip("加载所选语音合成引擎，恢复桌面和频道播报。保留静音设置。")
+                else:
+                    unload.setToolTip("释放桌面和频道的识别模型，暂停频道收音。右 Alt 听写仍可按需加载。")
+                    load.setToolTip("加载所选识别模型，恢复频道收音。切换时会先释放旧模型。")
                 buttons.extend((load, unload))
                 info = _caption("按需加载")
                 self._load_labels[kind] = info
@@ -365,7 +382,11 @@ class VoicePanel(QMainWindow):
                 self.hold = self._switch("hold", "按住说话", False)
                 self._switch_row(card, "按住说话", "开启后松开右 Alt 即结束。", self.hold)
                 card.addWidget(_button("听写文字和输入方式…", self._dictation_options))
+                self.t3_launcher = _button("选择 T3 CLI…", self._launcher, "ghost")
+                self.t3_launcher.setToolTip("用于右 Alt 直聊和按项目读取 T3 回复。")
+                card.addWidget(self.t3_launcher)
             if kind == "tts":
+                self.tts_card = card.parentWidget()
                 self.global_stop = self._switch("global_stop", "全局停止", True)
                 self._switch_row(card, "全局停止", "Alt + 反引号", self.global_stop)
             if kind == "agent":
@@ -374,11 +395,16 @@ class VoicePanel(QMainWindow):
                 self.voice_control = self._switch("commands", "语音指令", True)
                 self._switch_row(card, "语音指令", "切换模型、思考等级或新开对话。", self.voice_control)
                 self.barge = self._switch("barge", "插话打断", True)
-                self._switch_row(card, "插话打断", "识别有效插话，短暂附和后继续播放。", self.barge)
+                self.barge_row = QWidget()
+                barge_layout = QVBoxLayout(self.barge_row)
+                barge_layout.setContentsMargins(0, 0, 0, 0)
+                self._switch_row(barge_layout, "插话打断", "识别有效插话，短暂附和后继续播放。", self.barge)
+                card.addWidget(self.barge_row)
                 self.audio_options = _button("设备、断句和称呼…", self._advanced)
                 card.addWidget(self.audio_options)
 
         card = self._card(page, "T3 回复自动朗读", "按项目选择。只在启用的项目里朗读新回复。")
+        self.narration_card = card.parentWidget()
         self.narration = self._switch("narrate", "过程播报", True)
         self._switch_row(card, "过程播报", "关闭后只读最终回复。", self.narration)
         self.hook_box = QVBoxLayout()
@@ -387,22 +413,47 @@ class VoicePanel(QMainWindow):
         card.addWidget(self.hook_empty)
         self._hook_projects = None
         self._refresh_hooks()
-        _row(card, _button("＋ 添加项目…", self._add_project, "ghost"),
-             _button("选择 T3 CLI…", self._launcher, "ghost"))
+        card.addWidget(_button("＋ 添加项目…", self._add_project, "ghost"))
         self._extensions(page)
-        manager = Path(sys.executable).resolve().parent.parent / "Plugins.exe"
-        if manager.is_file():
-            page.addWidget(_button("管理插件…", lambda: self._manage_plugins(manager)))
         page.addStretch()
 
-    def _extensions(self, page):
-        from .addons import bundle
+    def _copy_guide(self):
+        # Include the exact executable, never the user's settings, keys, or conversation.
+        cli = Path(sys.executable).resolve().parent.parent / "VoiceCtl.exe"
+        portable = cli.is_file()
+        executable = str(cli if portable else interpreter()).replace("'", "''")
+        command = f"& '{executable}'" + ("" if portable else " -B -m voice.settings_cli")
+        prompt = ("请帮我配置这份 Voice。先在本机 PowerShell 运行下面的查询命令。\n"
+                  f"{command} guide\n"
+                  "根据接入指引，只配置我指定的模型或扩展。请先检查再安装，验证结果并告诉我如何撤销。\n")
+        QApplication.clipboard().setText(prompt)
+        self._notify("已复制接入说明。粘贴给 Agent，再写上想用的模型或扩展。")
 
+    def _add_features(self):
+        if self.tts.currentData():
+            self._manage_plugins(self.plugin_manager)
+            return
+        menu = QMenu(self)
+        menu.addSection("朗读与语音回复")
+        for index in range(1, self.tts.count()):
+            menu.addAction(self.tts.itemText(index), lambda checked=False, i=index: self._enable_tts(i))
+        if self.has_manager:
+            menu.addSeparator()
+            menu.addAction("安装或管理插件…", lambda: self._manage_plugins(self.plugin_manager))
+        menu.popup(self.add_features.mapToGlobal(self.add_features.rect().bottomLeft()))
+        menu.aboutToHide.connect(menu.deleteLater)
+
+    def _enable_tts(self, index):
+        if self.tts.currentData() or not self.tts.isEnabled():
+            return
+        self.tts.setCurrentIndex(index)
+        self.tts.activated.emit(index)
+        if self.tts.currentData():
+            page = self.pages.widget(self._page_keys.index("settings"))
+            QTimer.singleShot(0, self, lambda: page.ensureWidgetVisible(self.tts_card))
+
+    def _extensions(self, page):
         names = plugins.names("extension")
-        if "companion" not in names and bundle():
-            card = self._card(page, "陪伴扩展", "可选安装。使用自己的助手资料、记忆、书库、独处日记和提醒。")
-            install = _button("从本机安装…", lambda: self._install_companion(install))
-            card.addWidget(install)
         for name in names:
             title = "陪伴扩展" if name == "companion" else name
             card = self._card(page, title, "可在连接期间调整设置。资料和日记保存在本机。")
@@ -433,30 +484,6 @@ class VoicePanel(QMainWindow):
                         self._refresh_extensions()
             finally:
                 dialog.deleteLater()
-
-    def _install_companion(self, button):
-        if QMessageBox.question(self, "安装陪伴扩展", "安装随包的官方扩展和依赖。安装后需要重启 Voice。"
-                                "不会连接账号或开启主动联系。继续吗？") != QMessageBox.StandardButton.Yes:
-            return
-        child = QProcess(self)
-        isolate_access(child)
-        button.setEnabled(False)
-        button.setText("安装中…")
-
-        def finish(code):
-            button.setEnabled(bool(code))
-            button.setText("重试安装" if code else "已安装，请完全退出并重启 Voice")
-            if code:
-                try:
-                    reason = json.loads(bytes(child.readAllStandardOutput()))["error"]
-                except (ValueError, KeyError):
-                    reason = "请检查解压目录。"
-                self._notify("安装失败。" + reason)
-            child.deleteLater()
-
-        child.finished.connect(lambda code, _: finish(code))
-        child.errorOccurred.connect(lambda error: finish(1) if error == QProcess.ProcessError.FailedToStart else None)
-        child.start(interpreter(), ["-B", "-m", "voice.settings_cli", "plugins", "install", "companion"])
 
     def _extension_settings(self, name):
         group = "extension." + name
@@ -536,21 +563,31 @@ class VoicePanel(QMainWindow):
 
     def _picker(self, kind):
         def select(name):
+            previous = self.settings.value(kind, "", type=str)
+            if name == previous:
+                return
             if not self._store({kind: name}):
-                previous = self.settings.value(kind, default, type=str)
                 combo.setCurrentIndex(max(0, combo.findData(previous)))
                 return
             if kind == "agent":
                 self._refresh_choices()
             self._configure()
-            if self.service.process is not None and kind in ("asr", "tts", "agent", "channel"):
+            if kind == "asr":
+                self._change_asr_selection(previous)
+            elif kind == "tts" and not name:
+                self._disable_tts()
+            elif kind == "tts" and not previous:
+                if self.service.bridge is not None:
+                    self._notify("已启用桌面朗读。要在当前频道播报，请点「加载」。")
+            elif kind == "tts" and self.service.warming_tts:
+                self._model_button("unload", "tts")
+            elif self.service.process is not None and kind in ("tts", "agent", "channel"):
                 self._request("unload", kind=kind)
 
         combo = _combo(select)
-        default = "windows" if kind == "tts" else ""
         names = plugins.names(kind)
         options = [("不启用", "")] + [(plugins.label(kind, name), name) for name in names]
-        saved = self.settings.value(kind, default, type=str)
+        saved = self.settings.value(kind, "", type=str)
         _fill_combo(combo, options, saved if saved in names else "")
         return combo
 
@@ -599,6 +636,10 @@ class VoicePanel(QMainWindow):
                 if key == option_key("tts", "breeze"):
                     self._sync_breeze()
                 self._notify("设置已保存")
+                if kind == "asr" and spec["options"] != options:
+                    self._change_asr_selection()
+                    dialog.deleteLater()
+                    return
                 if self.service.process and spec["options"] != options:
                     if kind == "tts" and spec["name"] == "breeze":
                         from .breeze import same_server
@@ -658,12 +699,14 @@ class VoicePanel(QMainWindow):
 
     def _advanced(self):
         fields = configuration.audio_fields()
-        dialog = OptionsDialog(self, "agent", "设备与实时语音", read_json(self.settings, "audio", {}),
-                               schema=fields)
+        saved = read_json(self.settings, "audio", {})
+        if not self.tts.currentData():
+            fields = [field for field in fields if field["key"] != "output"]
+        dialog = OptionsDialog(self, "agent", "设备与实时语音", saved, schema=fields)
         dialog.section = "audio"
         dialog.discover_devices()
         if dialog.exec():
-            self._store({"audio": json.dumps(dialog.options(), ensure_ascii=False)})
+            self._store({"audio": json.dumps({**saved, **dialog.options()}, ensure_ascii=False)})
         dialog.deleteLater()
 
     def input_device(self):
@@ -702,20 +745,42 @@ class VoicePanel(QMainWindow):
             self._notify("已保存对话设置")
         self._refresh_choices()
 
+    def _change_asr_selection(self, previous=None):
+        state = self.channel_controls.state
+        listening = self.service.bridge is not None and (not state or state.get("listening"))
+        if not self.service.has_asr and not listening:
+            self._load_labels["asr"].setText(self._idle_label("asr"))
+            return
+        # An idle channel still owns its model. Change both owners in a single
+        # operation instead of leaving the previous selection pinned there.
+        self._asr_selection_before = previous
+        load = self.asr.currentData() and not self._asr_unloaded
+        self._model_button("load" if load else "unload", "asr")
+
+    def _disable_tts(self):
+        # The picker may be hidden, but the worker and a channel can still own the engine.
+        if self.service.bridge is not None or self.service.process is not None or self.service.has_tts:
+            self._model_button("unload", "tts")
+
     def _model_button(self, action, kind):
-        if kind == "tts":
-            self._request(action, kind=kind, manual_tts=True, channel_id=self.service.bridge)
-        else:
-            self._request(action, kind=kind)
+        if action == "unload" and self.action == "load" and self._manual_model == kind:
+            self._unload_after_stop = kind
+            self._load_labels[kind].setText("卸载中…")
+            self.service.stop(unloading_next=True)
+            self._refresh()
+            return
+        self._request(action, kind=kind, channel_id=self.service.bridge, **{"manual_" + kind: True})
 
     def _idle_label(self, kind):
+        if kind == "asr" and self._asr_unloaded:
+            return "卸载未确认" if self._asr_unconfirmed else "已卸载"
         if kind == "tts" and self._tts_unloaded:
             return "卸载未确认" if self._tts_unconfirmed else "已卸载"
         return "按需加载"
 
     def _preload(self):
         for kind in ("asr", "tts"):
-            if kind == "tts" and self._tts_unloaded:
+            if (kind == "tts" and self._tts_unloaded) or (kind == "asr" and self._asr_unloaded):
                 self._load_labels[kind].setText(self._idle_label(kind))
                 continue
             spec = self.spec(kind)
@@ -725,15 +790,17 @@ class VoicePanel(QMainWindow):
 
     def _lost_preloads(self):
         for kind, label in self._load_labels.items():
-            if self._manual_tts and kind == "tts":
+            if self._manual_model == kind:
                 continue
             label.setText(self._idle_label(kind))
             label.setToolTip("")
-        if not self._manual_tts:
+        if not self._manual_model:
             self._loading_kind = None
 
     def _prepared(self, event):
-        if self._closed or event["kind"] == self._loading_kind or (event["kind"] == "tts" and self._tts_unloaded):
+        if (self._closed or event["kind"] == self._loading_kind
+                or (event["kind"] == "tts" and self._tts_unloaded)
+                or (event["kind"] == "asr" and self._asr_unloaded)):
             return
         label = self._load_labels[event["kind"]]
         label.setToolTip("")
@@ -770,12 +837,15 @@ class VoicePanel(QMainWindow):
         if (self._choosing_model or self._setup_options or self._pending_model) and (
                 undo or "asr.qwen3_asr" in patch or "asr" in patch.get("engines", {})):
             raise ValueError("正在设置本地听写，请在模型加载完毕后重试。")
+        if self._manual_model and (undo or self._manual_model in patch.get("engines", {})
+                                   or f"{self._manual_model}.{getattr(self, self._manual_model).currentData()}" in patch):
+            raise ValueError("正在切换语音模型，请在操作完成后重试。")
         if self._preview and (undo or "tts" in patch.get("engines", {})
                               or f"tts.{self.tts.currentData()}" in patch):
             raise ValueError("正在试听并保存音色，请在试听结束后重试。")
 
     def _resume_config(self):
-        if self._deferred_config and not self.dictation.sessions:
+        if self._deferred_config and not self._closed and not self.dictation.sessions and not self.action:
             pending, self._deferred_config = self._deferred_config, set()
             self.apply_config_change(pending)
 
@@ -785,8 +855,13 @@ class VoicePanel(QMainWindow):
             self._edited_during_session.update(changed)
         if self.dictation.sessions:
             # Keep the physical key handler and delivery target from the start of this utterance.
-            self._deferred_config.update(changed & {"hotkey", "hold", "direct", "global_stop", "asr"})
+            self._deferred_config.update(changed & {"hotkey", "hold", "direct", "global_stop", "asr", "tts"})
             changed.difference_update(self._deferred_config)
+        if self.action and "tts" in changed and not self.settings.value("tts", "", type=str):
+            # Keep the stop/mute controls for a running task until it can release the old voice.
+            self._deferred_config.add("tts")
+            changed.remove("tts")
+        had_tts = bool(self.tts.currentData())
         for key, (_, default) in configuration.SWITCHES.items():
             if key not in changed:
                 continue
@@ -811,7 +886,7 @@ class VoicePanel(QMainWindow):
         for kind in plugins.BUILTINS:
             if kind in changed:
                 picker = getattr(self, kind)
-                name = self.settings.value(kind, "windows" if kind == "tts" else "", type=str)
+                name = self.settings.value(kind, "", type=str)
                 picker.setCurrentIndex(max(0, picker.findData(name)))
             if kind in self._load_labels and (kind in changed or option_key(kind, getattr(self, kind).currentData()) in changed):
                 self.service.cancel_preload(kind)
@@ -833,7 +908,9 @@ class VoicePanel(QMainWindow):
         if "snippets" in changed:
             self._render_snippets(read_json(self.settings, "snippets", []))
         self._configure()
-        if self._deferred_config:
+        if "tts" in changed and had_tts and not self.tts.currentData():
+            self._disable_tts()
+        if self._deferred_config and self.dictation.sessions:
             return "after_dictation"
         return "next_use" if self.action or self.service.bridge is not None else "ready"
 
@@ -979,6 +1056,7 @@ class VoicePanel(QMainWindow):
         self.action = None
         worker.deleteLater()
         self._notify(message)
+        self._resume_config()
 
     def read_aloud(self):
         if self.read.isEnabled():
@@ -1086,7 +1164,9 @@ class VoicePanel(QMainWindow):
             self._request("connect")
 
     def restart_bridge(self):
-        if self.channel.currentData() != "discord":
+        if self._manual_model:
+            self._notify("请等待模型操作完成后再连接。")
+        elif self.channel.currentData() != "discord":
             self._notify("请先选择并配置 Discord")
         elif self.service.bridge is not None:
             self._restart = True
@@ -1108,20 +1188,21 @@ class VoicePanel(QMainWindow):
     def _request(self, action, **params):
         if self._closed or (self.action and action != "connect"):
             return
-        if action == "connect" and self._manual_tts:
-            self._notify("请等待语音合成操作完成后再连接。")
+        if action == "connect" and self._manual_model:
+            self._notify("请等待模型操作完成后再连接。")
             return
         if action != "connect":
             self.action = action
             self._capture_ending = False
             self._state = self._speech = ""
         if action in ("load", "unload") and params.get("kind") in self._load_labels:
-            self._manual_tts = bool(params.get("manual_tts"))
             self._loading_kind = params["kind"]
+            self._manual_model = self._loading_kind if params.get("manual_" + self._loading_kind) else None
+            self._load_labels[self._loading_kind].setToolTip("")
             self._load_labels[self._loading_kind].setText("加载中…" if action == "load" else "卸载中…")
             # The runtime cancels the matching warmup in the same worker. Stopping
             # a plugin preload separately can detach the worker owning the channel.
-            if action == "unload" and not self._manual_tts:
+            if action == "unload" and not self._manual_model:
                 self.service.cancel_preload(self._loading_kind)
         self.notice.hide()
         audio = read_json(self.settings, "audio", {})
@@ -1134,6 +1215,11 @@ class VoicePanel(QMainWindow):
                   "live": ("asr", "agent", "tts"), "connect": ("asr", "tts", "agent", "channel")}
         for kind in needed.get(action, ()):
             settings[kind] = self.spec(kind)
+        if ("tts" in settings and "tts" in self._deferred_config
+                and not self.settings.value("tts", "", type=str)):
+            # The previous turn can still own the player. Do not speak queued
+            # replies or attach that voice to a new connection after opting out.
+            settings["tts"] = dict(name="", options={})
         if action in ("live", "connect"):
             settings["asr_choices"] = {
                 name: specification(self.settings, "asr", name) for name in plugins.names("asr")
@@ -1148,6 +1234,7 @@ class VoicePanel(QMainWindow):
         if action == "live" and settings["agent"].get("name") == "cli":
             settings["cli_presets"] = cli_presets(self.settings)
         if action == "connect":
+            settings["asr_unloaded"] = self._asr_unloaded
             channel = settings["channel"]
             self._bridge_discord = dict(channel["options"]) if channel["name"] == "discord" else None
             if channel["name"] == "discord" and settings["agent"]["name"]:
@@ -1245,6 +1332,10 @@ class VoicePanel(QMainWindow):
                 QTimer.singleShot(0, self, self._connect)
         elif kind == "controls":
             self.channel_controls.render(event)
+            if event.get("listening") and self._loading_kind != "asr" and not self._asr_unconfirmed:
+                self._asr_unloaded = False
+                self._load_labels["asr"].setText(
+                    "已就绪" if event.get("asr_engine") == self.asr.currentData() else "频道另选模型")
         elif kind == "channel_settings":
             self._remember_channel_choices(event.get("fields"))
         elif kind == "extension_settings":
@@ -1279,6 +1370,10 @@ class VoicePanel(QMainWindow):
     def _event(self, event):
         if self._closed:
             return
+        if ((event["event"] == "transcript" or event["event"] in ("done", "error") and self.service.has_asr)
+                and self._loading_kind != "asr" and not self._asr_unconfirmed
+                and (isinstance(event["id"], str) or self.action in ("record", "transcribe", "live"))):
+            self._load_labels["asr"].setText("桌面已就绪" if self._asr_unloaded else "已就绪")
         if isinstance(event["id"], str):
             self.dictation.handle(event)
             return
@@ -1346,10 +1441,23 @@ class VoicePanel(QMainWindow):
                         text = "模型已通过加载测试，设置未能保存。仍使用原来的识别选项。"
             self._preview = None
             action, self.action = self.action, None
-            if self._manual_tts:
-                self._manual_tts = False
+            manual, self._manual_model = self._manual_model, None
+            if manual == "asr":
+                previous, self._asr_selection_before = self._asr_selection_before, None
+                if kind == "done" or event.get("asr_unloaded") is True:
+                    self._asr_unloaded = event.get("asr_unloaded", action == "unload")
+                    self._asr_unconfirmed = bool(event.get("asr_unconfirmed"))
+                elif previous is not None and (event.get("asr_unloaded") is False or event.get("asr_unchanged")):
+                    # A real capture or probe refused the switch. Keep the
+                    # next dictation on that same model until the user retries.
+                    if self._store({"asr": previous}, failure=None):
+                        self.asr.setCurrentIndex(self.asr.findData(previous))
+                        self._configure()
+                    else:
+                        text += " 频道仍使用原模型，未能恢复桌面选择。"
+            if manual == "tts":
                 if kind == "done":
-                    self._tts_unloaded = event.get("tts_unloaded", action == "unload")
+                    self._tts_unloaded = bool(self.tts.currentData() and event.get("tts_unloaded", action == "unload"))
                     self._tts_unconfirmed = False
                 elif event.get("tts_unconfirmed") or (kind == "error" and action == "unload"):
                     self._tts_unloaded = self._tts_unconfirmed = True
@@ -1361,9 +1469,18 @@ class VoicePanel(QMainWindow):
                 label = self._idle_label(self._loading_kind)
                 if kind == "done" and not (self._loading_kind == "tts" and self._tts_unconfirmed):
                     label = "已就绪" if action == "load" else text
+                elif manual == "asr" and kind == "error" and not self._asr_unconfirmed:
+                    if event.get("asr_unloaded") is False or event.get("asr_unchanged"):
+                        label = "原模型使用中"
+                    elif action == "load":
+                        label = "加载失败"
                 self._load_labels[self._loading_kind].setText(label)
                 self._loading_kind = None
             self._speech = self._state = ""
+            if self._unload_after_stop:
+                pending, self._unload_after_stop = self._unload_after_stop, None
+                self._model_button("unload", pending)
+                return
             advance, self._advance = self._advance, False
             if action == "chat" and self._outbox and (kind == "done" or (advance and kind == "stopped")):
                 self._send_chat(self._outbox.popleft())
@@ -1371,6 +1488,7 @@ class VoicePanel(QMainWindow):
                 self._restore_unsent()
                 self._notify("已停止" if kind == "stopped" else text)
                 self._load_pending_model()
+                self._resume_config()
         self._refresh()
 
     def _apply_spoken(self, event):
@@ -1450,7 +1568,20 @@ class VoicePanel(QMainWindow):
         busy = bool(self.action)
         pending = bool(self.dictation.sessions)
         recording = bool(self.dictation.recording)
-        voice = bool(self.tts.currentData() and not self.mute.isChecked() and not self._tts_unloaded)
+        speech = bool(self.tts.currentData())
+        muted = speech and self.mute.isChecked()
+        voice = speech and not muted and not self._tts_unloaded
+        if not speech and self.pages.currentIndex() == self._page_keys.index("reader"):
+            self.show_page("home")
+        self.nav.buttons["reader"].setVisible(speech)
+        self.playback_card.setVisible(speech)
+        self.tts_card.setVisible(speech or self._tts_unconfirmed)
+        self.narration_card.setVisible(speech)
+        self.barge_row.setVisible(speech)
+        self.cancel_task.setVisible(not speech and (busy or pending))
+        self.add_features.setVisible(not speech or self.has_manager)
+        self.add_features.setText("管理插件…" if speech else "添加功能…")
+        self.add_features.setEnabled(speech or not (busy or pending))
         asr = bool(self.asr.currentData())
         agent = bool(self.agent.currentData())
         channel = bool(self.channel.currentData())
@@ -1467,6 +1598,7 @@ class VoicePanel(QMainWindow):
         self.record.setEnabled(asr and not pending and (not busy or self.action == "record") and not self._capture_ending)
         self.record.setText("结束录音" if self.action == "record" else "开始录音")
         self.quick_asr.setVisible(not asr)
+        self.quick_agent.setVisible(not asr)
         for button in (self.quick_asr, self.setup_asr):
             button.setEnabled(not busy and not pending and not self._choosing_model and not self._pending_model)
         self.stop_button.setEnabled(busy or pending or connected)
@@ -1481,7 +1613,7 @@ class VoicePanel(QMainWindow):
         self.live.setText("结束对话" if self.action == "live" else "实时对话")
         self.commit_speech.setVisible(self.action == "live")
         self.interrupt.setEnabled(connected or self.action in ("chat", "live", "read"))
-        self.connect_channel.setEnabled(not self._manual_tts and (connected or (channel and self.action != "deliver")))
+        self.connect_channel.setEnabled(not self._manual_model and (connected or (channel and self.action != "deliver")))
         self.connect_channel.setText("断开连接" if connected else "连接")
         self.post.setEnabled(channel and question and not self._posting and
                              ((not connected and not busy and not pending) or (connected and self._can_post)))
@@ -1498,18 +1630,19 @@ class VoicePanel(QMainWindow):
             editable = not busy and not pending and not (connected and key == "channel")
             picker.setEnabled(editable)
             for button in widgets:
-                can_release = key == "tts" and button is widgets[-1] and connected
-                button.setEnabled(editable and (bool(picker.currentData()) or can_release))
+                unload = key in ("asr", "tts") and button is widgets[-1]
+                retry = (key == "asr" and self._asr_unconfirmed) or (key == "tts" and self._tts_unconfirmed)
+                cancel_load = unload and self.action == "load" and self._manual_model == key and not self._unload_after_stop
+                button.setEnabled((editable and (bool(picker.currentData()) or (unload and (connected or retry)))) or cancel_load)
         self.agent_choices.setEnabled(not busy and not pending)
         self.direct.setEnabled(not pending)
         for control in (self.hotkey, self.hold, self.global_stop, self.audio_options, self.voice_control, self.barge):
             control.setEnabled(not pending and not busy)
         self.hold.setEnabled(self.hotkey.isChecked() and not busy and not pending)
-        self.hint.setText(self.asr.currentText() if asr else "请在设置中选择识别引擎。")
-        label = self.tts.currentText() if self.tts.currentData() else "语音合成未启用"
+        label = self.tts.currentText() if speech else ""
         if self._tts_unloaded:
             label = f"语音合成{self._idle_label('tts')} · 加载后恢复播报"
-        elif self.mute.isChecked():
+        elif muted:
             label = "已静音"
         self.engine_label.setText(label)
         state = {"read": "正在朗读", "transcribe": "正在转录", "chat": "对话中", "load": "加载中",
@@ -1517,9 +1650,19 @@ class VoicePanel(QMainWindow):
                  "live": "实时对话", "connect": "渠道连接中", "deliver": "发送中", "reset": "新开对话"}.get(self.action)
         if pending:
             state = "录音中" if recording else "正在转录"
+        if not speech and state:
+            hint = self._state or state
+        elif not asr:
+            hint = "选择已有模型或下载一个本地模型，即可开始听写。"
+        elif not self.hotkey.isChecked():
+            hint = self.asr.currentText() + " · 可录音或导入 WAV 文件。"
+        else:
+            gesture = "按住右 Alt 说话，松开结束。" if self.hold.isChecked() else "按右 Alt 开始听写，再按一次结束。"
+            hint = self.asr.currentText() + " · " + gesture
+        self.hint.setText(hint)
         self.status.setText(self._speech or self._state or state or label)
-        self.pill.setText(state or ("已静音" if self.mute.isChecked() else "就绪"))
-        self.pill.setProperty("tone", "live" if state else ("warn" if self.mute.isChecked() else "ok"))
+        self.pill.setText(state or ("已静音" if muted else "就绪"))
+        self.pill.setProperty("tone", "live" if state else ("warn" if muted else "ok"))
         self.pill.style().polish(self.pill)
         if self.background:
             self.background.available = voice and not busy and not pending and not self._choosing_model and not self._pending_model
@@ -1547,6 +1690,7 @@ class VoicePanel(QMainWindow):
             worker.waitForFinished(1000)
             worker.deleteLater()
             self._notify("已停止")
+            self._resume_config()
         else:
             self.service.stop()
 

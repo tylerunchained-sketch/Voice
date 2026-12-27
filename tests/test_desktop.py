@@ -35,6 +35,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = QSettings(str(self.root / "ui.ini"), QSettings.Format.IniFormat)
         self.settings.setValue("asr", "qwen3_asr")
+        self.settings.setValue("tts", "windows")
         self.settings.setValue("direct", True)
         self.panel = VoicePanel(self.settings)
         self.addCleanup(self.panel.shutdown)
@@ -157,6 +158,120 @@ class DesktopIntegrationTests(unittest.TestCase):
             panel._event(dict(id=4, event="done", text="仍有会话使用中"))
             self.assertTrue(panel.read.isEnabled())
             self.assertEqual(panel._load_labels["tts"].text(), "仍有会话使用中")
+
+    def test_asr_picker_replaces_warm_channel_and_unload_preserves_hotkey_and_startup(self):
+        p = self.panel
+        p.service.bridge = 41
+        p.preload_asr.setChecked(True)
+        p._refresh()
+        _, load, unload = p._picker_widgets["asr"]
+        with patch.object(p.service, "request") as request, patch.object(p.service, "cancel_preload") as cancel:
+            p.asr.setCurrentIndex(p.asr.findData("omni_30b"))
+            p.asr.activated.emit(p.asr.currentIndex())
+            self.assertEqual(request.call_args.args, ("load",))
+            self.assertTrue(request.call_args.kwargs["manual_asr"])
+            self.assertEqual(request.call_args.kwargs["asr"]["name"], "omni_30b")
+            self.assertEqual(request.call_args.kwargs["channel_id"], 41)
+            self.assertFalse(p.connect_channel.isEnabled())
+            p._event(dict(id=10, event="done", asr_unloaded=False, text="引擎已就绪"))
+            p.asr.setCurrentIndex(p.asr.findData("qwen3_asr"))
+            p.asr.activated.emit(p.asr.currentIndex())
+            self.assertEqual(request.call_args.args, ("load",))
+            self.assertEqual(request.call_args.kwargs["asr"]["name"], "qwen3_asr")
+            p._event(dict(id=11, event="done", asr_unloaded=False, text="引擎已就绪"))
+            unload.click()
+            self.assertEqual(request.call_args.args, ("unload",))
+            self.assertTrue(request.call_args.kwargs["manual_asr"])
+            cancel.assert_not_called()
+            p._event(dict(id=12, event="done", text="已卸载", asr_unloaded=True))
+            p._prepared(dict(kind="asr", event="done"))
+            self.assertEqual(p._load_labels["asr"].text(), "已卸载")
+            self.assertTrue(p.hotkey.isChecked() and p.record.isEnabled() and p.preload_asr.isChecked())
+            self.assertFalse(p._tts_unloaded)
+            self.assertEqual(p.settings.value("asr"), "qwen3_asr")
+            with patch.object(p.service, "connect_channel") as connect:
+                p._request("connect")
+                self.assertTrue(connect.call_args.kwargs["asr_unloaded"])
+            load.click()
+            p._event(dict(id=13, event="done", text="引擎已就绪", asr_unloaded=False))
+            self.assertEqual(p._load_labels["asr"].text(), "已就绪")
+            self.assertFalse(p._asr_unloaded)
+
+    def test_unload_button_can_cancel_a_manual_model_start_and_then_confirm_release(self):
+        p = self.panel
+        p.service.bridge = 41
+        for kind in ("asr", "tts"):
+            with self.subTest(kind=kind), patch.object(p.service, "request") as request, \
+                    patch.object(p.service, "stop") as stop:
+                _, load, unload = p._picker_widgets[kind]
+                load.click()
+                self.assertTrue(unload.isEnabled())
+                unload.click()
+                self.assertFalse(unload.isEnabled())
+                stop.assert_called_once()
+                self.assertEqual(request.call_count, 1)
+                p._event(dict(id=2, event="stopped"))
+                self.assertEqual(request.call_args.args, ("unload",))
+                self.assertTrue(request.call_args.kwargs["manual_" + kind])
+                self.assertEqual(p._load_labels[kind].text(), "卸载中…")
+                p._event(dict(id=3, event="done", text="已卸载", **{kind + "_unloaded": True}))
+                self.assertEqual(p._load_labels[kind].text(), "已卸载")
+
+    def test_asr_close_failure_is_not_reported_as_released(self):
+        p = self.panel
+        p.service.bridge = 41
+        _, _, unload = p._picker_widgets["asr"]
+        with patch.object(p.service, "request"):
+            unload.click()
+            p._event(dict(id=2, event="error", text="卸载未确认", asr_unloaded=True, asr_unconfirmed=True))
+            self.assertEqual(p._load_labels["asr"].text(), "卸载未确认")
+            self.assertTrue(unload.isEnabled())
+            unload.click()
+            p._event(dict(id=3, event="done", text="已卸载", asr_unloaded=True))
+            self.assertEqual(p._load_labels["asr"].text(), "已卸载")
+            self.assertFalse(p._asr_unconfirmed)
+
+    def test_busy_channel_keeps_the_previous_asr_choice_for_next_dictation(self):
+        p = self.panel
+        p.service.bridge = 41
+        with patch.object(p.service, "request"):
+            p.asr.setCurrentIndex(p.asr.findData("omni_30b"))
+            p.asr.activated.emit(p.asr.currentIndex())
+            p._event(dict(id=2, event="error", text="频道正在收音或识别", asr_unloaded=False))
+            self.assertEqual(p.asr.currentData(), "qwen3_asr")
+            self.assertEqual(self.settings.value("asr"), "qwen3_asr")
+            self.assertIn("频道正在收音", p.notice.text())
+            self.assertIn("使用中", p._load_labels["asr"].text())
+            self.assertFalse(p._asr_unloaded)
+
+    def test_unconfirmed_asr_cleanup_survives_channel_updates_and_disabled_selection(self):
+        p = self.panel
+        p.service._asr_workers.add(Mock())
+        with patch.object(p.service, "request") as request:
+            p.asr.setCurrentIndex(p.asr.findData(""))
+            p.asr.activated.emit(p.asr.currentIndex())
+            self.assertTrue(request.call_args.kwargs["manual_asr"])
+            p._event(dict(id=2, event="error", text="卸载未确认", asr_unloaded=True, asr_unconfirmed=True))
+            _, load, unload = p._picker_widgets["asr"]
+            self.assertFalse(load.isEnabled())
+            self.assertTrue(unload.isEnabled())
+            with patch.object(p.channel_controls, "render"):
+                p._channel_event(dict(event="controls", listening=True, asr_engine="large"))
+            self.assertEqual(p._load_labels["asr"].text(), "卸载未确认")
+            unload.click()
+            self.assertEqual(request.call_count, 2)
+
+    def test_picking_a_new_voice_cancels_the_pending_channel_warmup(self):
+        p = self.panel
+        p.service.bridge = 42
+        p.service._preloads[3] = "tts"
+        with patch.object(p.service, "request") as request, patch.object(p.service, "cancel_preload") as cancel:
+            p.tts.setCurrentIndex(p.tts.findData("breeze"))
+            p.tts.activated.emit(p.tts.currentIndex())
+            self.assertEqual(request.call_args.args, ("unload",))
+            self.assertTrue(request.call_args.kwargs["manual_tts"])
+            self.assertEqual(request.call_args.kwargs["channel_id"], 42)
+            cancel.assert_not_called()
 
     def test_retrying_a_failed_unload_clears_warning_only_after_a_confirmed_release(self):
         panel = self.panel
@@ -809,7 +924,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(self.settings.value("asr"), "")
         self.wait_for(lambda: self.panel.action is None, 30)
         self.assertEqual(self.settings.value("asr"), "qwen3_asr")
-        self.assertEqual(self.panel.spec("asr")["options"]["model"], os.environ["VOICE_TEST_QWEN"])
+        self.assertEqual(Path(self.panel.spec("asr")["options"]["model"]), Path(os.environ["VOICE_TEST_QWEN"]))
         self.assertFalse(self.panel.quick_asr.isVisible())
 
 

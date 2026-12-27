@@ -115,7 +115,7 @@ def execute(settings, args):
     if action in ("plugins", "extension"):
         from .addons import execute_addon
         return execute_addon(settings, args, _parse)
-    if action in ("setup", "verify", "catalog", "detect"):
+    if action in ("guide", "setup", "verify", "catalog", "detect"):
         from .onboarding import run
         return run(settings, args, describe=describe, schemas=schemas, parse=_parse, assignment=_assignment)
     if action == "devices":

@@ -371,6 +371,13 @@ class CPUAudioFrontend:
             self._closed = False
             self._ticker = asyncio.create_task(self._tick_loop())
 
+    async def pause_if_idle(self) -> None:
+        """Fence new packets without discarding an utterance that just started."""
+        async with self._lock:
+            if self._candidate or self._controller.state in (VoiceState.LISTENING, VoiceState.FINALIZING_ASR):
+                raise RuntimeError("频道正在收音或识别，请等这句话结束后重试。")
+            self._closed = True
+
     async def close(self) -> None:
         self._closed = True
         if self._ticker is not None:

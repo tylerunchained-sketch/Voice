@@ -400,6 +400,27 @@ for heavy in ('torch', 'numpy', 'scipy'):
             custom = self.site / "custom.log"
             self.assertEqual(MingServerClient(log_path=custom).log_path, custom)
 
+    def test_early_reply_sends_status_before_bounded_discard_without_parsing(self):
+        from voice_ming_tiny.server import make_handler
+
+        handler = make_handler(Mock(), threading.Event())
+        for length, drained in (("2", 2), ("invalid", 0), ("-1", 0), ("9999999", 0)):
+            with self.subTest(length=length):
+                request = object.__new__(handler)
+                request.headers = {"Content-Length": length, "Origin": "https://example.invalid"}
+                request.rfile = BytesIO(b"{}")
+                request.connection = Mock()
+                request._read_json = Mock(side_effect=AssertionError("unexpected JSON decode"))
+                sent = []
+                request._send_json = lambda status, data: sent.append((status, request.rfile.tell()))
+                request.do_POST()
+                self.assertEqual(sent, [(403, 0)])
+                self.assertEqual(request.rfile.tell(), drained)
+                if drained:
+                    self.assertLessEqual(request.connection.settimeout.call_args.args[0], .25)
+                else:
+                    request.connection.settimeout.assert_not_called()
+
     def test_managed_child_uses_private_startup_and_exits_with_its_owner(self):
         import http.client
         import socket
@@ -489,6 +510,63 @@ raise SystemExit(server.main())
             connect.assert_not_called()
             self.assertIsNone(api._proc)
             self.assertIsNone(api._log_file)
+
+    def test_cancel_while_checking_port_does_not_launch_a_server(self):
+        from voice_ming_tiny.client import MingServerClient
+
+        api = MingServerClient(model_dir=str(self.site), upstream_dir=str(self.site),
+                               python_executable=sys.executable, log_path=self.site / "cancelled.log")
+        cancelled = threading.Event()
+        with patch("voice_ming_tiny.client.socket") as network, \
+                patch("voice_ming_tiny.client.subprocess.Popen") as launch:
+            probe = network.socket.return_value.__enter__.return_value
+            probe.connect_ex.side_effect = lambda _: cancelled.set() or 1
+            with self.assertRaisesRegex(RuntimeError, "已取消"):
+                api.start(cancelled=cancelled.is_set)
+            self.assertLess(probe.settimeout.call_args.args[0], 1)
+            launch.assert_not_called()
+            self.assertIsNone(api._job)
+            self.assertIsNone(api._log_file)
+
+    def test_busy_port_still_refuses_managed_start(self):
+        import socket
+        from voice_ming_tiny.client import MingServerClient
+
+        with socket.socket() as server, patch("voice_ming_tiny.client.subprocess.Popen") as launch:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            api = MingServerClient(model_dir=str(self.site), upstream_dir=str(self.site),
+                                   python_executable=sys.executable, port=server.getsockname()[1])
+            with self.assertRaisesRegex(RuntimeError, "端口.*已被占用"):
+                api.start()
+            launch.assert_not_called()
+
+    async def test_unload_wakes_pending_health_read_without_stopping_external_service(self):
+        from voice_ming_tiny import MingTiny
+        from voice_ming_tiny.client import MingServerClient
+
+        started, disconnected = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def slow(reader, writer):
+            requests.append(await reader.readline())
+            started.set()
+            await reader.read()
+            writer.close()
+            disconnected.set()
+
+        async with await asyncio.start_server(slow, "127.0.0.1", 0) as listener:
+            tts = MingTiny()
+            tts.client = MingServerClient(external=True, port=listener.sockets[0].getsockname()[1])
+            loading = asyncio.create_task(tts.start())
+            await asyncio.wait_for(started.wait(), 2)
+            loading.cancel()
+            done, _ = await asyncio.wait([loading], timeout=1.5)
+            self.assertTrue(done and loading.cancelled())
+            await asyncio.wait_for(disconnected.wait(), 1)
+            await tts.close()
+            self.assertEqual(requests, [b"GET /health HTTP/1.1\r\n"])
+            self.assertTrue(listener.is_serving())
 
     def test_startup_errors_never_echo_old_or_current_log_content(self):
         from voice_ming_tiny.client import MingServerClient

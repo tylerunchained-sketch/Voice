@@ -99,6 +99,10 @@ class DictationUI(QObject):
             return
         if action == "stop":
             return
+        if (self.panel.action == "unload" and self.panel._loading_kind == "asr"
+                or getattr(self.panel, "_unload_after_stop", None) == "asr"):
+            self.notice.emit("识别模型正在卸载，完成后再按右 Alt 即可听写。")
+            return
         spec = self.panel.spec("asr")
         if not spec["name"]:
             self.notice.emit("请先在设置里选择语音识别引擎")

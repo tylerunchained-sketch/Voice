@@ -1,6 +1,22 @@
 # 陪伴扩展
 
-想用系统语音、听写、朗读、T3 或普通 Discord 对话，可以直接用基础版。想让助手有自己的资料，能记住以前的谈话、跟你读书、独处或提醒你，再安装随包提供的官方扩展。它和 Voice 一起运行。初始目录是空的，使用者自己决定留下什么。
+想用听写、朗读、T3 或普通 Discord 对话，可以直接用基础版。想让助手有自己的资料，能记住以前的谈话、跟你读书、独处或提醒你，再单独下载陪伴扩展。未安装时，Voice 不显示陪伴设置。扩展不要求启用 TTS。
+
+## 安装一个文件
+
+从 Voice Framework 1.0.0 起，Windows 便携版的陪伴扩展单独打成一个 `Voice-Companion-….voiceaddon` 文件。它包含配套依赖和许可，下载后无需解压或另外运行安装程序。
+
+- **交给 Agent**。在 Voice 的「设置」里点「复制给 Agent」，粘贴后补一句「请帮我安装这份 Voice 配套的陪伴扩展，装好后先保持关闭」。有本地文件时附上路径。Agent 可从 `VoiceCtl.exe guide` 的 `companion` 或 `VoiceCtl.exe plugins list` 的 `standalone.companion` 读取配套文件名、版本、完整 SHA-256 和安装命令。
+- **自己安装**。从与主包相同的[版本发布页](https://github.com/tylerunchained-sketch/Voice/releases)下载对应文件。打开 Voice 目录里的 `Plugins.exe`，点「插件文件…」，选中 `.voiceaddon` 并确认来源。安装器会核对主包记录的完整摘要，只用本地文件。若提示不匹配，请核对所用 Voice 目录和下载的文件。
+- **用命令行**。在 Voice 目录打开 PowerShell，把示例路径换成实际位置。看见 `ok` 为 `true` 后，用后两条命令核对插件是否已注册，以及对应版本有哪些操作。
+
+~~~powershell
+.\VoiceCtl.exe plugins install "D:\Downloads\陪伴.voiceaddon" --offline
+.\VoiceCtl.exe plugins list
+.\VoiceCtl.exe extension companion help
+~~~
+
+如果 Voice 已打开，先结束录音、保存草稿，再从托盘完全退出并打开 Voice。「设置」里会出现「陪伴扩展」。初次安装默认关闭，已有用户升级时沿用原有设置。安装或移除只作用于当前便携目录。可用 `plugins remove voice-companion` 移除，或用 `plugins rollback` 恢复上一次插件配置，之后同样重开 Voice。已有资料不会被删除。
 
 ## 日常会话窗口
 
@@ -8,7 +24,7 @@
 
 ## 从空白资料开始
 
-1. 在「设置」的「陪伴扩展」里点「从本机安装」，完全退出 Voice 再打开。也可以从便携包目录运行 `.\VoiceCtl.exe plugins install companion`。安装完成时默认关闭。
+1. [安装扩展](#安装一个文件)后，确认「设置」里已经显示「陪伴扩展」。
 2. 在 Discord 配置里指定自己的服务器、用户和频道。想单独读书就在「其他文字频道」中加一行 `reading=频道ID`。在对话引擎里配置自己的 Agent。先查[Discord 接入](discord.md)和[对话引擎](agents.md)。
 3. 打开扩展「配置」。填写助手称呼、人格和背景。日常对话默认使用默认频道，读书使用名为 `reading` 的频道，也可手动指定。其他频道按技术讨论隔离。选择留存选项和时区，再启用扩展。
 4. 点「打开面板」查看工作区、记忆、书库、独处日记、待联系和提醒。打开面板不会登录账号。需要实际对话时，在 Voice 中连接渠道。连接期间可修改扩展选项。仅调整陪看间隔和静默观察时会立即生效，其他设置变更会撤销旧权限并重新加载扩展。切换用户、服务器或频道绑定需重新连接。
@@ -125,6 +141,6 @@ $state = .\VoiceCtl.exe extension companion status | ConvertFrom-Json
 
 ## 开发与兼容
 
-源码安装可运行 `.\.venv\Scripts\python.exe -m pip install -e .\extensions\companion`。需要指定站点阅读时在 `extensions/companion/browser` 运行 `npm.cmd ci --ignore-scripts`，安装 Edge 和 Node.js。便携包已包含锁定的插件、Python 依赖和 Node 读网页组件，Edge 由系统提供。
+源码安装可运行 `.\.venv\Scripts\python.exe -m pip install -e .\extensions\companion`。需要指定站点阅读时在 `extensions/companion/browser` 运行 `npm.cmd ci --ignore-scripts`，安装 Edge 和 Node.js。便携版的独立扩展文件已包含锁定的插件、Python 依赖和网页阅读组件，Node.js 由 Voice 主包提供，Edge 由系统提供。
 
 完整体验取决于 Agent 的视觉、动态工具和恢复会话能力。内置 Codex 接口使用 [app-server](https://developers.openai.com/codex/app-server/) 的会话和回合事件，按实际工具调用和用量记录上下文。可以分别为日常与读书、技术讨论指定工作目录和已有的 Codex 主目录。旧会话最后保存在另一个目录时，可以填写「日常和读书的原工作目录」。恢复时会核对旧会话编号和路径，工作目录切回当前选择。Voice 不复制登录信息。日常和读书可选 Codex 原生记忆。它和本机记忆独立，暂停本机记忆或撤回本机记录不会清理 Codex 的会话及摘要。不同后端和服务对工具、图片、搜索和历史保留的支持各异。连接真实账号前先核对本机配置和权限。

@@ -19,6 +19,7 @@ from .protocol import ContinuousResampler, MING_SAMPLE_RATE, VOICE_PLAY_RATE
 HOST = "127.0.0.1"
 DEFAULT_PORT = 28096
 STARTUP_TIMEOUT_SEC = 240.0
+STARTUP_PROBE_SEC = 0.25
 REQUEST_TIMEOUT_SEC = 180.0
 
 # Never forward free-form errors from the model environment or an external server.
@@ -98,6 +99,7 @@ class MingServerClient:
         self._instance = self._token = ""
         self._log_file = None
         self._ready = False
+        self._health_socket: socket.socket | None = None
         self._active_lock = threading.Lock()
         self._active_conn: http.client.HTTPConnection | None = None
         self._active_req_id: str | None = None
@@ -112,9 +114,27 @@ class MingServerClient:
         if not self.external and not self.is_running():
             raise RuntimeError("Ming 服务进程未运行，请重新加载语音合成引擎")
 
-    def _health(self, timeout: float = 3.0) -> dict | None:
-        conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
+    def abort_start(self) -> None:
+        # start() owns _lock. Wake its blocking read without waiting on that
+        # same lock or shutting down a separately managed server.
+        sock = self._health_socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _health(self, timeout: float = 3.0, *, cancelled=lambda: False) -> dict | None:
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=STARTUP_PROBE_SEC)
         try:
+            # Bound the connect attempt separately. While CUDA is warming up
+            # the server can take longer to schedule its HTTP response.
+            conn.connect()
+            conn.auto_open = False
+            self._health_socket = conn.sock
+            if cancelled():
+                return None
+            conn.sock.settimeout(timeout)
             conn.request("GET", "/health")
             resp = conn.getresponse()
             if resp.status >= 500:
@@ -127,6 +147,7 @@ class MingServerClient:
         except (OSError, http.client.HTTPException, ValueError):
             return None
         finally:
+            self._health_socket = None
             conn.close()
 
     def _post(self, conn: http.client.HTTPConnection, path: str, body: bytes) -> None:
@@ -162,7 +183,7 @@ class MingServerClient:
                 while time.monotonic() < deadline:
                     if cancelled():
                         raise RuntimeError("Ming 连接已取消")
-                    info = self._health(timeout=3.0)
+                    info = self._health(timeout=3.0, cancelled=cancelled)
                     if info and info.get("ready"):
                         self._ready = True
                         return
@@ -177,10 +198,16 @@ class MingServerClient:
             if not Path(self.upstream_dir).is_dir():
                 raise FileNotFoundError("找不到 Ming-3.0-tts 源码目录，请检查设置")
 
-            # Ensure port is free before launching a managed server.
+            # A refused loopback connection on Windows can otherwise take
+            # longer than the desktop's cancellation grace period.
+            if cancelled():
+                raise RuntimeError("Ming 启动已取消")
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(STARTUP_PROBE_SEC)
                 if probe.connect_ex((HOST, self.port)) == 0:
                     raise RuntimeError(f"端口 {self.port} 已被占用，请更换端口或勾选「连接已有本机服务」")
+            if cancelled():
+                raise RuntimeError("Ming 启动已取消")
 
             server_script = Path(__file__).resolve().with_name("server.py")
             cmd = [
@@ -244,14 +271,17 @@ class MingServerClient:
                     self.stop()
                     raise RuntimeError(f"Ming 服务进程提前退出（退出码 {code}），请检查独立 Python 环境和模型设置")
                 try:
-                    info = self._health(timeout=2.0)
+                    info = self._health(timeout=2.0, cancelled=cancelled)
                 except RuntimeError:
                     self.stop()
                     raise
+                if cancelled():
+                    self.stop()
+                    raise RuntimeError("Ming 启动已取消")
                 if info and info.get("ready"):
                     self._ready = True
                     return
-                time.sleep(0.35)
+                time.sleep(0.2)
 
             self.stop()
             raise TimeoutError(f"等待 Ming 服务就绪超时（{int(STARTUP_TIMEOUT_SEC)}s），请检查模型加载和显存余量")

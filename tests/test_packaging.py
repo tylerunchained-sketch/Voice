@@ -1,5 +1,6 @@
 """No network, installed plugins, desktop integration or user configuration required."""
 from contextlib import chdir, nullcontext
+import json
 from pathlib import Path
 import os
 import subprocess
@@ -8,23 +9,72 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
+from zipfile import ZipFile, ZipInfo
 
 from tools import package, package_lock
 from tools import package_plugins as manager
 from voice import addons
 
 
-def distribution(site, name, version, entry=None):
+def distribution(site, name, version, entry=None, group="agent"):
     metadata = site / f"{name.replace('-', '_')}-{version}.dist-info"
     metadata.mkdir(parents=True)
     (metadata / "METADATA").write_text(
         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
     if entry:
         (metadata / "entry_points.txt").write_text(
-            f"[voice.v1.agent]\n{entry} = do_not_import:factory\n", encoding="utf-8")
+            f"[voice.v1.{group}]\n{entry} = do_not_import:factory\n", encoding="utf-8")
+
+
+def companion_file(root, extra=None):
+    source = root / "另存为 陪伴.voiceaddon"
+    with ZipFile(source, "w") as archive:
+        for name in ("wheels/voice_companion-0.3.0-py3-none-any.whl", "browser/package.json",
+                     "browser/node_modules/playwright-core/package.json", "licenses/playwright-LICENSE",
+                     "THIRD_PARTY.json", "LICENSE"):
+            archive.writestr("Voice-Companion/" + name, name)
+        if extra:
+            member = ZipInfo()
+            member.filename = extra  # Bypass Windows writer normalization for the malformed fixture.
+            archive.writestr(member, "invalid")
+    catalog = root / "addons/catalog.json"
+    catalog.parent.mkdir(exist_ok=True)
+    catalog.write_text(json.dumps({"companion": {"version": "0.3.0", "sha256": package.sha(source)}}),
+                       encoding="utf-8")
+    return source
 
 
 class PackagingTests(unittest.TestCase):
+    def test_standalone_asset_name_and_digest_match_the_offline_catalog(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = companion_file(root)
+        registry = manager.Registry(root)
+        with patch.object(addons, "_portable", return_value=(registry, {})), \
+                patch.object(registry, "show", return_value=[]):
+            info = addons.plugin_status()
+        self.assertEqual(info["bundled"], [])
+        entry = info["standalone"]["companion"]
+        self.assertEqual(entry["sha256"], package.sha(source))
+        self.assertEqual(entry["install"], f'plugins install "{entry["filename"]}" --offline')
+        archive = source.rename(root / "Voice-Companion-0.3.0-windows-x64.voiceaddon")
+        with patch("builtins.print"):
+            package.publish_local(archive, root)
+        output = root / entry["filename"]
+        self.assertEqual(package.sha(output), entry["sha256"])
+        self.assertEqual(output.with_suffix(".voiceaddon.sha256").read_text(encoding="ascii"),
+                         f'{entry["sha256"]}  {output.name}\n')
+
+    def test_standalone_archive_rejects_unsafe_names_even_if_catalog_matches(self):
+        for name in ("../outside", "Voice-Companion/../outside", "Voice-Companion/C:/x",
+                     "Voice-Companion/browser\\outside", "Voice-Companion/browser/NUL.txt",
+                     "Voice-Companion/browser/file:stream", "Voice-Companion//empty"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source = companion_file(root, name)
+                with self.assertRaisesRegex(ValueError, "路径"):
+                    manager.unpack_companion(source, root / "staged", manager.Registry(root).standalone()["companion"])
+                self.assertFalse((root / "outside").exists())
+
     def test_release_manifest_covers_every_production_module_and_bridge(self):
         source = package.PROJECT / "voice"
         self.assertSetEqual(set(package_lock.APPLICATION), {p.stem for p in source.glob("*.py")})
@@ -184,6 +234,65 @@ class PortablePluginTests(unittest.TestCase):
             distribution(site, "sample-dep", dependency)
         with patch.object(self.registry, "_stage", return_value=nullcontext((key, manager.describe(site)))):
             self.registry.change("install", name)
+
+    def test_addon_is_always_offline_and_reader_files_follow_removal_and_rollback(self):
+        root = self.registry.runtime.parent
+        source = companion_file(root)
+
+        def run(command, **kwargs):
+            self.assertTrue({"--offline", "--no-index", "--no-build"}.issubset(command))
+            self.assertEqual(Path(command[-1]).name, "voice_companion-0.3.0-py3-none-any.whl")
+            self.assertEqual(Path(command[-1]).parent, command[command.index("--find-links") + 1])
+            site = Path(command[command.index("--target") + 1])
+            distribution(site, "voice-companion", "0.3.0", "companion", "extension")
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        with patch.object(subprocess, "run", side_effect=run):
+            self.registry.change("install", str(source))
+        key, = self.registry.read()[0]
+        installed = self.registry.directory / key
+        self.assertTrue((installed / "browser/node_modules/playwright-core/package.json").is_file())
+        self.assertTrue((installed / "licenses/playwright-LICENSE").is_file())
+        self.assertTrue((installed / "THIRD_PARTY.json").is_file())
+        self.assertFalse((root / "addons/companion").exists())
+        self.registry.change("remove", "voice-companion")
+        self.assertFalse(self.registry.show())
+        self.registry.change("rollback")
+        self.assertEqual(self.registry.read()[0], [key])
+        self.assertTrue((installed / "browser/package.json").is_file())
+
+    def test_unverified_addon_never_reaches_installer_or_changes_existing_plugins(self):
+        self.install("a")
+        before = self.registry.path.read_bytes()
+        root = self.registry.runtime.parent
+        source = companion_file(root)
+        with patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "离线"):
+                self.registry.change("install", str(source), index=True)
+            source.write_bytes(b"incomplete download")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                self.registry.change("install", str(source))
+            (root / "addons/catalog.json").unlink()
+            with self.assertRaisesRegex(ValueError, "清单"):
+                self.registry.change("install", str(source))
+            with self.assertRaisesRegex(ValueError, "找不到"):
+                self.registry.change("install", "file-that-does-not-exist.voiceaddon")
+            run.assert_not_called()
+        self.assertEqual(self.registry.path.read_bytes(), before)
+
+    def test_wrong_entry_in_a_staged_addon_cannot_replace_the_active_plugin(self):
+        self.install("a")
+        before = self.registry.path.read_bytes()
+        source = companion_file(self.registry.runtime.parent)
+
+        def run(command, **kwargs):
+            site = Path(command[command.index("--target") + 1])
+            distribution(site, "voice-companion", "0.3.0", "different", "extension")
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        with patch.object(subprocess, "run", side_effect=run), self.assertRaisesRegex(ValueError, "入口"):
+            self.registry.change("install", str(source), offline=True)
+        self.assertEqual(self.registry.path.read_bytes(), before)
 
     def test_upgrades_removal_rollback_and_preserving_files(self):
         self.install("a", name="demo-plugin")

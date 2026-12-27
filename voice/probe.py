@@ -77,7 +77,14 @@ async def run(request, *, shared=None):
             from .capture import transcribe_file
 
             wav = request.get("wav")
-            audio = await asyncio.to_thread(Path(wav).read_bytes) if wav else await asyncio.to_thread(_sample_audio, language)
+            if wav:
+                audio = await asyncio.to_thread(Path(wav).read_bytes)
+            else:
+                try:
+                    audio = await asyncio.to_thread(_sample_audio, language)
+                except Exception as error:
+                    raise ValueError("Windows 系统语音无法生成测试样音。请用 --wav 指定同语言的测试 WAV，"
+                                     "无需启用或安装 TTS 模型。") from error
             text = (await transcribe_file(bank, engine, audio, lambda _: None)).strip()
             if not text:
                 raise ValueError("识别结果为空，请检查模型语言，或用 --wav 指定同语言的测试音频。")

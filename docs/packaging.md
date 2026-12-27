@@ -3,11 +3,11 @@
 ## 第一次使用
 
 1. 下载 Voice-…-windows-x64-….zip，完整解压到可写目录。Windows 11 x64 已包含启动器使用的 .NET Framework。
-2. 双击 Voice.exe。系统语音使用已安装的 Windows 音色。无需另外安装 Python、Node.js 或 CapsWriter，不需要账号、模型下载或后台服务。
+2. 双击 Voice.exe。只做听写可直接配置识别引擎。首次使用默认隐藏朗读和语音回复，需要时从「设置」的「添加功能…」选择 Windows 系统语音或其他合成引擎。使用系统音色无需另外安装 Python、Node.js 或 CapsWriter，不需要账号、模型下载或后台服务。
 3. 第三方引擎需要的模型、设备选择和账号由使用者自行配置。Discord 桥使用包内的 Node.js 和依赖。新配置默认不连接，升级会沿用已有的「启动时自动连接 Discord」选择。
 4. 更新 Voice 时将新版解压到新目录，保留旧版直至验证完成。面板设置沿用 Windows 用户目录中的 Voice 设置。插件按便携包目录独立安装，应在新版中重新安装匹配的版本。
 
-便携包中的 `VoiceCtl.exe` 供用户和 Agent 操作同一份设置。根目录有 `AGENTS.md` 快速指引。可选的[陪伴扩展](companion.md)及依赖放在 `addons/companion`，从面板或 `VoiceCtl.exe plugins install companion` 离线安装。插件注册前，启动和基础语音均不加载扩展。
+便携包中的 `VoiceCtl.exe` 供用户和 Agent 操作同一份设置。根目录有 `AGENTS.md` 快速指引。`VoiceCtl.exe guide` 可查询适用的模型和插件。Windows 主包不含[陪伴扩展](companion.md)及其依赖，只在 `addons/catalog.json` 记录匹配版本和 SHA-256。想要陪伴功能时单独下载对应的 `.voiceaddon` 文件即可。
 
 可选的 [Ming 合成插件](engines.md#可选的-ming-30-tts-tiny)位于 `addons/ming-tiny`。运行 `VoiceCtl.exe plugins install ming-tiny` 即可离线安装，也可在 Plugins.exe 中选择该目录的 wheel。插件使用独立的推理环境，便携包没有模型、参考声音或 CUDA 运行库。安装不会自动选用该引擎。
 
@@ -30,9 +30,11 @@ Voice.exe 启动时如果没有找到可选 DLL，会在自己的子进程中使
 
 ## 安装和恢复插件
 
-双击同目录的 Plugins.exe。可以选择含 pyproject.toml 的本地文件夹、已有的 .whl 文件，或从 PyPI 按包名安装。安装同名发行包会更新插件，也可以指定 `包名==版本`。点「PyPI…」会按包名查找，即使解压目录中有同名文件夹。命令行使用 `install 包名 --index` 指定这一行为。插件需要兼容包内 CPython 3.15 x64 和随附依赖，并按 [插件约定](plugins.md) 注册入口。
+双击同目录的 Plugins.exe。可以选择含 pyproject.toml 的本地文件夹、已有的 .voiceaddon 或 .whl 文件，或从 PyPI 按包名安装。安装同名发行包会更新插件，也可以指定 `包名==版本`。点「PyPI…」会按包名查找，即使解压目录中有同名文件夹。命令行使用 `install 包名 --index` 指定这一行为。插件需要兼容包内 CPython 3.15 x64 和随附依赖，并按 [插件约定](plugins.md) 注册入口。
 
-第一次试用可以勾选“离线安装”，点击“Wheel 文件…”，选择 examples/voice_demo 下的 .whl。重启后选择 demo-count 和 demo-loopback，即可在本机体验文字收发。示例语音引擎还需要另行准备模型。
+安装陪伴扩展时点「插件文件…」，选择下载的 `.voiceaddon`。也可以让 Agent 运行 `.\VoiceCtl.exe plugins list`，根据 `standalone.companion` 核对文件名和摘要，再执行 `.\VoiceCtl.exe plugins install "文件路径.voiceaddon" --offline`。此格式只接受主包清单内的完整文件，始终离线安装。安装器在临时目录准备所有依赖和网页阅读组件，成功后一起切换。首次安装默认关闭，重开 Voice 后在「设置」中配置。
+
+试用示例插件可以勾选「离线安装」，点击「插件文件…」，选择 examples/voice_demo 下的 .whl。重启后选择 demo-count 和 demo-loopback，即可在本机体验文字收发。示例语音引擎还需要另行准备模型。
 
 - 普通安装按需获取依赖。完全离线时，选择“离线安装”，使用现成的 wheel。把需要的额外依赖 wheel 放在同一文件夹。随附的 NumPy、sherpa-onnx 等包已可复用。源码包在构建时可能需要联网或额外编译工具。使用本地源码文件夹时，插件自己的构建工具可能在源码旁写入构建产物。希望保持该目录不变时可使用已经构建好的 wheel。
 - 选择已安装的插件并点“卸载”即可停用整个发行包。安装、更新或卸载后，完全退出 Voice（包括托盘），再重新打开。
@@ -42,10 +44,10 @@ Voice.exe 启动时如果没有找到可选 DLL，会在自己的子进程中使
 在已解压的 Voice 目录也可以使用 PowerShell。命令中的包名和路径仅为示例。
 
 ~~~powershell
-.\runtime\python.exe -B -m package_plugins list
-.\runtime\python.exe -B -m package_plugins install .\examples\voice_demo\voice_demo_plugins-0.1.0-py3-none-any.whl --offline
-.\runtime\python.exe -B -m package_plugins remove voice-demo-plugins
-.\runtime\python.exe -B -m package_plugins rollback
+.\VoiceCtl.exe plugins list
+.\VoiceCtl.exe plugins install .\examples\voice_demo\voice_demo_plugins-0.1.0-py3-none-any.whl --offline
+.\VoiceCtl.exe plugins remove voice-demo-plugins
+.\VoiceCtl.exe plugins rollback
 ~~~
 
 ## 从干净源码构建
@@ -62,9 +64,9 @@ python -B -X utf8 tools/package.py
 
 每次构建都会核对文件名、构建机路径和逐文件 SHA-256。程序重新解压到另一个带中文和空格的目录，离屏运行两个启动器的 --check，使用临时设置构造面板，启动独立语音进程、加载系统引擎并在内存合成语音，检查 Node 模块导入，并离线验证示例插件安装、更新、卸载和恢复。还会检查 `VoiceCtl.exe` 的参数转义、跨进程读写、撤销、空白扩展初始化、设置发现和插件回退。自检不会启用桌面集成、注册全局快捷键、开麦、外放、连接 Discord 或发送消息。实际硬件、热键和账号体验仍需另行验收。
 
-自检还会核对两个可选包内的模块与对应源码，验证原生 ASR 和 TTS 指引、Ming 选项发现与版本去重、两个插件同时安装、移除和回退。推理依赖未安装时仍须能完成这些检查。
+自检还会核对两个可选包内的模块与对应源码，验证原生 ASR 和 TTS 指引、Ming 选项发现与版本去重、两个插件同时安装、移除和回退。对于陪伴扩展，先检查主包没有插件和专用依赖，再从含中文和空格的路径离线安装独立文件，验证网页阅读组件可载入，并确认损坏的更新文件不会改变原来配置。推理依赖未安装时仍须能完成这些检查。
 
-dist 目录生成 Windows 便携 zip、Voice-Qt-sources-….zip 和各自的 .sha256 校验文件。文件名带 SHA-256 前缀。可用 Get-FileHash -Algorithm SHA256 检查 zip，解压后的 SHA256SUMS 列出应用文件。Windows 自带编译器会生成新的程序集标识，构建过程可复跑，两次 zip 的哈希可能不同。
+dist 目录生成 Windows 便携 zip、独立的 `Voice-Companion-…-windows-x64-….voiceaddon`、`Voice-Qt-sources-….zip` 和各自的 .sha256 校验文件。文件名带 SHA-256 前缀。可用 `Get-FileHash -Algorithm SHA256` 检查。便携包和独立扩展各有 SHA256SUMS、THIRD_PARTY.json 和许可文件。发布时将它们作为独立附件放在同一版本下。Windows 自带编译器会生成新的程序集标识，构建过程可复跑，两次主包 zip 的哈希可能不同。
 
 ## 来源与许可
 

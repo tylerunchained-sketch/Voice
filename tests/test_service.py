@@ -27,6 +27,7 @@ def simulate(home):
     # The two workers can close simultaneously. Windows text append is not
     # atomic across handles, so each process writes its own evidence.
     voices = home / f"voices-{os.getpid()}"
+    decoders = home / f"decoders-{os.getpid()}"
 
     def wait():
         deadline = time.monotonic() + 20
@@ -62,6 +63,11 @@ def simulate(home):
 
     class Engine:
         def start(self):
+            if self.kind == "asr":
+                if self.name == "failed-open":
+                    raise RuntimeError("open failed")
+                with decoders.open("a") as log:
+                    print("open", self.name, os.getpid(), file=log)
             if self.kind == "tts":
                 with voices.open("a") as log:
                     print("open", self.name, os.getpid(), file=log)
@@ -70,6 +76,11 @@ def simulate(home):
                 wait()
 
         def close(self):
+            if self.kind == "asr":
+                with decoders.open("a") as log:
+                    print("close", self.name, os.getpid(), file=log)
+                if self.name == "bad-close":
+                    raise RuntimeError("close failed")
             if self.kind == "tts":
                 with voices.open("a") as log:
                     print("close", self.name, os.getpid(), file=log)
@@ -131,7 +142,7 @@ class WorkerIsolationTests(unittest.TestCase):
                 events = []
                 worker.result.connect(events.append)
                 key = worker.request("load", kind="tts", manual_tts=True, channel_id=42, tts={"name": "sample"})
-                other, = worker._tts_switch.pending
+                other, = worker._model_switch.pending
                 first.write.assert_not_called()
                 if outcome == "stopped":
                     worker.stop()
@@ -166,7 +177,7 @@ class WorkerIsolationTests(unittest.TestCase):
         events = []
         worker.result.connect(events.append)
         key = worker.request("unload", kind="tts", manual_tts=True, channel_id=42)
-        other, = worker._tts_switch.pending
+        other, = worker._model_switch.pending
         worker.stop()
         worker._terminal(key, dict(id=key, event="done", tts_unloaded=True))
         worker._terminal(key, dict(id=key, event="stopped"))
@@ -174,6 +185,58 @@ class WorkerIsolationTests(unittest.TestCase):
         worker._terminal(other, dict(id=other, event="done", tts_released=True))
         self.assertEqual(events, [dict(id=key, event="done", tts_unloaded=True)])
         self.assertEqual(worker._owners, {42: first})
+
+    def test_primary_asr_refusal_still_collects_the_other_workers_release(self):
+        worker = Service()
+        channel, other = Mock(), Mock()
+        worker.bridge = 42
+        worker._owners[42] = channel
+        worker.process = other
+        worker._asr_workers.update((channel, other))
+        events = []
+        worker.result.connect(events.append)
+        key = worker.request("unload", kind="asr", manual_asr=True, channel_id=42)
+        cleanup, = worker._model_switch.pending
+        worker._terminal(key, dict(id=key, event="error", text="频道正在收音", asr_unloaded=False))
+        self.assertFalse(events)
+        self.assertEqual(worker.active, key)
+        worker._terminal(cleanup, dict(id=cleanup, event="done", asr_released=True))
+        self.assertEqual(events, [dict(id=key, event="error", text="频道正在收音", asr_unloaded=False)])
+        self.assertEqual(worker._asr_workers, {channel})
+        self.assertEqual(worker._owners, {42: channel})
+
+    def test_secondary_load_cleanup_failure_does_not_commit_the_asr_selection(self):
+        worker = Service()
+        channel, other = Mock(), Mock()
+        worker.bridge = 42
+        worker._owners[42] = channel
+        worker.process = other
+        worker._asr_workers.add(other)
+        events = []
+        worker.result.connect(events.append)
+        worker.request("load", kind="asr", manual_asr=True, channel_id=42, asr=dict(name="small"))
+        cleanup, = worker._model_switch.pending
+        worker._terminal(cleanup, dict(id=cleanup, event="error", text="release failed"))
+        channel.write.assert_not_called()
+        self.assertTrue(events[0]["asr_unchanged"])
+        self.assertNotIn("asr_unloaded", events[0])
+
+    def test_cancel_start_to_unload_gives_channel_time_to_join_blocking_sdk(self):
+        worker = Service()
+        child = worker.process = Mock()
+        worker.bridge = 42
+        worker._owners[42] = child
+        key = worker.request("load", kind="asr", manual_asr=True, channel_id=42, asr=dict(name="slow"))
+        with patch("voice.service.QTimer.singleShot") as timer:
+            worker.stop(unloading_next=True)
+            timer.call_args.args[-1]()
+            self.assertIs(worker.process, child)
+            self.assertEqual(worker.active, key)
+            self.assertEqual(timer.call_count, 2)
+            worker._terminal(key, dict(id=key, event="stopped"))
+            timer.call_args.args[-1]()
+            self.assertIs(worker.process, child)
+            self.assertIsNone(worker.active)
 
     def test_esc_during_slow_tts_release_does_not_detach_live_channel(self):
         worker = Service()
@@ -310,6 +373,22 @@ class WorkerIsolationTests(unittest.TestCase):
         self.wait(lambda: self.seen(key, "ready_channel"))
         return key
 
+    def test_asr_only_channel_never_reports_empty_speech_spec_as_warming(self):
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
+                                    tts={"name": "", "options": {}}, asr={"name": "original"})
+        key = self.worker.bridge
+        self.assertFalse(self.worker.warming_tts or self.worker.has_tts)
+        self.wait(lambda: self.seen(key, "ready_channel"))
+        self.assertFalse(self.worker.warming_tts or self.worker.has_tts)
+        self.assertFalse(self.voice_log())
+        load = self.switch(key, "added")
+        self.wait(lambda: self.seen(load, "done"))
+        self.assertTrue(self.worker.has_tts)
+        unload = self.switch(key)
+        self.wait(lambda: self.seen(unload, "done"))
+        self.assertFalse(self.worker.has_tts)
+        self.check_channel(key)
+
     def switch(self, channel, voice=None):
         params = dict(tts={"name": voice}) if voice else {}
         return self.worker.request("load" if voice else "unload", kind="tts", manual_tts=True,
@@ -317,6 +396,79 @@ class WorkerIsolationTests(unittest.TestCase):
 
     def voice_log(self):
         return [line for log in self.root.glob("voices-*") for line in log.read_text().splitlines()]
+
+    def decoder_log(self):
+        return [line for log in self.root.glob("decoders-*") for line in log.read_text().splitlines()]
+
+    def switch_asr(self, name=None):
+        params = dict(asr={"name": name}) if name else {}
+        key = self.worker.request("load" if name else "unload", kind="asr", manual_asr=True,
+                                  channel_id=self.worker.bridge, **params)
+        self.wait(lambda: self.worker.active is None)
+        return next(e for e in self.events if e["id"] == key and e["event"] in ("error", "done"))
+
+    def test_manual_asr_switch_releases_detached_copy_and_reuses_channel_decoder_for_dictation(self):
+        self.worker.preload("asr", {"name": "large"})
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
+                                    tts={}, asr={"name": "large"})
+        channel = self.worker.bridge
+        self.wait(lambda: self.seen(channel, "ready_channel") and not self.worker._preloads)
+        self.assertEqual(len(self.decoder_log()), 1)
+        first = self.worker.process
+        self.worker._detach(first)
+        other = self.worker.request("load", kind="asr", asr={"name": "extra"})
+        self.wait(lambda: self.seen(other, "done"))
+        self.assertIsNot(first, self.worker.process)
+        self.assertEqual(self.switch_asr("small")["event"], "done")
+        self.assertIn("close extra", " ".join(self.decoder_log()))
+        self.assertIn("close large", " ".join(self.decoder_log()))
+        self.worker.dictate("next", asr={"name": "small"})
+        self.assertIs(self.worker._owners["next"], first)
+        self.worker.end_dictation("next")
+        self.wait(lambda: self.seen("next", "done"))
+        self.assertTrue(self.switch_asr()["asr_unloaded"])
+        self.assertFalse(self.worker._asr_workers)
+        self.assertEqual([s.split()[0] for s in self.decoder_log() if "small" in s], ["open", "close"])
+        self.check_channel(channel)
+
+    def test_auto_attached_decoder_is_reused_after_detach_without_a_manual_load(self):
+        spec = dict(name="large", options=dict(private="model-setting"))
+        self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
+                                    tts={}, asr=spec)
+        channel = self.worker.bridge
+        self.wait(lambda: self.seen(channel, "ready_channel"))
+        owner = self.worker.process
+        self.worker._detach(owner)
+        self.worker.dictate("after", asr=spec)
+        self.assertIs(self.worker._owners["after"], owner)
+        self.worker.end_dictation("after")
+        self.wait(lambda: self.seen("after", "done"))
+        self.assertEqual(len(self.decoder_log()), 1)
+        self.assertNotIn("model-setting", repr(self.events))
+        self.assertNotIn("_desktop_asr", repr(self.events))
+        self.assertTrue(self.switch_asr()["asr_unloaded"])
+        self.check_channel(channel)
+
+    def test_failed_asr_open_does_not_make_the_picker_start_a_cold_model(self):
+        self.worker.preload("asr", {"name": "failed-open"})
+        self.wait(lambda: not self.worker._preloads)
+        self.assertFalse(self.worker.has_asr)
+        self.assertEqual(self.switch_asr("failed-open")["event"], "error")
+        self.assertFalse(self.worker.has_asr)
+        self.assertEqual(self.switch_asr("small")["event"], "done")
+        self.assertTrue(self.worker.has_asr)
+
+    def test_asr_cleanup_failure_on_other_worker_never_acknowledges_release(self):
+        channel = self.voice_channel()
+        self.worker._detach(self.worker.process)
+        job = self.worker.request("load", kind="asr", asr={"name": "bad-close"})
+        self.wait(lambda: self.seen(job, "done"))
+        failed = self.switch_asr()
+        self.assertEqual(failed["event"], "error")
+        self.assertTrue(failed["asr_unconfirmed"])
+        self.assertEqual(self.switch_asr("small")["event"], "done")
+        self.assertEqual(channel, self.worker.bridge)
+        self.assertFalse(any(s.startswith("close original ") for s in self.voice_log()))
 
     def test_read_after_asr_detach_reuses_voice_loaded_before_connect(self):
         spec = dict(name="exclusive", options=dict(path="private-model", reference="private-script"))
@@ -379,9 +531,9 @@ class WorkerIsolationTests(unittest.TestCase):
         self.worker.result.connect(lambda e: at_done.append(first in self.worker._buffers)
                                    if e["event"] == "done" else None)
         job = self.switch(None)
-        self.wait(lambda: self.worker._tts_switch is None or self.worker._tts_switch.result is not None)
+        self.wait(lambda: self.worker._model_switch is None or self.worker._model_switch.result is not None)
         self.assertFalse(self.seen(job, "done"))
-        self.assertIn(first, self.worker._tts_switch.exiting)
+        self.assertIn(first, self.worker._model_switch.exiting)
         expire()
         self.wait(lambda: self.seen(job, "done"), 5)
         self.assertEqual(at_done, [False])
@@ -432,7 +584,7 @@ class WorkerIsolationTests(unittest.TestCase):
         self.wait(lambda: self.seen(restart, "done"))
         self.assertIs(self.worker._owners[channel], primary)
         self.assertFalse(self.seen(restart, "error"))
-        self.assertIsNone(self.worker._tts_switch)
+        self.assertIsNone(self.worker._model_switch)
 
     def verify_voice_recovery(self, channel, first):
         key = self.switch(channel)

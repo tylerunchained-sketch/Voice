@@ -137,6 +137,7 @@ def load(config):
             self.assertIsInstance(decoder, QwenRecognizer)
             child = decoder.engine.child
             self.assertIsNotNone(child)
+            self.assertTrue(decoder.is_running())
             self.assertIs(decoder.model, child)
             self.assertTrue(decoder.gguf)
             self.assertEqual(decoder.options["backend"], "gguf")
@@ -150,7 +151,9 @@ def load(config):
             with self.assertRaises(asyncio.CancelledError):
                 await delayed
             self.assertIsNotNone(child.returncode)
+            self.assertFalse(decoder.is_running())
             self.assertEqual(await self.host.decode(decoder, bytes(8000)), [("", "接收4000")])
+            self.assertTrue(decoder.is_running())
             replacement = decoder.engine.child
             self.assertNotEqual(child.pid, replacement.pid)
             with patch.object(decoder.engine, "_timeout", return_value=0.05):

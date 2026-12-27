@@ -53,6 +53,8 @@ class Conversation:
         self.muted = request.get("muted", False)
         self.tts_unloaded = request.get("tts_unloaded", False)
         self.tts_unconfirmed = request.get("tts_unconfirmed", False)
+        self.asr_unloaded = request.get("asr_unloaded", False)
+        self._attaching = {}
         self._tts_change = asyncio.Lock()
         self._closing = False
         self.tts = self.asr = None
@@ -129,8 +131,9 @@ class Conversation:
         async with self._tts_change:
             if not self.muted:
                 await self._attach_tts()
-        if self.needs_voice:
-            self.asr = await self.bank.get("asr", self.request["asr"])
+        async with self._changes:
+            if self.needs_voice and not self.asr_unloaded:
+                self.asr = await self._attach_model("asr", self.request["asr"])
         self._asr_aliases = await asyncio.to_thread(self._load_asr_aliases)
         aliases = tuple(s.strip() for s in re.split("[,，、]", self.audio.get("aliases", "")) if s.strip())
         self.controller = SessionController(
@@ -149,8 +152,9 @@ class Conversation:
         self.output.controller = self.controller
         if self.extensions:
             await self.extensions.open(self.request["extensions"])
-        if self.needs_voice:
-            await self._start_frontend()
+        async with self._changes:
+            if self.needs_voice and self.asr is not None and not self.frontend:
+                await self._start_frontend()
         if self.request["action"] == "live":
             self._controllable = True
             self._announce()
@@ -240,7 +244,7 @@ class Conversation:
                   models=list(dict.fromkeys(m.strip() for m in models if m.strip())),
                   model=options.get("model", "") if configurable else "",
                   effort=options.get("effort", "") if configurable else "",
-                  asr_engine=self.request.get("asr", {}).get("name", ""),
+                  asr_engine="" if self.asr_unloaded else self.request.get("asr", {}).get("name", ""),
                   asr_choices=list(self.request.get("asr_choices", {})),
                   voice=bool(not self.external or getattr(self.channel, "voice_enabled", False)),
                   listening=bool(self.frontend), tts=bool(self.tts and not self.muted),
@@ -436,7 +440,7 @@ class Conversation:
             if field in patch and (field != "provider" or switching):
                 options[field] = patch[field]
 
-        old_asr = self.request.get("asr")
+        old_asr = None if self.asr_unloaded else self.request.get("asr")
         if "asr_engine" in patch:
             selection = self.request.get("asr_choices", {}).get(patch["asr_engine"])
             if not selection:
@@ -455,9 +459,6 @@ class Conversation:
                     self.extensions.reset(key)
                 self.drivers[key] = Driver(engine)
                 self.agent_specs[key] = changed["agent"] = new
-            if ("asr" in changed and self.external and not self.frontend
-                    and getattr(self.channel, "voice_enabled", False)):
-                await self._start_frontend()
         except BaseException:
             if "asr" in changed:
                 if old_asr and old_asr.get("name"):
@@ -483,6 +484,7 @@ class Conversation:
             changed["audio"] = self.audio
         if "asr" in changed:
             self.request["asr"] = changed["asr"]
+            self.asr_unloaded = False
         if "profile_id" in patch and key != self.controller.selected_profile:
             await self.controller.select_profile(key)
         if changed and not self.external:
@@ -493,12 +495,34 @@ class Conversation:
         return VoiceControlResult("已新开对话。" if patch.get("new_session") else "已切换。", key,
                                   reset_context=switching or bool(patch.get("new_session")))
 
+    def cancel_attachment(self, kind):
+        # The channel may already own the startup lock or be next in line
+        # behind the desktop preload. Cancel only that acquisition, never run().
+        task = self._attaching.pop(kind, None)
+        if task and not task.done() and not task.cancelling():
+            task.cancel()
+
+    async def _attach_model(self, kind, spec):
+        if not self.external:
+            return await self.bank.get(kind, spec)
+        task = self._attaching[kind] = asyncio.create_task(self.bank.get(kind, spec))
+        try:
+            return await task
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling() or kind in self._attaching:
+                raise
+            # The panel cancelled this acquisition. Failed close callbacks
+            # remain in the shared bank and are checked by the unload request.
+            return None
+        finally:
+            self._attaching.pop(kind, None)
+
     async def _attach_tts(self):
         spec = self.request.get("tts", {})
         if self.can_play and not self.tts_unloaded and not self.tts and spec.get("name"):
-            self.tts = await self.bank.get("tts", spec)
+            self.tts = await self._attach_model("tts", spec)
             self.speech.engine = self.tts
-            self.speech.engine_name = spec["name"]
+            self.speech.engine_name = spec["name"] if self.tts is not None else ""
 
     def tts_release_failed(self):
         if self.tts_unconfirmed:
@@ -509,6 +533,9 @@ class Conversation:
 
     async def set_channel_tts(self, spec, *, engine=None):
         """An explicit panel unload lasts until Load, independently of mute."""
+        if spec is None:
+            self.tts_unloaded = True
+            self.cancel_attachment("tts")
         async with self._tts_change:
             if self._closing:
                 raise RuntimeError("频道连接已变化，请重试语音合成操作。")
@@ -623,6 +650,79 @@ class Conversation:
 class ChannelSession(Conversation):
     external = True
 
+    async def set_channel_asr(self, spec):
+        """The main picker replaces both the default and channel selections."""
+        async with self._changes, self.runtime.asr_change(spec) as desktop:
+            try:
+                await self._replace_asr(spec, desktop)
+            finally:
+                self._announce()
+
+    async def _apply_command(self, turn, patch):
+        if "asr_engine" not in patch:
+            return await super()._apply_command(turn, patch)
+        # adjust(), voice commands and !asr already hold _changes. Use the
+        # same input fence and release order without changing desktop defaults.
+        patch = dict(patch)
+        spec = self.request.get("asr_choices", {}).get(patch.pop("asr_engine"))
+        if not spec or not getattr(self.channel, "voice_enabled", False):
+            raise ValueError("请先在面板配置该识别引擎并启用频道语音。")
+        previous = self.request.get("asr") if self.asr is not None else None
+        async with self.runtime.asr_change(spec, session_only=True) as desktop:
+            try:
+                await self._replace_asr(spec, desktop)
+                result = await super()._apply_command(turn, patch)
+            except Exception:
+                # A session command may also change the provider or profile.
+                # Restore its old decoder only if the old selection was lost.
+                if (not self._closing and not desktop.release_pending("asr")
+                        and (self.asr_unloaded or self.request.get("asr") != previous)):
+                    await self._replace_asr(previous, desktop)
+                raise
+            await desktop.unload("asr")
+            return result
+
+    async def _replace_asr(self, spec, desktop):
+        if self._closing:
+            raise RuntimeError("频道连接已变化，请重试语音识别操作。")
+        previous = self.frontend
+        if previous:
+            await previous.pause_if_idle()
+            self.frontend = None
+        try:
+            if previous:
+                await previous.close()
+            await desktop.replace_asr(spec, peer=self.bank)
+            if spec is None:
+                self.asr_unloaded = True
+                return
+            try:
+                if not getattr(getattr(self, "channel", None), "voice_enabled", False):
+                    # A text-only connection must not pin a desktop model.
+                    await self.bank.unload("asr")
+                elif self.controller and not previous and not self._closing:
+                    await self._start_frontend()
+                if self._closing:
+                    raise RuntimeError("频道连接已变化，请重试语音识别操作。")
+            except BaseException:
+                await desktop.replace_asr(None, peer=self.bank)
+                raise
+            self.request["asr"] = spec
+            self.request.setdefault("asr_choices", {})[spec["name"]] = spec
+            self.asr_unloaded = False
+        except BaseException:
+            self.asr_unloaded = "asr" not in self.bank.slots
+            raise
+        finally:
+            # A probe can reject a switch before touching either owner.
+            # Resume only if there really is a decoder, old or new.
+            current = self.bank.slots.get("asr")
+            self.asr = current[2] if current else None
+            self.needs_voice = current is not None
+            if current and previous and not self._closing:
+                previous.start()
+                self.frontend = previous
+
     async def close_engines(self):
         self._closing = True
         async with self._tts_change:
@@ -665,7 +765,8 @@ class ChannelSession(Conversation):
                 if not self.needs_voice:
                     if getattr(channel, "voice_enabled", False):
                         self.emit("notice", text="未选择语音识别引擎，仅显示频道消息。")
-                    return await self._relay()
+                    else:
+                        return await self._relay()
             return await super().run()
         finally:
             if self.extensions:
@@ -871,7 +972,7 @@ class ChannelSession(Conversation):
         models = list(dict.fromkeys(x.strip() for x in names if x.strip())) if configurable else []
         providers = list(PROVIDERS) if spec["name"] == "cli" else []
         presets = self.discord_panel.titles if providers and self.discord_panel else {}
-        active = self.request["asr"]["name"]
+        active = "" if self.asr_unloaded else self.request["asr"]["name"]
         summary = " · ".join((labels[selected], scope["provider"] or spec["name"],
                               options.get("model") or "默认模型", options.get("effort") or "默认思考",
                               active or "未启用识别"))

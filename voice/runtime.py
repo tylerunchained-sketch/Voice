@@ -1,6 +1,6 @@
 """Warm Voice process. Only explicit requests open devices, engines or channels."""
 import asyncio
-from contextlib import redirect_stdout
+from contextlib import asynccontextmanager, redirect_stdout
 import json
 from pathlib import Path
 import sys
@@ -208,9 +208,12 @@ class Runtime:
             if action == "stop":
                 self._cancel_once(self._preloads[key][2])
             return
-        if action == "unload":
+        # A manual operation validates the channel before cancelling either
+        # warmup. If stopped before its task starts it must have no effects.
+        manual = message.get("manual_asr") or message.get("manual_tts")
+        if action == "unload" and not manual:
             self._supersede(message["kind"], None)
-        if action in ("dictate", "load", "read", "transcribe", "record", "live", "chat"):
+        if not manual and action in ("dictate", "load", "read", "transcribe", "record", "live", "chat"):
             for kind in ("asr", "tts"):
                 if kind in message:
                     self._supersede(kind, message[kind])
@@ -337,7 +340,12 @@ class Runtime:
         self.levels(message)
         self.task = asyncio.create_task(self._run(message, access=access))
 
-    def _tts_failure_state(self, request):
+    def _model_failure_state(self, request):
+        if request.get("manual_asr"):
+            if self.bank.release_pending("asr"):
+                return dict(asr_unloaded=True, asr_unconfirmed=True)
+            channel_held = self.bridge is not None and "asr" in self.bridge.bank.slots
+            return dict(asr_unloaded=not channel_held and "asr" not in self.bank.slots)
         if not request.get("manual_tts"):
             return {}
         if self._tts_unconfirmed:
@@ -351,7 +359,8 @@ class Runtime:
 
     async def _run(self, request, *, access=None):
         try:
-            if request.get("manual_tts") and request["action"] == "unload":
+            manual = request.get("manual_tts") or request.get("manual_asr")
+            if manual and request["action"] == "unload":
                 # Once release begins, do not leave the desktop and channel on
                 # opposite sides of the switch when Esc races engine shutdown.
                 release = asyncio.create_task(self.execute(request, access=access))
@@ -361,26 +370,30 @@ class Runtime:
                     text = await release
             else:
                 text = await self.execute(request, access=access)
-            if request.get("manual_tts"):
-                self.emit("done", text=text or "", tts_unloaded=request["action"] == "unload")
-            elif request.get("cleanup_tts"):
-                self.emit("done", text=text or "", tts_released=True)
-            else:
-                self.emit("done", text=text or "")
+            receipt = {}
+            if manual:
+                receipt[request["kind"] + "_unloaded"] = request["action"] == "unload"
+            elif request.get("cleanup_tts") or request.get("cleanup_asr"):
+                receipt[request["kind"] + "_released"] = True
+            self.emit("done", text=text or "", **receipt)
         except asyncio.CancelledError:
             # The stop command sends the single terminal receipt after joining
             # this task. Capture the voice state before another switch can run.
-            self._stop_state = self._tts_failure_state(request)
+            self._stop_state = self._model_failure_state(request)
             raise
         except PartialTranscript as error:
             self.emit("error", text=f"已保留前段转录，未自动发送。{error}", partial=error.text)
         except Exception as error:
             text = str(error) or type(error).__name__
-            state = self._tts_failure_state(request)
+            state = self._model_failure_state(request)
             if state.get("tts_unconfirmed"):
                 text = f"语音合成卸载未确认，已暂停播报。{text}"
             elif state.get("tts_unloaded"):
                 text = f"语音合成已暂停，请点击加载重试。{text}"
+            elif state.get("asr_unconfirmed"):
+                text = f"语音识别卸载未确认，请重试卸载。{text}"
+            elif state.get("asr_unloaded"):
+                text = f"语音识别已暂停，请点击加载重试。{text}"
             self.emit("error", text=text, **state)
         finally:
             if self.capture:
@@ -394,16 +407,35 @@ class Runtime:
     def _progress(self, text):
         self.emit("partial", text=text)
 
-    async def _switch_tts(self, request):
+    async def _switch_model(self, request):
         session = self.bridge
+        kind = request["kind"]
+        spec = request[kind] if request["action"] == "load" else None
 
         def check_channel():
             if (self.bridge_id != request.get("channel_id") or self.bridge is not session
                     or (session and session._closing)):
-                raise RuntimeError("频道连接已变化，请重试语音合成操作。")
+                label = "识别" if kind == "asr" else "合成"
+                raise RuntimeError(f"频道连接已变化，请重试语音{label}操作。")
 
         check_channel()
-        if request["action"] == "unload":
+        self._supersede(kind, spec)
+        if session and spec != session.request.get(kind):
+            session.cancel_attachment(kind)
+        if kind == "asr":
+            if session:
+                await session.set_channel_asr(spec)
+            else:
+                async with self._dictation_order:
+                    check_channel()
+                    await self.bank.replace_asr(spec)
+            try:
+                check_channel()
+            except RuntimeError:
+                await self.bank.unload("asr")
+                raise
+            return "已卸载" if spec is None else "引擎已就绪"
+        if spec is None:
             # Either bank can be the last owner. Always release both, even
             # when a different voice in the first bank fails to close.
             try:
@@ -429,7 +461,6 @@ class Runtime:
                 session._announce()
             return "已卸载"
 
-        spec = request["tts"]
         engine = await self.bank.get("tts", spec)
         try:
             check_channel()
@@ -455,14 +486,17 @@ class Runtime:
         action = request["action"]
         if action in ("load", "unload"):
             kind = request["kind"]
-            if kind == "tts" and request.get("manual_tts"):
-                return await self._switch_tts(request)
+            if request.get("manual_tts") or request.get("manual_asr"):
+                return await self._switch_model(request)
 
             async def change():
                 if action == "unload":
-                    released = await self.bank.unload(kind, retry_failed=bool(request.get("cleanup_tts")))
+                    cleanup = request.get("cleanup_tts") or request.get("cleanup_asr")
+                    released = await self.bank.unload(kind, retry_failed=bool(cleanup))
                     if request.get("cleanup_tts") and not released:
                         raise RuntimeError("请检查仍占用语音合成的会话或插件。")
+                    if request.get("cleanup_asr") and not released:
+                        raise RuntimeError("请检查仍占用语音识别的会话或插件。")
                     if not released:
                         return "仍有会话使用中"
                     if request.get("detached_channel"):
@@ -521,6 +555,18 @@ class BridgeContext:
     def __init__(self, owner, key):
         self.owner, self.key = owner, key
         self.bank = Engines(shared=owner.bank)
+
+    @asynccontextmanager
+    async def asr_change(self, spec, *, session_only=False):
+        """Take the session lock before this one. Never interrupt a desktop recording."""
+        owner = self.owner
+        if session_only:
+            if owner.dictations or (owner.task and not owner.task.done()
+                                    and owner.action in ("live", "record", "transcribe", "load", "unload")):
+                raise RuntimeError("桌面正在使用识别引擎，请等当前任务结束后重试。")
+            owner._supersede("asr", spec)
+        async with owner._dictation_order:
+            yield owner.bank
 
     @property
     def speed(self):
@@ -598,6 +644,8 @@ async def serve():
     output = sys.stdout.buffer
 
     def send(message):
+        if message["event"] in ("done", "error", "stopped", "controls"):
+            message = dict(message, _desktop_asr=runtime.bank.holds_asr())
         output.write(json.dumps(message).encode("ascii") + b"\n")
         output.flush()
 

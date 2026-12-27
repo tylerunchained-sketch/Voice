@@ -11,6 +11,10 @@ from .probe import isolated
 
 
 def add_commands(commands):
+    guide = commands.add_parser("guide", help="按 ASR / TTS 名称或目录生成接入计划，不联网、不写入")
+    for kind in ("asr", "tts"):
+        guide.add_argument(f"--{kind}", metavar="NAME", help=f"{kind.upper()} 模型或引擎名称")
+        guide.add_argument(f"--{kind}-dir", type=Path, metavar="DIR", help=f"已有的 {kind.upper()} 模型目录")
     commands.add_parser("catalog", help="查看已安装的语音引擎、可下载模型和首次接入说明")
     detect = commands.add_parser("detect", help="只检查指定模型目录，列出匹配的引擎和文件")
     detect.add_argument("directory", type=Path)
@@ -37,14 +41,16 @@ def add_commands(commands):
         cmd.add_argument("--timeout", type=int, default=300, help="试运行超时秒数")
 
 
-def catalog():
+def catalog(available=None):
+    root = library()
     return dict(
         engines={kind + "." + name: plugins.label(kind, name)
-                 for kind in ("asr", "tts") for name in plugins.names(kind)},
-        library=str(library()),
-        recipes={name: dict(recipe.describe(), installed=_installed(recipe, library()),
+                 for kind in ("asr", "tts") for name in (available[kind] if available else plugins.names(kind))},
+        library=str(root),
+        recipes={name: dict(recipe.describe(), installed=_installed(recipe, root),
                             setup=f"setup {name} --download") for name, recipe in RECIPES.items()},
-        help={"local": "detect <directory> → setup <group> --from <directory>",
+        help={"plan": "guide --asr Qwen3-ASR --tts MeloTTS",
+              "local": "detect <directory> → setup <group> --from <directory>",
               "download": "setup <recipe> --download --dry-run → setup <recipe> --download",
               "advanced": "schema <group> → setup <group> --options <file> --verify-only",
               "validate": "verify asr / verify tts", "rollback": "undo <undo_id>",
@@ -161,6 +167,11 @@ def _sample_language(args, group, recipe):
 
 
 def run(settings, args, *, describe, schemas, parse, assignment):
+    if args.action == "guide":
+        from .addons import plugin_status
+        from .model_guide import guide
+        registry = plugin_status()
+        return guide(args, transact(settings, dict(action="list")), registry, catalog(registry["available"]))
     if args.action == "catalog":
         return catalog()
     if args.action == "detect":
@@ -200,7 +211,11 @@ def run(settings, args, *, describe, schemas, parse, assignment):
     if patch:
         transact(settings, dict(command, dry_run=True))
     if preparing and args.dry_run:
-        return dict(planned, dry_run=True, selecting=not args.keep_selection, fields=sorted(edits))
+        result = dict(planned, dry_run=True, selecting=not args.keep_selection, fields=sorted(edits))
+        if (group in ("asr.qwen3_asr", "asr.transducer", "tts.vits") and planned["source"] == "settings"
+                and not options.get("model")):
+            result["missing"] = ["model"]
+        return result
     language = _sample_language(args, group, recipe)
     if group == "tts.breeze" and not args.language:
         language = options.get("ref_language", "zh")
@@ -213,6 +228,10 @@ def run(settings, args, *, describe, schemas, parse, assignment):
         report = response["probe"]
     if report is None:
         report = asyncio.run(isolated(check, args.timeout))
+    metric = "characters" if kind == "asr" else "samples"
+    if (not isinstance(report, dict) or report.get("engine") != group
+            or type(report.get(metric)) is not int or report[metric] <= 0):
+        raise ValueError("试运行未返回对应引擎的有效结果，设置未修改。")
     planned["verification"] = report
     if preparing and not args.verify_only and patch:
         result = transact(settings, command)

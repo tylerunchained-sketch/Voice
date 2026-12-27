@@ -28,7 +28,7 @@ class Host(QWidget):
         self.hold.isChecked.return_value = False
         self.hotkey = self.global_stop = self.narration = self.direct = Mock()
         self.direct.isChecked.return_value = True
-        self.mute = self.asr = self.stop = self._read = self._notify = self.restart_bridge = Mock()
+        self.mute = self.asr = self.tts = self.stop = self._read = self._notify = self.restart_bridge = Mock()
         self.service, self.remember = Mock(), Mock()
         self.dictation = DictationUI(self, self.service)
 
@@ -81,6 +81,20 @@ class CoordinatorTests(unittest.TestCase):
         self.wait_for(lambda: not self.ui.sessions)
         self.client.send.assert_not_called()
         self.assertIn("5 分钟", self.panel.remember.call_args.args[1])
+
+    def test_right_alt_does_not_reload_the_decoder_during_an_explicit_unload(self):
+        messages = []
+        self.ui.notice.connect(messages.append)
+        self.panel.action = "unload"
+        self.panel._loading_kind = "asr"
+        self.ui.gesture("toggle")
+        self.panel.service.dictate.assert_not_called()
+        self.assertIsNone(self.ui.recording)
+        self.assertIn("正在卸载", messages[-1])
+        self.panel._loading_kind = "tts"
+        self.ui.gesture("toggle")
+        self.panel.service.dictate.assert_called_once()
+        self.assertIsNotNone(self.ui.recording)
 
     def test_only_one_terminal_delivery_even_if_worker_exits_after_dispatch(self):
         gate = threading.Event()
