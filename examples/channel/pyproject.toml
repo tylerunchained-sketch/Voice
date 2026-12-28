@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-example-channel"
+version = "0.1.0"
+license = "MIT"
+requires-python = ">=3.12"
+
+[project.entry-points."voice.v1.channel"]
+example-room = "voice_room:Room"
+
+[tool.setuptools]
+py-modules = ["voice_room"]

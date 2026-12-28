@@ -11,7 +11,8 @@ from uuid import uuid4
 
 from . import plugins
 from .asr_skill import PLAIN_ASR_PROTOCOL
-from .models import CaptureSource, PlaybackSink, TurnEnvelope
+from .channel_api import extension_identity
+from .models import CaptureSource, PlaybackSink, TurnEnvelope, valid_channel_id
 from .tts_skill import PLAIN_PROTOCOL
 
 
@@ -215,7 +216,7 @@ class ExtensionHost:
 
     def target(self, profile):
         return dict(guild_id=self.channel.guild, user_id=self.channel.user,
-                    channel_id=self.profiles[profile].discord_channel_id)
+                    channel_id=self.profiles[profile].channel_id)
 
     def grant(self, purpose, profiles):
         if purpose not in ("initiative", "reminder", "screen") or purpose in self.grants:
@@ -230,10 +231,10 @@ class ExtensionHost:
             await self._open(specs)
 
     async def _open(self, specs):
-        options = getattr(self.channel, "options", None) or self.session.request.get("channel", {}).get("options", {})
-        identity = dict(profile=self.session.request.get("profile_name", ""),
-                        discord={k: options.get(k, "") for k in
-                                 ("guild", "user", "channel", "profiles", "default_profile", "mode", "voice")})
+        request = self.session.request
+        spec = request.get("channel", {})
+        options = spec.get("options") or getattr(self.channel, "options", None) or {}
+        identity = extension_identity(spec.get("name", "discord"), options, request.get("profile_name", ""))
         for name, settings in specs.items():
             if settings.get("enabled") is not True:
                 continue
@@ -242,7 +243,7 @@ class ExtensionHost:
             self.active.append(module)
             self._modules[name] = module
             self._specs[name] = deepcopy(settings)
-        self.channel.grants = dict(self.grants)
+        self.channel.grants = deepcopy(self.grants)
 
     def ready(self):
         if self.connected:
@@ -280,8 +281,8 @@ class ExtensionHost:
         """Use the very same profile driver, without submitting a fictitious user utterance."""
         if not self.available():
             raise asyncio.CancelledError
-        turn = TurnEnvelope(turn_id, 0, CaptureSource.DISCORD_TEXT, profile,
-                            self.profiles[profile].discord_channel_id, PlaybackSink.NONE)
+        turn = TurnEnvelope(turn_id, 0, CaptureSource.CHANNEL_TEXT, profile,
+                            self.profiles[profile].channel_id, PlaybackSink.NONE)
         context.private = True
         driver = self.session.drivers[profile]
         async with aclosing(driver.stream_turn(turn, text, prompt=context.prompt(text), interaction=context)) as stream:
@@ -336,7 +337,7 @@ class ExtensionHost:
         info = dict(request_id=key, target=dict(target), purpose=purpose)
         timer = asyncio.get_running_loop().call_later(90, self._settle, key, None)
         self.waiting[key] = info, gen, timer, callback
-        return dict(info)
+        return deepcopy(info)
 
     def _settle(self, key, receipt):
         pending = self.waiting.pop(key, None)
@@ -365,14 +366,16 @@ class ExtensionHost:
         expected, gen, _, _ = self.waiting[key]
         valid = (all(event.get(name) == value for name, value in expected.items())
                  and event.get("gen") == gen and isinstance(event.get("message_id"), str)
-                 and re.fullmatch(r"[1-9][0-9]{15,19}", event["message_id"]))
+                 and (re.fullmatch(r"[1-9][0-9]{15,19}", event["message_id"])
+                      if self.session.request.get("channel", {}).get("name", "discord") == "discord"
+                      else valid_channel_id(event["message_id"])))
         if valid:
             self._settle(key, dict(event))
         return True
 
     async def send(self, purpose, item):
         channel = item["target"].get("channel_id")
-        profiles = [k for k, p in self.profiles.items() if p.discord_channel_id == channel]
+        profiles = [k for k, p in self.profiles.items() if p.channel_id == channel]
         if (self.closed or self.switching or not self.connected or channel not in self.grants.get(purpose, ())
                 or len(profiles) != 1 or self.target(profiles[0]) != item["target"]):
             raise ValueError("当前连接未授权向这个目标发送。")
@@ -458,9 +461,9 @@ class ExtensionHost:
                 self.notice(f"扩展未能记下本轮结果。{error}")
 
     def _publish_grants(self):
-        self.channel.grants = dict(self.grants)
+        self.channel.grants = deepcopy(self.grants)
         if self.connected and not self.closed:
-            self.session.output.enqueue(dict(type="grants", grants=dict(self.grants)))
+            self.session.output.enqueue(dict(type="grants", grants=deepcopy(self.grants)))
 
     def _try_hot_update(self, specs):
         if self.failure or not self._modules:

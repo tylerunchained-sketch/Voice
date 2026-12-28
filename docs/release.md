@@ -1,4 +1,12 @@
-# Voice Framework 1.1.1 版本说明
+# Voice Framework 1.2.0 版本说明
+
+## 从 1.1.1 升级
+
+- 第三方渠道可按需接入多频道对话、流式回复、附件、实时语音和整条语音消息。主包附[开发指南](channels.md)和离线示例。实际平台的登录、权限和编解码由插件实现。
+- 现有 Discord 设置和绑定沿用。第三方插件可支持自动连接、手动发送、远程命令和面板。第三方远程面板选择的模型仅在当前连接生效。
+- 使用陪伴功能时，请安装本版配套的独立陪伴扩展 0.4.0。新渠道需要单独授权，记忆与本机控制权限按平台隔离。
+
+## 1.1.1
 
 ## 从 1.1.0 升级
 
@@ -65,7 +73,7 @@
 
 ## 文件与更新
 
-- 使用名称以 `Voice-1.1.1-windows-x64-` 开头的 ZIP。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同目录的 `.sha256` 对照。整个包解压后再运行 `Voice.exe`，插件管理器为 `Plugins.exe`。启动器没有代码签名。
+- 使用名称以 `Voice-1.2.0-windows-x64-` 开头的 ZIP。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同目录的 `.sha256` 对照。整个包解压后再运行 `Voice.exe`，插件管理器为 `Plugins.exe`。启动器没有代码签名。
 - 对应的 `Voice-Qt-sources-` 源码归档供需要检查或替换 Qt 组件的使用者获取。发行时请与程序包及各自的校验文件一同提供。归档内容和许可路径见[构建说明](packaging.md)。
 - 先备份本机设置与陪伴资料，保留旧目录，完全退出旧版后从新目录启动。插件在各版本的目录中单独管理。按需执行 `VoiceCtl.exe plugins install "配套文件.voiceaddon" --offline` 或 `VoiceCtl.exe plugins install ming-tiny`，安装后重启 Voice。Ming 的模型、源码和推理环境需另备。
 - 回退时先退出新版，再打开保留的旧版。面板设置和同一配置下的陪伴资料由新旧版本共享，切换程序目录不会自动撤销数据变更。使用自定义配置名时，请在新目录设置相同的 `Voice.profile`。

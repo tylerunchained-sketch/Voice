@@ -7,7 +7,7 @@ import re
 
 from . import _contact
 from ._journal import (
-    Journal, SOURCE_NAMES, SITES, encode, local_datetime, message_time, snowflake, stamp, topics_used,
+    Journal, SOURCE_NAMES, SITES, encode, local_datetime, stamp, topics_used,
 )
 from ._text import matches, normalize, recall_query, topic_query
 
@@ -101,10 +101,10 @@ def _events(db, audience, exact=None):
                  n.rowid DESC, r.rowid DESC, e.id""", args * 2)
 
 
-def _sent_context(row):
+def _sent_context(row, ids):
     detail = "".join(label + row[name] for name, label in (
         ("curiosity", "；当时好奇："), ("finding", "；读到的要点："), ("motive", "；联系缘由：")) if row[name])
-    return (f"{stamp(message_time(row))} {time_label()}，发给对方的话「{row['question']}」。"
+    return (f"{stamp(ids.message_time(row))} {time_label()}，发给对方的话「{row['question']}」。"
             + reason(row) + detail)
 
 
@@ -178,9 +178,9 @@ class History(Journal):
                         AND NOT EXISTS(SELECT 1 FROM notes WHERE id=?)""", (key, audience, key)).rowcount)
 
     def _settled(self, row, audience, at, incoming_id):
-        return (row["state"] == "sent" and snowflake(row["message"]) and row["claimed"] is not None
+        return (row["state"] == "sent" and self.ids.valid(row["message"]) and row["claimed"] is not None
                 and row["claimed"] <= at and (row["confirmed"] is None or row["confirmed"] <= at)
-                and (incoming_id is None or int(row["message"]) < int(incoming_id))
+                and (incoming_id is None or self.ids.precedes(row["message"], incoming_id))
                 and self.allowed(audience, row["kind"]) and self.route_current(row, audience))
 
     def _experience(self, row, audience, at, incoming_id):
@@ -207,14 +207,14 @@ class History(Journal):
                     entry[label] = row[field]
         if sent:
             entry["已发原文"] = row["question"]
-            entry["发消息时间"] = stamp(message_time(row))
+            entry["发消息时间"] = stamp(self.ids.message_time(row))
             entry["联系缘由"] = (row["thought"] if kind == "chat" else row["motive"]) or "未记下"
         return entry
 
     def experiences(self, audience, topic="", *, seen=None, budget=3200, incoming_id=None):
         options = deepcopy(self.options)
         if (not self.enabled(audience) or not self.continuity
-                or incoming_id is not None and not snowflake(incoming_id) or budget <= 0):
+                or incoming_id is not None and not self.ids.valid(incoming_id) or budget <= 0):
             return []
         topic = topic.removeprefix("经历：").strip()
         exact = topic[1:] if re.fullmatch("E[a-f0-9]{32}", topic) else None
@@ -286,7 +286,7 @@ class History(Journal):
 
     def _sent_rows(self, audience, incoming_id, *, reply_id=None):
         options = deepcopy(self.options)
-        if (not self.target(audience) or incoming_id is not None and not snowflake(incoming_id)
+        if (not self.target(audience) or incoming_id is not None and not self.ids.valid(incoming_id)
                 or reply_id is None and not self.flexible):
             return []
         at = self.clock()
@@ -311,17 +311,17 @@ class History(Journal):
         if not q:
             return {}
         if reply_id is not None:
-            if snowflake(reply_id):
+            if self.ids.valid(reply_id):
                 rows = self._sent_rows(audience, incoming_id, reply_id=reply_id)
                 if rows:
-                    return {"quoted_message_reason": _sent_context(rows[0])}
+                    return {"quoted_message_reason": _sent_context(rows[0], self.ids)}
             return {}
-        if direct is not True or not snowflake(incoming_id):
+        if direct is not True or not self.ids.valid(incoming_id):
             return {}
         rows = self._sent_rows(audience, incoming_id)
         hit = _contact.related(q, rows, lambda row: True)
         if hit == "ambiguous":
             return {"uncertain_reply": "有多个相关话题，不猜对方在回应哪一条。必要时自然问清。"}
         if hit:
-            return {"possible_reply": "可能只是新话题，不要断言对方在回复，不确定时先问清。" + _sent_context(hit)}
+            return {"possible_reply": "可能只是新话题，不要断言对方在回复，不确定时先问清。" + _sent_context(hit, self.ids)}
         return {}

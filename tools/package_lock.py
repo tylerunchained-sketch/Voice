@@ -128,14 +128,14 @@ QT_SOURCES = {
 APPLICATION = (
     "__init__", "__main__", "addons", "afterimage_ui", "agent_protocol", "agents", "asr_chunks", "asr_skill", "asr_terms", "attachments", "audio", "audio_frontend",
     "background", "barge_evidence", "breeze", "breeze_client", "breeze_protocol", "breeze_ws", "capture", "channel",
-    "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings",
+    "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings", "channel_settings", "channel_api", "voice_messages",
     "engines", "environment", "extension_host", "hotkeys", "local_asr", "model_catalog", "model_discovery", "model_guide", "model_source", "model_ui", "models", "onboarding", "onnx_models", "output", "playback", "plugins",
     "preferences", "probe", "qwen_asr", "qwen_hybrid", "runtime", "service", "session_ui", "settings_cli", "speech_pacing", "stretch", "t3_integration",
     "t3_replies", "text_input", "tts_http", "tts_plugin", "tts_skill", "tts_skill_ui", "voice_protocol", "widgets", "windows", "win_process", "worker",
 )
 SKILLS = ("breeze/SKILL.md", "omni_30b/SKILL.md")
 BRIDGE = ("package.json", "package-lock.json", "audio.cjs", "media.cjs", "bridge.cjs", "text.cjs")
-DOCUMENTATION = ("packaging.md", "plugins.md", "discord.md", "dictation-text.md", "engines.md",
+DOCUMENTATION = ("packaging.md", "plugins.md", "discord.md", "channels.md", "channel-media.md", "channel-companion.md", "dictation-text.md", "engines.md",
                  "agents.md", "roadmap.md", "release.md", "settings.md", "agent-quickstart.md",
                  "companion.md", "companion-books.md", "companion-memory.md", "companion-solitude.md",
                  "tts-skills/ming-tiny-SKILL.md", "tts-plugin.md", "tts-kokoro.json")
@@ -149,7 +149,7 @@ EXTENSION_WHEELS = {'pillow-12.3.0-cp315-cp315-win_amd64.whl': 'fa4ecea169a355be
 COMPANION_FILES = (
     "__init__.py", "adaptive_browser.py", "afterimage.py", "books/__init__.py", "books/extract.py",
     "books/files.py", "books/quotes.py", "books/state.py", "browser_text.mjs",
-    "browser_text.py", "clock.py", "computer.py", "daily_browser.py", "daily_controls.py", "daily_output.py", "daily_view.py",
+    "browser_text.py", "channel_ids.py", "clock.py", "computer.py", "daily_browser.py", "daily_controls.py", "daily_output.py", "daily_view.py",
     "edge_chat.mjs", "edge_reader.mjs", "edge_rednote.mjs", "edge_session.mjs",
     "management.py", "memory/__init__.py", "memory/closing.py", "memory/continuity.py",
     "memory/daily_memory.py", "memory/interface.py", "memory/quotes.py", "memory/recollections.py",

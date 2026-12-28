@@ -9,7 +9,8 @@ from .asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_
 from .attachments import prepare as prepare_attachments
 from .audio_frontend import CPUAudioFrontend, EnergyVAD, ParaformerSherpaStreamingASR, SileroSherpaVAD
 from .controller import OutdoorWindow, SessionController
-from .discord_settings import EFFORTS, PROVIDERS, asr_command_targets, asr_name, provider_name
+from .channel_api import capabilities, validate_audience
+from .channel_settings import EFFORTS, PROVIDERS, asr_command_targets, asr_name, provider_name
 from .engines import Driver, Engines, Speech
 from .models import CaptureSource, PlaybackSink, ProfileConfig, TurnEnvelope, VoiceState
 from .voice_protocol import VoiceControlResult
@@ -71,7 +72,7 @@ class Conversation:
         self._controllable = False
         self._presets = {}
         self._asr_aliases: dict[str, tuple[str, ...]] = {}
-        self.discord_panel = None
+        self.channel_panel = None
         if not self.external and request.get("agent", {}).get("name") == "cli":
             for provider, saved in request.get("cli_presets", {}).items():
                 if provider in ("codex", "agy", "claude", "custom") and isinstance(saved, dict):
@@ -83,9 +84,17 @@ class Conversation:
         self.needs_voice = request["action"] == "live"
         self.can_play = not self.external
 
+    @property
+    def discord_panel(self):
+        return self.channel_panel
+
+    @discord_panel.setter
+    def discord_panel(self, value):
+        self.channel_panel = value
+
     def _initial_agent(self, key):
         spec = self.request["agent"]
-        panel = self.discord_panel
+        panel = self.channel_panel
         if not panel or spec.get("name") not in ("cli", "chat_api"):
             return spec
         options = spec.get("options", {})
@@ -147,8 +156,9 @@ class Conversation:
                 (getattr(self.channel, "voice_active", True) and getattr(self.channel, "can_speak", True))
                 if self.external else not self.runtime.dictating)), aliases=aliases,
             command_targets=self._targets, extensions=self.extensions,
+            channel_label=plugins.label("channel", self.request["channel"]["name"]) if self.external else "桌面",
             flush_opening=True, voice_control=self._command if self.request.get("commands", True) else None,
-            text_sink=lambda: PlaybackSink.DISCORD if self.can_play else PlaybackSink.NONE,
+            text_sink=lambda: PlaybackSink.CHANNEL if self.can_play else PlaybackSink.NONE,
         )
         self.output.controller = self.controller
         if self.extensions:
@@ -162,7 +172,7 @@ class Conversation:
 
     async def _start_frontend(self):
         vad, aux = await asyncio.to_thread(frontend_models, self.audio)
-        source = CaptureSource.DISCORD_VOICE if self.external else CaptureSource.MICROPHONE
+        source = CaptureSource.CHANNEL_VOICE if self.external else CaptureSource.MICROPHONE
         frontend = CPUAudioFrontend(
             self.controller, vad=vad, streaming_asr=aux, outdoor=self.outdoor, source=source,
             allow_barge_in=self.request.get("barge", True),
@@ -253,7 +263,7 @@ class Conversation:
                   applied=applied)
 
     async def adjust(self, scope, field, value):
-        """Local controls never post a Discord message. Bind actions to what the panel showed."""
+        """Local controls never post a channel message. Bind actions to what the panel showed."""
         async with self._changes:
             if not self._controllable:
                 return
@@ -282,9 +292,9 @@ class Conversation:
                         raise ValueError("开关值无效")
                 elif field not in ("profile_id", "asr_engine") or not isinstance(value, str):
                     raise ValueError("未知会话设置")
-                turn = TurnEnvelope("control", 0, CaptureSource.DISCORD_TEXT if self.external
+                turn = TurnEnvelope("control", 0, CaptureSource.CHANNEL_TEXT if self.external
                                     else CaptureSource.DESKTOP_TEXT, profile,
-                                    self.profiles[profile].discord_channel_id, PlaybackSink.NONE)
+                                    self.profiles[profile].channel_id, PlaybackSink.NONE)
                 await self._change_setting(turn, {field: value})
                 applied = field
             except Exception as error:
@@ -354,7 +364,7 @@ class Conversation:
         return f"模型已切换到 {value}。" if kind == "model" else f"思考等级已调到 {value}。"
 
     def _shared_change(self, patch):
-        return bool(self.external and self.discord_panel and self.discord_panel.shared
+        return bool(self.external and self.channel_panel and self.channel_panel.shared
                     and patch.keys() & {"model", "provider", "effort"} and not patch.get("new_session"))
 
     async def _shared_agent(self, turn, key, patch):
@@ -362,7 +372,7 @@ class Conversation:
         if "model" in patch and (not isinstance(patch["model"], str)
                                  or patch["model"].splitlines() != ([patch["model"]] if patch["model"] else [])):
             raise ValueError("模型 ID 只能有一行。")
-        panel = self.discord_panel
+        panel = self.channel_panel
         current = self.agent_specs[key]
         old = current.get("options", {})
         provider = (old.get("provider") or "codex") if current["name"] == "cli" else ""
@@ -473,7 +483,7 @@ class Conversation:
             enabled = changed["barge"] = self.request["barge"] = patch["barge"]
             if self.frontend:
                 self.frontend.allow_barge_in = enabled
-            if self.external and self.request["channel"]["name"] == "discord":
+            if self.external and "barge" in self.features:
                 self.channel.barge = enabled
                 ready = getattr(self.channel, "ready", None)
                 if self._controllable and (ready is None or ready.is_set()):
@@ -737,30 +747,45 @@ class ChannelSession(Conversation):
         self._resolving = None
         self._epoch = 0
         self._posts = {}
+        self.features = frozenset()
+        self._ready = False
+        self._builtin_discord = request.get("channel", {}).get("name") == "discord"
+        self._extension_access = self._builtin_discord or request.get("channel_extensions") is True
 
     async def run(self):
         from .channel import ChannelOutput
 
         channel = self.channel = await self.bank.get("channel", self.request["channel"], access=self._access)
-        if not callable(getattr(channel, "events", None)):
-            await self.bank.unload("channel")
-            raise ValueError("此渠道只提供发送功能。请在输入框写好文字后点击发送到渠道。")
-        if hasattr(channel, "receive_only"):
-            channel.receive_only = not self.request["agent"].get("name")
-        if hasattr(channel, "barge"):
-            channel.barge = self.request.get("barge", True)
-        self.profiles = getattr(channel, "profiles", None) or {"channel": ProfileConfig("channel", "channel")}
-        if self.request["channel"]["name"] == "discord":
-            self.discord_panel = getattr(channel, "panel", None)
-        self.agents = {key: Engines() for key in self.profiles}
-        self.needs_voice = bool(getattr(channel, "voice_enabled", False) and self.request["asr"].get("name"))
-        self.can_play = bool(getattr(channel, "voice_enabled", False) and self.request["agent"].get("name"))
         self.output = ChannelOutput(self.runtime, channel)
-        if self.request["channel"]["name"] == "discord" and self.request["agent"].get("name"):
-            self.request.setdefault("extensions", {})
-            from .extension_host import ExtensionHost
-            self.output.extensions = self.extensions = ExtensionHost(self)
+        self.agents = {}
         try:
+            if not callable(getattr(channel, "events", None)):
+                raise ValueError("此渠道只提供发送功能。请在输入框写好文字后点击发送到渠道。")
+            spec = self.request["channel"]
+            self.features = capabilities(channel, spec["name"])
+            self._needs_ready = bool(self.features & {"ready", "post", "extensions"})
+            self._receive_only = not self.request["agent"].get("name")
+            if hasattr(channel, "receive_only"):
+                channel.receive_only = self._receive_only
+            if hasattr(channel, "barge"):
+                channel.barge = self.request.get("barge", True)
+            self.profiles = getattr(channel, "profiles", None) or {"channel": ProfileConfig("channel", "channel")}
+            self._routes = {p.channel_id for p in self.profiles.values()}
+            self._default_channel = next(iter(self.profiles.values())).channel_id
+            if "commands" in self.features:
+                self.channel_panel = getattr(channel, "panel", None)
+            self.agents = {key: Engines() for key in self.profiles}
+            self.needs_voice = bool(getattr(channel, "voice_enabled", False) and self.request["asr"].get("name"))
+            self.can_play = bool(getattr(channel, "voice_enabled", False) and not self._receive_only)
+            self._attachment_source = None if self._builtin_discord else channel
+            if not self._receive_only and self._extension_access:
+                if "extensions" not in self.features:
+                    raise ValueError("该渠道未提供扩展所需的用户验证和投递回执")
+                if not self._builtin_discord:
+                    validate_audience(channel, self.profiles, spec.get("options", {}))
+                self.request.setdefault("extensions", {})
+                from .extension_host import ExtensionHost
+                self.output.extensions = self.extensions = ExtensionHost(self)
             if not self.request["agent"].get("name"):
                 self.request["commands"] = False
                 if hasattr(channel, "echo"):
@@ -792,8 +817,9 @@ class ChannelSession(Conversation):
     async def update_extensions(self, specs):
         async with self._changes:
             host = self.extensions
-            if self.request["channel"]["name"] != "discord" or not self.request["agent"].get("name"):
+            if not self._extension_access or not self.request["agent"].get("name"):
                 return
+            # A revocation can arrive while configure/start is still awaiting the SDK.
             if self.request.get("extensions") == specs and not (host and host.failure):
                 return
             self.request["extensions"] = deepcopy(specs)
@@ -808,8 +834,13 @@ class ChannelSession(Conversation):
         async with aclosing(self.channel.events()) as events:
             async for event in events:
                 if event["type"] == "ready":
+                    self._ready = True
                     self.emit("state", text="渠道已连接 · 仅接收")
                 if event["type"] == "text":
+                    if self._needs_ready and not self._ready:
+                        continue
+                    if str(event.get("channel") or self._default_channel) not in self._routes:
+                        continue
                     text, _, _ = await prepare_attachments(event, "summary")
                     if text:
                         self.emit("transcript", text=text)
@@ -856,7 +887,7 @@ class ChannelSession(Conversation):
                     continue
             self._resolving = asyncio.create_task(prepare_attachments(
                 event, getattr(self.channel, "attachment_mode", "summary"),
-                getattr(self.channel, "attachment_folder", "")))
+                getattr(self.channel, "attachment_folder", ""), self._attachment_source))
             try:
                 text, paths, warnings = await self._resolving
             except asyncio.CancelledError:
@@ -877,10 +908,10 @@ class ChannelSession(Conversation):
                     continue
                 self.emit("transcript", text=text)
                 await self.controller.submit_text(channel, text, has_attachments=bool(event.get("attachments")),
-                                                  attachment_paths=paths, discord_message_id=event.get("id"),
+                                                  attachment_paths=paths, message_id=event.get("id"),
                                                   quoted_reply_id=event.get("reply_id"),
                                                   authored=event.get("text") or "", forwarded=bool(event.get("forwarded")),
-                                                  owner_direct=self.request["channel"]["name"] == "discord"
+                                                  owner_direct="owner" in self.features
                                                   and not event.get("scope") and not event.get("forwarded"))
 
     def _post_result(self, key, delivered=False, text="渠道未确认送达，请核对原频道后再决定是否重发。"):
@@ -889,26 +920,42 @@ class ChannelSession(Conversation):
             timer.cancel()
             self.emit("post", delivered=delivered, post_id=key, text=text)
 
+    def _can_post(self):
+        ready = getattr(self.channel, "ready", None)
+        return bool("post" in self.features and self._ready and self._default_channel
+                    and not self._receive_only and getattr(self.channel, "text_enabled", True)
+                    and (ready is None or ready.is_set()))
+
     def post(self, key, text):
-        if (not self.controller or self.request["channel"]["name"] != "discord"
-                or not self.channel.ready.is_set() or not self.channel.text_enabled
-                or self.channel.receive_only or not text.strip()):
+        if not self.controller or not self._can_post() or not text.strip():
             self.emit("post", delivered=False, post_id=key, text="当前渠道未启用文字发送。")
             return
         if key in self._posts:
             return
         self._posts[key] = asyncio.get_running_loop().call_later(60, self._post_result, key)
-        self.output.enqueue(dict(type="text", channel=self.channel.channels[0], text=text, id=key))
+        self.output.enqueue(dict(type="text", channel=self._default_channel, text=text, id=key))
 
     async def _listen(self):
         async with aclosing(self.channel.events()) as events:
             async for event in events:
                 kind = event["type"]
-                # Third-party text transports may not have a ready handshake.
-                if not self._controllable and kind != "ready" and self.request["channel"]["name"] != "discord":
-                    self._controllable = True
-                    self._announce()
-                channel = str(event.get("channel") or next(iter(self.profiles.values())).discord_channel_id)
+                # Basic v1 transports may lack a handshake. For advanced channels
+                # discard early input until the adapter has verified its audience.
+                if not self._ready and kind != "ready":
+                    if self._needs_ready:
+                        if kind != "notice":
+                            continue
+                    elif not self._controllable:
+                        self._controllable = True
+                        self._announce()
+                channel = str(event.get("channel") or self._default_channel)
+                if kind in ("text", "reaction") and channel not in self._routes:
+                    continue
+                if (kind == "text" and "commands" in self.features and not event.get("forwarded")
+                        and not event.get("attachments") and not event.get("scope")
+                        and (event.get("text") or "").strip().casefold() in ("!stop", "！stop")
+                        and not self._receive_only):
+                    kind = "interrupt"
                 if self.extensions:
                     if self.extensions.receive(event):
                         continue
@@ -929,10 +976,8 @@ class ChannelSession(Conversation):
                 elif kind == "ready":
                     self._controllable = True
                     self._announce()
-                    can_post = bool(self.request["channel"]["name"] == "discord"
-                                    and getattr(self.channel, "text_enabled", False)
-                                    and not getattr(self.channel, "receive_only", True))
-                    self.emit("ready_channel", can_post=can_post)
+                    self._ready = True
+                    self.emit("ready_channel", can_post=self._can_post())
                     if self.extensions:
                         self.extensions.ready()
                     await self.output.feedback(event)
@@ -941,8 +986,8 @@ class ChannelSession(Conversation):
                         if self.frontend:
                             await self.frontend.close()
                         turn = self.controller.active_turn
-                        if turn and not await self.controller.stop_discord_audio(turn, "disconnected"):
-                            if turn.capture_source == CaptureSource.DISCORD_VOICE:
+                        if turn and not await self.controller.stop_channel_audio(turn, "disconnected"):
+                            if turn.capture_source == CaptureSource.CHANNEL_VOICE:
                                 await self.controller.stop(turn_id=turn.turn_id, gen_id=turn.playback_gen_id)
                     elif self.frontend:
                         self.frontend.start()
@@ -965,7 +1010,7 @@ class ChannelSession(Conversation):
         # commands continue to address the channel the user typed them in.
         scope = self._selection()
         selected = scope["profile"]
-        origin = next(p.profile_id for p in self.profiles.values() if p.discord_channel_id == channel)
+        origin = next(p.profile_id for p in self.profiles.values() if p.channel_id == channel)
         spec = self.agent_specs[selected]
         options = spec.get("options", {})
         configurable = spec["name"] in ("cli", "chat_api")
@@ -974,12 +1019,12 @@ class ChannelSession(Conversation):
         names += [line.partition("=")[2] for line in options.get("model_aliases", "").splitlines()]
         models = list(dict.fromkeys(x.strip() for x in names if x.strip())) if configurable else []
         providers = list(PROVIDERS) if spec["name"] == "cli" else []
-        presets = self.discord_panel.titles if providers and self.discord_panel else {}
+        presets = self.channel_panel.titles if providers and self.channel_panel else {}
         active = "" if self.asr_unloaded else self.request["asr"]["name"]
         summary = " · ".join((labels[selected], scope["provider"] or spec["name"],
                               options.get("model") or "默认模型", options.get("effort") or "默认思考",
                               active or "未启用识别"))
-        if self.discord_panel and self.discord_panel.shared:
+        if self.channel_panel and self.channel_panel.shared:
             summary += "\n模型和后端共用，思考等级按频道记住。"
         if self.tts_unconfirmed:
             summary += "\n语音合成卸载未确认，已暂停播报。"
@@ -989,12 +1034,15 @@ class ChannelSession(Conversation):
             other = " · ".join((labels[origin], local.get("model") or "默认模型", local.get("effort") or "默认思考"))
             summary += "\n发令频道 · " + other
         from .plugins import label
-        state = dict(agent=spec["name"], shared=bool(self.discord_panel and self.discord_panel.shared),
+        state = dict(agent=spec["name"], shared=bool(self.channel_panel and self.channel_panel.shared),
                      voice=bool(getattr(self.channel, "voice_enabled", False)),
                      listening=self.frontend is not None, muted=self.muted or self.tts_unloaded, origin=other,
                      asrLabel=label("asr", active) if active else "",
                      synthesizer=label("tts", self.request["tts"]["name"]) if self.tts else "",
                      outdoor=self.frontend.outdoor_status() if self.frontend else None)
+        if "panel" not in self.features:
+            self.output.enqueue(dict(type="text", channel=channel, text=summary))
+            return
         self.output.enqueue(dict(type="panel", channel=channel, text=summary, scope=scope, state=state,
                                  profiles=list(self.profiles), labels=labels, models=models, providers=providers,
                                  asr=list(self.request.get("asr_choices", {})),
@@ -1029,7 +1077,7 @@ class ChannelSession(Conversation):
                 return {"asr_engine": key}
         if not value and name in self.profiles:
             return {"profile_id": name}
-        panel = self.discord_panel
+        panel = self.channel_panel
         if panel:
             if not value and command in panel.aliases:
                 return {"profile_id": panel.aliases[command]}
@@ -1042,13 +1090,13 @@ class ChannelSession(Conversation):
         return None
 
     async def _channel_command(self, channel, text, scope=None):
-        if not text.startswith(("!", "！")) or self.request["channel"]["name"] != "discord":
+        if not text.startswith(("!", "！")) or "commands" not in self.features:
             return False
         parts = text[1:].split(maxsplit=1)
         if not parts:
             return False
         name, value = parts[0], parts[1].strip() if len(parts) > 1 else ""
-        origin = next((p for p in self.profiles.values() if p.discord_channel_id == channel), None)
+        origin = next((p for p in self.profiles.values() if p.channel_id == channel), None)
         if not origin:
             return True
         async with self._changes:
@@ -1062,8 +1110,8 @@ class ChannelSession(Conversation):
                 self.output.enqueue(dict(type="text", channel=channel, text="未识别该选项，请使用 !panel 查看可用设置。"))
                 return True
             target = self.profiles[scope["profile"]] if scope is not None else origin
-            turn = TurnEnvelope("control", 0, CaptureSource.DISCORD_TEXT, target.profile_id,
-                                target.discord_channel_id, PlaybackSink.NONE)
+            turn = TurnEnvelope("control", 0, CaptureSource.CHANNEL_TEXT, target.profile_id,
+                                target.channel_id, PlaybackSink.NONE)
             try:
                 spec = self.agent_specs[target.profile_id]
                 if patch.keys() & {"model", "effort"} and spec["name"] not in ("cli", "chat_api"):

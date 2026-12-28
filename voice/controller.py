@@ -22,7 +22,6 @@ from .barge_evidence import is_filler_only, is_hallucination
 from .models import (
     LIVE_SOURCES,
     TEXT_SOURCES,
-    DISCORD_ATTACHMENT_PREFIX,
     CaptureSource,
     EventKind,
     PlaybackCursorSnapshot,
@@ -45,7 +44,7 @@ MAX_THINKING_CHARS = 4000
 THINKING_CONTEXT_TTL_S = 30.0
 REPLY_NOTICE_S = 8.0
 HOLD_WATCHDOG_S = 1.5
-_DISCORD_SOURCES = (CaptureSource.DISCORD_VOICE, CaptureSource.DISCORD_TEXT)
+_CHANNEL_SOURCES = (CaptureSource.CHANNEL_VOICE, CaptureSource.CHANNEL_TEXT)
 _CAPTURE_STATES = (VoiceState.LISTENING, VoiceState.FINALIZING_ASR)
 _HOLDABLE = (VoiceState.THINKING, VoiceState.SPEAKING, VoiceState.RECLAIMING)
 AppendStatus = Literal["accepted", "sealed", "stale"]
@@ -194,7 +193,7 @@ class _Interruption:
 
 
 @dataclass(frozen=True, slots=True)
-class _DiscordText:
+class _ChannelText:
     profile_id: str
     text: str
     caption: str
@@ -303,11 +302,11 @@ class _TurnState:
     notice_result: asyncio.Future[bool] | None = None
     notice_has_audio: bool = False
     started_speaking: bool = False
-    text_message: _DiscordText | None = None
+    text_message: _ChannelText | None = None
     context_input: str = ""
     speech_text: str | None = None
     voice_segments: tuple[tuple[str, str], ...] = ()
-    pending_attachments: list[_DiscordText] = field(default_factory=list)
+    pending_attachments: list[_ChannelText] = field(default_factory=list)
     finished_text: bool = False
     finished_audio: bool = False
     audio_stopped: bool = False
@@ -351,7 +350,7 @@ class _TurnState:
 
 
 class OutdoorWindow:
-    """Track how much idle time remains before Discord requires onset evidence."""
+    """Track how much idle time remains before a channel requires onset evidence."""
 
     def __init__(self, *, enabled: bool = False, window_s: float = 25):
         self.enabled = enabled
@@ -414,7 +413,7 @@ class SessionController:
                      Callable[[TurnEnvelope, dict[str, str]], None]
                      | Callable[[TurnEnvelope, dict[str, str], str | None], None] | None
                  ) = None,
-                 extensions=None,
+                 extensions=None, channel_label: str = "Discord",
                  turn_context: Callable[[TurnEnvelope, str], str] | None = None,
                  extra_context: Callable[[TurnEnvelope, str], Awaitable[str]] | None = None,
                  speech_available: Callable[[], bool] = lambda: True,
@@ -429,6 +428,7 @@ class SessionController:
                  tts_skill: Callable[[], TTSSkill | None] | None = None):
         if asr is None and chunk_asr is None:
             raise ValueError("An ASR callback is required")
+        self._channel_label = channel_label
         self._asr = asr
         self._chunk_asr = chunk_asr
         self._get_engine_token = asr_engine_token
@@ -477,7 +477,7 @@ class SessionController:
             raise ValueError("录音时长必须为正")
         self._max_pcm = capture_limit_s * RATE * 2 if capture_limit_s else None
         self._speed = playback_speed
-        self._guard = {PlaybackSink.PC: pc_guard_ms, PlaybackSink.DISCORD: discord_guard_ms,
+        self._guard = {PlaybackSink.PC: pc_guard_ms, PlaybackSink.CHANNEL: discord_guard_ms,
                        PlaybackSink.NONE: 0}
         for guard in self._guard.values():
             PlaybackCursor(speed=playback_speed, guard_ms=guard)
@@ -491,7 +491,7 @@ class SessionController:
         self._retiring_tts: set[asyncio.Task[None]] = set()
         self._pending_reactions: dict[str, list[tuple[str, str]]] = {}
         self._pending_thinking: dict[str, tuple[float, _ThinkingContext]] = {}
-        self._deferred_texts: deque[_DiscordText] = deque()
+        self._deferred_texts: deque[_ChannelText] = deque()
         self._session_resets: Counter[str] = Counter()
         self._epochs: Counter[str] = Counter()
         self._session_reset_seq = 0
@@ -513,7 +513,7 @@ class SessionController:
     def discord_conversation(self) -> bool:
         active = self._active
         return bool(self._closed or self._deferred_texts or
-                    active and not active.is_notice and active.envelope.capture_source in _DISCORD_SOURCES)
+                    active and not active.is_notice and active.envelope.capture_source in _CHANNEL_SOURCES)
 
     @property
     def notice_idle_key(self) -> tuple[int, int] | None:
@@ -680,14 +680,14 @@ class SessionController:
             profile = self._profiles[profile_id]
             if not self._speech_available():
                 sink = PlaybackSink.NONE
-            elif sink is None and source == CaptureSource.DISCORD_TEXT:
+            elif sink is None and source == CaptureSource.CHANNEL_TEXT:
                 sink = self._resolve_text_sink(profile)
             elif sink is None:
                 sink = {CaptureSource.DESKTOP_PTT: PlaybackSink.PC, CaptureSource.MICROPHONE: PlaybackSink.PC,
                         CaptureSource.DESKTOP_TEXT: PlaybackSink.PC,
-                        CaptureSource.DISCORD_VOICE: PlaybackSink.DISCORD}[source]
+                        CaptureSource.CHANNEL_VOICE: PlaybackSink.CHANNEL}[source]
             envelope = TurnEnvelope(uuid4().hex, self._generation, source, profile_id,
-                                    profile.discord_channel_id, sink)
+                                    profile.channel_id, sink)
         active = _TurnState(envelope, PlaybackCursor(
             speed=self._speed, guard_ms=self._guard[envelope.playback_sink],
         ), prior.driver if prior else self._driver_for_profile(profile_id),
@@ -719,7 +719,7 @@ class SessionController:
         if self._journal is None:
             return
         active = self._owns(turn)
-        if active is not None and turn.capture_source != CaptureSource.DISCORD_TEXT:
+        if active is not None and turn.capture_source != CaptureSource.CHANNEL_TEXT:
             engine_name = (
                 active.asr_protocol.engine
                 if active.asr_protocol is not None and active.asr_protocol.engine
@@ -812,38 +812,38 @@ class SessionController:
         return (self._state == VoiceState.THINKING and old.can_coalesce and bool(old.transcript)
                 and not old.finished_text and not old.started_speaking
                 and old.envelope.profile_id == profile_id and (
-                    old.envelope.capture_source in _DISCORD_SOURCES and source in _DISCORD_SOURCES
+                    old.envelope.capture_source in _CHANNEL_SOURCES and source in _CHANNEL_SOURCES
                     or old.envelope.capture_source == source == CaptureSource.MICROPHONE
                 ))
 
     def _take_thinking(self, source: CaptureSource, profile_id: str) -> _ThinkingContext:
         pending = self._pending_thinking.pop(profile_id, None)
-        if (source in _DISCORD_SOURCES or source == CaptureSource.MICROPHONE) and pending and pending[0] > asyncio.get_running_loop().time():
+        if (source in _CHANNEL_SOURCES or source == CaptureSource.MICROPHONE) and pending and pending[0] > asyncio.get_running_loop().time():
             return pending[1]
         return _ThinkingContext()
 
     def _continue_thinking(self, old: _TurnState) -> _ThinkingContext:
         message = old.text_message
-        fragment = (message.caption or "用户发送了 Discord 附件。") if message else old.transcript
+        fragment = (message.caption or f"用户发送了 {self._channel_label} 附件。") if message else old.transcript
         return old.thinking.append(
             old.envelope.turn_id,
             fragment,
             message.attachment_notice if message else "",
             message.attachment_paths if message else (),
             occurred=message.sent if message else old.received,
-            delayed=(old.envelope.capture_source == CaptureSource.DISCORD_VOICE
+            delayed=(old.envelope.capture_source == CaptureSource.CHANNEL_VOICE
                      and old.reply_started is not None and time.monotonic() - old.reply_started >= 8),
             asr_protocol=old.asr_protocol if message is None else None,
             asr_skill=old.asr_skill if message is None else None,
         )
 
     def _capture(self, source: CaptureSource, preroll: bytes, *, profile_id: str) -> TurnEnvelope:
-        if self._extensions and source == CaptureSource.DISCORD_VOICE:
-            self._extensions.activity(self._profiles[profile_id].discord_channel_id, owner=True, voice=True)
+        if self._extensions and source == CaptureSource.CHANNEL_VOICE:
+            self._extensions.activity(self._profiles[profile_id].channel_id, owner=True, voice=True)
         old = self._active
         interruption: _Interruption | None = None
         thinking = self._take_thinking(source, profile_id)
-        attachments: list[_DiscordText] = []
+        attachments: list[_ChannelText] = []
         suspended_reply = None
         if old is not None:
             # A VAD commitment only warrants recording. It may still turn out
@@ -851,7 +851,7 @@ class SessionController:
             # request alive, including any tool results, until input is accepted.
             if (self._state == VoiceState.THINKING and old.dialogue_request and old.can_coalesce
                     and not old.started_speaking and not old.control_revoked and not old.context_retired
-                    and old.envelope.capture_source == source == CaptureSource.DISCORD_VOICE
+                    and old.envelope.capture_source == source == CaptureSource.CHANNEL_VOICE
                     and old.envelope.profile_id == profile_id):
                 suspended_reply = old
                 old.suspended = asyncio.Event()
@@ -904,7 +904,7 @@ class SessionController:
         return active.envelope
 
     async def begin_capture(self, source: CaptureSource, preroll: bytes = b"") -> TurnEnvelope:
-        """Explicit capture claim, such as desktop PTT down or an idle Discord onset."""
+        """Explicit capture claim, such as desktop PTT down or an idle channel onset."""
         if source in TEXT_SOURCES:
             raise ValueError("A text message cannot claim the voice capture floor")
         async with self._lock:
@@ -919,13 +919,13 @@ class SessionController:
             return self._capture(source, preroll, profile_id=self._selected_profile)
 
     async def record_reaction(self, discord_channel_id: str, emoji: str, target_excerpt: str = "") -> bool:
-        """Silently queue a Discord message reaction to attach to the next turn's prompt."""
+        """Silently queue a channel message reaction to attach to the next turn's prompt."""
         clean_emoji = (emoji or "").strip()
         if not clean_emoji:
             return False
         async with self._lock:
             profile = next((p for p in self._profiles.values()
-                            if p.discord_channel_id == discord_channel_id), None)
+                            if p.channel_id == discord_channel_id), None)
             if profile is None or profile.profile_id in self._session_resets:
                 return False
             excerpt = " ".join((target_excerpt or "").split())[:100]
@@ -952,17 +952,19 @@ class SessionController:
 
     async def submit_text(self, discord_channel_id: str, text: str, *, has_attachments: bool = False,
                           attachment_paths: Sequence[str] = (),
-                          discord_message_id: str | None = None, owner_direct=False, origin_id=None,
+                          message_id: str | None = None, discord_message_id: str | None = None, owner_direct=False, origin_id=None,
                           authored=None, forwarded=False,
                           initiative_reply_id: str | None = None, quoted_reply_id: str | None = None) -> TurnEnvelope | None:
         """Return the owning turn, or None when an active capture defers the message."""
+        if message_id is None:
+            message_id = discord_message_id
         async with self._lock:
             if self._closed:
                 raise RuntimeError("Session controller is closed")
             profile = next((p for p in self._profiles.values()
-                            if p.discord_channel_id == discord_channel_id), None)
+                            if p.channel_id == discord_channel_id), None)
             if profile is None:
-                raise ValueError("Discord channel is not configured for voice turns")
+                raise ValueError("Channel is not configured for voice turns")
             if profile.profile_id in self._session_resets:
                 raise SessionResetInProgress("Session reset in progress")
             legacy_notice, caption = split_discord_attachment(text)
@@ -970,35 +972,35 @@ class SessionController:
             missing_paths = tuple(dict.fromkeys(path for path in attachment_paths if path and path not in legacy_paths))
             notice = legacy_notice
             if missing_paths:
-                path_notice = f"{DISCORD_ATTACHMENT_PREFIX}，可用 read_file 查看：{' , '.join(missing_paths)}]"
+                path_notice = f"[用户通过 {self._channel_label} 发送了本地附件，可用 read_file 查看：{' , '.join(missing_paths)}]"
                 notice = "\n".join(filter(None, (notice, path_notice)))
             elif has_attachments and not notice:
-                notice = "[用户通过 Discord 发送了附件]"
-            message = _DiscordText(profile.profile_id, text, caption, notice, tuple(attachment_paths),
-                                   discord_message_id, owner_direct is True, initiative_reply_id,
+                notice = f"[用户通过 {self._channel_label} 发送了附件]"
+            message = _ChannelText(profile.profile_id, text, caption, notice, tuple(attachment_paths),
+                                   message_id, owner_direct is True, initiative_reply_id,
                                    quoted_reply_id=quoted_reply_id, origin_id=origin_id, authored=authored,
                                    forwarded=forwarded)
             active = self._active
             if active is not None:
                 turn = active.envelope
-                if (self._state in _CAPTURE_STATES or active.paused) and turn.discord_channel_id != discord_channel_id:
+                if (self._state in _CAPTURE_STATES or active.paused) and turn.channel_id != discord_channel_id:
                     # A separate text message keeps its own identity. A delayed
                     # request may never attest a foreground window.
                     self._deferred_texts.append(replace(message, independent=not notice))
                     return None
                 if self._state in _CAPTURE_STATES and notice and turn.capture_source in LIVE_SOURCES:
                     active.pending_attachments.append(message)
-                    self.record_diag(turn, "attached_to_voice", eou_reason=discord_message_id)
+                    self.record_diag(turn, "attached_to_voice", eou_reason=message_id)
                     return turn
             return self._start_text(message, fresh=not notice)
 
-    def _start_text(self, message: _DiscordText, *, fresh: bool = False) -> TurnEnvelope:
+    def _start_text(self, message: _ChannelText, *, fresh: bool = False) -> TurnEnvelope:
         self.interaction_seq += 1
-        source = CaptureSource.DISCORD_TEXT
+        source = CaptureSource.CHANNEL_TEXT
         profile_id = message.profile_id
         thinking = self._take_thinking(source, profile_id)
         interruption = None
-        attachments: list[_DiscordText] = []
+        attachments: list[_ChannelText] = []
         old = self._active
         if old is not None:
             if self._can_continue_thinking(old, source, profile_id):
@@ -1455,9 +1457,9 @@ class SessionController:
             profile_id = self._selected_profile
             if (self.notice_idle_key is None or (current is not None and not current())
                     or not self._speech_available()
-                    or self._resolve_text_sink(self._profiles[profile_id]) != PlaybackSink.DISCORD):
+                    or self._resolve_text_sink(self._profiles[profile_id]) != PlaybackSink.CHANNEL):
                 return None
-            active = self._active = self._allocate(CaptureSource.DISCORD_TEXT, profile_id, sink=PlaybackSink.DISCORD)
+            active = self._active = self._allocate(CaptureSource.CHANNEL_TEXT, profile_id, sink=PlaybackSink.CHANNEL)
             active.is_notice = True
             active.notice_result = result
             active.can_coalesce = False
@@ -1470,7 +1472,7 @@ class SessionController:
     def _launch_reply(self, active: _TurnState, *, voice_command: VoiceCommand | None = None) -> None:
         self._state = VoiceState.THINKING
         active.dialogue_request = voice_command is None
-        if (active.dialogue_request and active.envelope.capture_source in _DISCORD_SOURCES
+        if (active.dialogue_request and active.envelope.capture_source in _CHANNEL_SOURCES
                 and hasattr(self._output, "publish_progress")):
             active.progress_task = self._task(self._slow_reply(active))
         active.reply_started = time.monotonic()
@@ -1526,7 +1528,7 @@ class SessionController:
                 active.interruption = None
                 active.speech_text = ""
                 active.envelope = replace(active.envelope, profile_id=pid,
-                                          discord_channel_id=self._profiles[pid].discord_channel_id)
+                                          discord_channel_id=self._profiles[pid].channel_id)
             # The driver was bound when capture began; rebind to the freshly applied provider.
             active.driver = self._driver_for_profile(active.envelope.profile_id)
             if reset or result.reset_context:
@@ -1591,7 +1593,7 @@ class SessionController:
                 for emoji, excerpt in reactions
             ]
             note = (
-                "[Discord 互动提示：在上一轮到这一轮之间，用户在文字频道给你的消息点了反应：\n"
+                f"[{self._channel_label} 互动提示：在上一轮到这一轮之间，用户在文字频道给你的消息点了反应：\n"
                 + "\n".join(lines)
                 + "\n（自然知道即可，不必生硬复述）]"
             )
@@ -1654,7 +1656,7 @@ class SessionController:
                     direct=not (fragments or control_remainder) and (
                         (message.owner_direct and not message.independent and not attachment_blocks
                          and not message.quoted_reply_id) if message
-                        else turn.capture_source == CaptureSource.DISCORD_VOICE and self.can_control(turn)),
+                        else turn.capture_source == CaptureSource.CHANNEL_VOICE and self.can_control(turn)),
                 )
                 extension = await self._extensions.before(turn, incoming)
                 await active.wait_for_input()
@@ -1705,7 +1707,7 @@ class SessionController:
                         await active.wait_for_input()
                         if self._active is not active:
                             return
-                        if delta and turn.playback_sink == PlaybackSink.DISCORD:
+                        if delta and turn.playback_sink == PlaybackSink.CHANNEL:
                             active.observe_text(delta)
                         if self._extensions:
                             if delta:
@@ -1813,7 +1815,7 @@ class SessionController:
                     await active.wait_for_input()
                     if event.kind == EventKind.TTS_DONE and not exhausted:
                         raise RuntimeError("合成流未读完剩余文本就结束了")
-                    if event.kind == EventKind.ERROR and await self.stop_discord_audio(turn, "tts_error"):
+                    if event.kind == EventKind.ERROR and await self.stop_channel_audio(turn, "tts_error"):
                         return
                     if not await self.handle_event(event):
                         break
@@ -1823,7 +1825,7 @@ class SessionController:
             if active.audio_stopped:
                 return
             await active.wait_for_input()
-            if not await self.stop_discord_audio(turn, "tts_error"):
+            if not await self.stop_channel_audio(turn, "tts_error"):
                 await self.handle_event(StreamEvent.for_turn(turn, EventKind.ERROR, text=str(error)))
 
     def _publish(self, active: _TurnState, parsed: ParsedDelta, *,
@@ -1854,7 +1856,7 @@ class SessionController:
                 final = active.finished_text = event.kind == EventKind.LLM_DONE
                 if active.llm is asyncio.current_task():
                     active.releasing = ""
-                streaming = self._flush_opening and active.envelope.playback_sink == PlaybackSink.DISCORD
+                streaming = self._flush_opening and active.envelope.playback_sink == PlaybackSink.CHANNEL
                 dialogue = active.interaction.dialogue if active.interaction else None
                 parsed = active.parser.finish() if final else active.parser.feed(
                     event.text, flush_opening=self._flush_opening and active.tts is None,
@@ -1884,7 +1886,10 @@ class SessionController:
             return True
 
     async def stop_discord_audio(self, turn: TurnEnvelope, reason: str) -> bool:
-        if turn.capture_source != CaptureSource.DISCORD_TEXT or turn.playback_sink != PlaybackSink.DISCORD:
+        return await self.stop_channel_audio(turn, reason)
+
+    async def stop_channel_audio(self, turn: TurnEnvelope, reason: str) -> bool:
+        if turn.capture_source != CaptureSource.CHANNEL_TEXT or turn.playback_sink != PlaybackSink.CHANNEL:
             return False
         return await self.stop_output(turn, reason)
 

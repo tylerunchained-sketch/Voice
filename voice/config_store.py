@@ -183,7 +183,7 @@ def _read_backup(settings, name):
                                "t3/projects", "audio", "dictation", "cli/presets", "snippets"}
     before, after = data["before"], data["after"]
     if (not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys()
-            or any(key not in allowed and not re.fullmatch(r"options/(?:tts|asr|agent|channel|extension)/[^/\\]+", key)
+            or any(key not in allowed and not re.fullmatch(r"options/(?:tts|asr|agent|channel|channel_access|extension)/[^/\\]+", key)
                    for key in before)
             or any(value is not None and type(value) not in (bool, str, int)
                    for entry in (before, after) for value in entry.values())):

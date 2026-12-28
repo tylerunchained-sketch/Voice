@@ -53,6 +53,7 @@ class VoicePanel(QMainWindow):
         self._channel_state = ""
         self._can_post = False
         self._bridge_discord = None
+        self._bridge_plugin = None
         self._posting = self._typed = None
         self._outbox = deque()
         self._advance = False
@@ -380,9 +381,7 @@ class VoicePanel(QMainWindow):
                 self._switch_row(card, "启动时加载", "打开 Voice 时提前准备当前引擎。", preload)
             self._picker_widgets[kind] = buttons
             if kind == "channel":
-                self.auto_connect_discord = self._switch("auto_connect_discord", "启动时自动连接 Discord", False)
-                self._switch_row(card, "启动时自动连接 Discord", "选用 Discord 时生效。手动断开后，本次运行不再自动连接。",
-                                 self.auto_connect_discord)
+                self._channel_access_controls(card)
             if kind == "asr":
                 self.setup_asr = _button("准备 Qwen3-ASR 本地模型…", self._quick_asr)
                 card.addWidget(self.setup_asr)
@@ -508,6 +507,54 @@ class VoicePanel(QMainWindow):
             page = self.pages.widget(self._page_keys.index("settings"))
             QTimer.singleShot(0, self, lambda: page.ensureWidgetVisible(self.tts_card))
 
+    def _channel_access_controls(self, card):
+        def section():
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            card.addWidget(widget)
+            return widget, layout
+
+        self._discord_access, discord = section()
+        self.auto_connect_discord = self._switch("auto_connect_discord", "启动时自动连接 Discord", False)
+        self._switch_row(discord, "启动时自动连接 Discord", "选用 Discord 时生效。手动断开后，本次运行不再自动连接。",
+                         self.auto_connect_discord)
+        self._plugin_access, plugin = section()
+        self.auto_connect_plugin = _Switch("启动时自动连接此渠道")
+        self.channel_extensions = _Switch("允许此渠道使用扩展")
+        self._switch_row(plugin, "启动时自动连接此渠道", "仅在选用此插件时生效。", self.auto_connect_plugin)
+        self._switch_row(plugin, "允许此渠道使用扩展", "支持时可使用已启用的陪伴等扩展，包括主动发送。更改渠道配置后需重新授权。",
+                         self.channel_extensions)
+        self.auto_connect_plugin.clicked.connect(lambda checked: self._set_channel_access("auto_connect", checked))
+        self.channel_extensions.clicked.connect(lambda checked: self._set_channel_access("extensions", checked))
+        self.channel.currentIndexChanged.connect(self._show_channel_access)
+        self._show_channel_access()
+
+    def _show_channel_access(self):
+        name = self.channel.currentData()
+        plugin = bool(name and name != "discord")
+        self._discord_access.setVisible(not plugin)
+        self._plugin_access.setVisible(plugin)
+        if plugin:
+            access = configuration.values(self.settings, "channel_access." + name)
+            self.auto_connect_plugin.setChecked(access["auto_connect"])
+            self.channel_extensions.setChecked(access["extensions"])
+
+    def _set_channel_access(self, key, checked):
+        name = self.channel.currentData()
+        if not name or name == "discord":
+            return
+        try:
+            changes = configuration.plan(self.settings, {"channel_access." + name: {key: checked}})
+        except ValueError as error:
+            self._notify(str(error))
+            self._show_channel_access()
+            return
+        if self._store(changes):
+            self.apply_config_change(changes)
+        else:
+            self._show_channel_access()
+
     def _extensions(self, page):
         names = plugins.names("extension")
         for name in names:
@@ -557,17 +604,23 @@ class VoicePanel(QMainWindow):
         from .addons import installed
 
         self._film_label()
-        if self.service.bridge is None or self._bridge_discord is None:
+        if self.service.bridge is None or (self._bridge_discord is None and self._bridge_plugin is None):
             self._notify("扩展设置已保存。")
             return
-        specs = installed(self.settings)
         current = self.spec("channel")
-        if specs and (current["name"] != "discord" or current["options"] != self._bridge_discord):
+        if self._bridge_plugin is not None:
+            allowed = (current == self._bridge_plugin and
+                       configuration.values(self.settings, "channel_access." + current["name"])["extensions"])
+            if not allowed:
+                self._bridge_plugin = None
+        else:
+            allowed = current["name"] == "discord" and current["options"] == self._bridge_discord
+        if not allowed:
             # Never authorize a new audience while a different channel is still connected.
             self.service.bridge_control("extensions", extensions={})
-            self._notify("频道设置已变化。已暂停原连接上的扩展，重新连接后将使用新设置。")
+            self._notify("频道配置或授权已变化。已暂停原连接上的扩展，重新连接后将使用新设置。")
             return
-        self.service.bridge_control("extensions", extensions=specs)
+        self.service.bridge_control("extensions", extensions=installed(self.settings))
 
     def _extension_panel(self, name):
         from .addons import identity
@@ -694,6 +747,8 @@ class VoicePanel(QMainWindow):
                     return
                 if kind == "agent":
                     self._refresh_choices()
+                if kind == "channel":
+                    self._show_channel_access()
                 if key == option_key("tts", "breeze"):
                     self._sync_breeze()
                 self._notify("设置已保存")
@@ -957,10 +1012,19 @@ class VoicePanel(QMainWindow):
                     self._loading_kind = None
         if option_key("tts", "breeze") in changed:
             self._sync_breeze()
-        if self.service.bridge is not None and ("channel" in changed or any(k.startswith("options/channel/") for k in changed)):
+        channel_changed = "channel" in changed or any(k.startswith("options/channel/") for k in changed)
+        access_changed = option_key("channel_access", self.channel.currentData() or "") in changed
+        if channel_changed or access_changed:
+            self._show_channel_access()
+        if self.service.bridge is not None and channel_changed:
             self._notify("已保存新的渠道设置。当前连接和发送对象保持不变，重新连接后切换。")
-        if any(key.startswith("options/extension/") for key in changed):
+        if (any(key.startswith("options/extension/") for key in changed)
+                or self._bridge_plugin is not None and (channel_changed or access_changed)
+                and (self._bridge_plugin != self.spec("channel") or not self.channel_extensions.isChecked())):
             self._refresh_extensions()
+        elif (access_changed and self.service.bridge is not None and self._bridge_plugin is None
+              and self.channel_extensions.isChecked()):
+            self._notify("已保存授权，重新连接后生效。")
         if "agent" in changed or "cli/presets" in changed or any(k.startswith("options/agent/") for k in changed):
             self._refresh_choices()
         if "t3/projects" in changed:
@@ -1305,7 +1369,12 @@ class VoicePanel(QMainWindow):
             settings["asr_unloaded"] = self._asr_unloaded
             channel = settings["channel"]
             self._bridge_discord = dict(channel["options"]) if channel["name"] == "discord" else None
-            if channel["name"] == "discord" and settings["agent"]["name"]:
+            self._bridge_plugin = None
+            if (channel["name"] and channel["name"] != "discord" and settings["agent"]["name"]
+                    and configuration.values(self.settings, "channel_access." + channel["name"])["extensions"]):
+                self._bridge_plugin = channel
+                settings["channel_extensions"] = True
+            if (self._bridge_discord is not None or self._bridge_plugin is not None) and settings["agent"]["name"]:
                 from .addons import installed
                 settings.update(extensions=installed(self.settings), profile_name=configuration.profile_name())
             if (channel["name"] == "discord" and channel["options"].get("use_presets") is True
@@ -1388,6 +1457,7 @@ class VoicePanel(QMainWindow):
         if kind in ("done", "stopped", "error"):
             self.channel_controls.clear()
             self._bridge_discord = None
+            self._bridge_plugin = None
             self._channel_state = ""
             self._can_post = False
             note = event.get("text") or "渠道已断开"
@@ -1781,14 +1851,16 @@ class VoicePanel(QMainWindow):
         self.background = Background(self)
         self._refresh()
         self._preload()
-        if (self.auto_connect_discord.isChecked() and self.channel.currentData() == "discord"
-                and self.service.bridge is None):
+        name = self.channel.currentData()
+        auto = self.auto_connect_discord if name == "discord" else self.auto_connect_plugin
+        if name and auto.isChecked() and self.service.bridge is None:
             try:
                 self._request("connect")
             except Exception as error:
                 self._channel_state = ""
                 self._bridge_discord = None
-                self._notify(f"Discord 自动连接失败，请检查渠道配置后重试。{error}")
+                self._bridge_plugin = None
+                self._notify(f"{self.channel.currentText()} 自动连接失败，请检查渠道配置后重试。{error}")
 
     def shutdown(self):
         if self._closed:

@@ -11,6 +11,7 @@ import sqlite3
 import time
 
 from ..books.files import check_directory
+from ..channel_ids import ChannelIds
 from ._turn import permitted
 
 
@@ -73,16 +74,6 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def snowflake(value):
-    return isinstance(value, str) and bool(re.fullmatch("[1-9][0-9]{15,19}", value))
-
-
-def message_time(row):
-    # Prefer the gateway time if consistent with the local dispatch interval.
-    created = ((int(row["message"]) >> 22) + 1420070400000) / 1000
-    return created if abs(created - row["claimed"]) <= 60 else row["confirmed"] or row["claimed"]
-
-
 def topics_used(db, day):
     return db.execute("""SELECT count(*) FROM runs WHERE day=? AND kind NOT IN ('game','chat')
                       AND result <> 'no_topic'""", (day,)).fetchone()[0]
@@ -96,7 +87,8 @@ def local(path, *, directory=False):
 
 
 class Journal:
-    def __init__(self, root: Path, options: dict, *, library=None, memory=None, clock=time.time):
+    def __init__(self, root: Path, options: dict, *, library=None, memory=None, clock=time.time, ids=ChannelIds()):
+        self.ids = ids
         self.root = Path(root).absolute()
         check_directory(self.root, create=True)
         self.path = self.root / "solitude.sqlite"
@@ -185,7 +177,7 @@ class Journal:
                 or self.options.get("questions") is not True):
             return None
         fields = {k: self.options.get(k) for k in ("guild_id", "user_id", "channel_id")}
-        if all(map(snowflake, fields.values())) and len(set(fields.values())) == 3:
+        if self.ids.target(fields):
             return fields
 
     def allowed(self, audience, kind):

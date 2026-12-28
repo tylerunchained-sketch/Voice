@@ -27,9 +27,10 @@ def installed(settings):
 
 
 def identity(settings):
-    options = values(settings, "channel.discord")
-    return dict(profile=profile_name(), discord={k: options.get(k, "") for k in
-                ("guild", "user", "channel", "profiles", "default_profile", "mode", "voice")})
+    from .channel_api import extension_identity
+
+    name = settings.value("channel", "", type=str) or "discord"
+    return extension_identity(name, values(settings, "channel." + name), profile_name())
 
 
 def commands_for_addons(commands):

@@ -22,7 +22,7 @@ CALLS = {
     "extension": {"open": (1, ("options", "identity"))},
     "channel": {"events": (0, ()), "deliver": (1, ())},
 }
-STREAMS = {"stream_turn", "stream_reply", "stream_context", "stream_pcm", "events"}
+STREAMS = {"stream_turn", "stream_reply", "stream_context", "stream_pcm", "events", "attachment_chunks"}
 FIELD_TYPES = {"string", "text", "file", "directory", "int", "float", "bool", "choice"}
 
 
@@ -88,7 +88,7 @@ def check_contract(kind, name):
     optional.update({"agent": {"interrupt_turn": 1},
                      "asr": {"asr_protocol": 0, "asr_skill": 0},
                      "tts": {"cancel_and_retire": 1, "tts_protocol": 0, "tts_skill": 0},
-                     "channel": {"send_event": 1}}.get(kind, {}))
+                     "channel": {"send_event": 1, "attachment_chunks": 2, "attachment_link": 2}}.get(kind, {}))
     for method, nargs in optional.items():
         if hasattr(engine, method):
             check_method(engine, method, nargs)
@@ -96,6 +96,9 @@ def check_contract(kind, name):
         raise TypeError("fields() 必须同步返回配置项")
     fields = list(engine.fields()) if hasattr(engine, "fields") else []
     report = {"kind": kind, "name": name, "methods": methods, "fields": check_fields(fields)}
+    if kind == "channel":
+        from voice.channel_api import capabilities
+        report["capabilities"] = sorted(capabilities(engine, name))
     if kind == "asr":
         from voice.asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_for
 

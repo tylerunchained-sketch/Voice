@@ -1,4 +1,4 @@
-"""Persist Voice reminders and deliver due occurrences through Discord."""
+"""Persist Voice reminders and deliver due occurrences through the bound channel."""
 
 from .clock import time_label, zone
 import asyncio
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as wall_time, timedelta
 
 
+from .channel_ids import ChannelIds
 from .turn_journal import TurnJournal
 
 
@@ -129,7 +130,8 @@ class NotDispatched(Exception):
 
 
 class ReminderStore:
-    def __init__(self, journal: TurnJournal):
+    def __init__(self, journal: TurnJournal, *, ids=ChannelIds()):
+        self.ids = ids
         self._db = journal.connection
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS reminders (
@@ -205,7 +207,7 @@ class ReminderStore:
     def _cancel(self, value: object, voice_pending: tuple[int, ...], *, profile=None) -> ReminderResult:
         if value != "all" and (type(value) is not int or not 0 < value <= 2**63 - 1):
             raise ValueError("请提供提醒的编号，或指定 all")
-        # A one-shot may have already reached Discord while its speech waits for the floor.
+        # A one-shot may have already reached the channel while its speech waits for the floor.
         marks = ",".join("?" for _ in voice_pending)
         eligibility = "status='pending'"
         if marks:
@@ -349,10 +351,11 @@ class ReminderStore:
             lines.append("最近一小时送达：")
             lines.extend(f"- #{rid} {_display_time(due, now)} · {text}" for rid, due, text in recent)
         if intent or pending:
+            destination = " Discord @用户" if self.ids.discord else "绑定的文字频道发送提醒"
             lines.append(
                 "Voice 现在已支持可靠提醒，以这里的状态和规则为准。需要设置或取消时，把下面格式的隐藏标记"
                 "放在回复最开头，替换示例值。只有输出标记才算提交，Voice 会确认结果。"
-                "上面待响列表里的已经设好，不要重复提交；修改就先取消旧编号再重新添加。不要使用内置 schedule 工具。到点会在 Discord @用户，在语音频道里也会等他空闲后轻声念。"
+                f"上面待响列表里的已经设好，不要重复提交；修改就先取消旧编号再重新添加。不要使用内置 schedule 工具。到点会在{destination}，在语音频道里也会等他空闲后轻声念。"
                 "text 直接写到点要对他说的话。支持一次性和每天重复，每天请在 add 里加入 \"repeat\":\"daily\"。"
                 "取消时用真实编号，全部取消用 \"id\":\"all\"。\n" + REMINDER_MARKERS
             )
@@ -428,8 +431,8 @@ class ReminderScheduler:
                                                      f"{minutes} 分钟" if minutes else "") if part)
                 message += f"（这条是{when}的，迟到了 {delay}）"
             receipt = await self._send_text(reminder, message)
-            if not isinstance(receipt, str) or not re.fullmatch("[1-9][0-9]{15,19}", receipt):
-                raise RuntimeError("Discord did not confirm the reminder")
+            if not self.store.ids.valid(receipt):
+                raise RuntimeError("Channel did not confirm the reminder")
             self.store.delivered(reminder, self._clock(), receipt)
             self._retry.pop(reminder.notice_id, None)
         except NotDispatched:

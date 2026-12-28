@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 
+from .channel_ids import ChannelIds
+
 
 SITES = ("bilibili", "youtube", "xiaohongshu", "reddit", "x")
 
@@ -15,7 +17,7 @@ def fields():
         return dict(key=key, type="bool", label=label, default=default, **more)
 
     return [
-        flag("enabled", "启用陪伴扩展", section="基本", hint="应用于 Discord 指定用户。首次使用自动创建空白资料。"),
+        flag("enabled", "启用陪伴扩展", section="基本", hint="应用于所选渠道的指定用户。首次使用自动创建空白资料。"),
         dict(key="name", label="助手称呼", default="助手"),
         dict(key="timezone", format="timezone", label="时区（留空使用系统设置）",
              hint="使用 IANA 名称，例如 Europe/London。日记、提醒和联系时间按此设置计算。"),
@@ -121,15 +123,25 @@ class Bindings:
     identity: dict
 
     def __post_init__(self):
-        from voice.discord_settings import pairs
+        from voice.channel_settings import pairs
 
-        cfg = self.identity["discord"]
+        if "channel" in self.identity:
+            from voice.models import valid_channel_id
+            cfg = self.identity["channel"]
+            if ("discord" in self.identity or not valid_channel_id(cfg.get("name"))
+                    or cfg["name"] == "discord"):
+                raise ValueError("渠道身份无效。")
+            self.ids = ChannelIds(cfg["name"])
+        else:
+            cfg = self.identity["discord"]
+            self.ids = ChannelIds()
+        self.cfg = cfg
         default = cfg.get("default_profile", "").strip() or "default"
         self.channels = {default: cfg.get("channel", "").strip()}
         if cfg.get("mode") != "voice":
             for name, channel in pairs(cfg.get("profiles", ""), "文字频道").items():
                 if name in self.channels or channel in self.channels.values():
-                    raise ValueError("请先核对 Discord 的频道映射。")
+                    raise ValueError("请先核对渠道的频道映射。")
                 self.channels[name] = channel
         else:
             self.channels[default] = ""
@@ -140,11 +152,20 @@ class Bindings:
             raise ValueError("日常和读书必须选择不同的频道。")
         self.guild, self.user = (cfg.get(k, "").strip() for k in ("guild", "user"))
         self.target = dict(guild_id=self.guild, user_id=self.user, channel_id=self.channels.get(self.daily, ""))
-        self.audience = digest([self.identity.get("profile", ""), self.target, cfg.get("voice") if
-                                not self.target["channel_id"] else ""])
+        # Keep existing Discord workspaces and computer grants byte-for-byte.
+        scope = [self.identity.get("profile", ""), self.target, cfg.get("voice") if
+                 not self.target["channel_id"] else ""]
+        if not self.ids.discord:
+            scope.insert(0, self.ids.name)
+        self.audience = digest(scope)
         self.mapped = bool(self.user and self.guild and self.daily in self.channels
                            and (not self.reading or self.reading in self.channels)
                            and (self.target["channel_id"] or cfg.get("voice")))
+        if not self.ids.discord and self.mapped:
+            recipients = [self.guild, self.user, *self.channels.values()]
+            if cfg.get("mode") == "voice":
+                recipients = [self.guild, self.user, cfg.get("voice")]
+            self.mapped = all(map(self.ids.valid, recipients))
 
     def role(self, key):
         return "daily" if key == self.daily else "reading" if key == self.reading else "technical"
@@ -153,7 +174,7 @@ class Bindings:
     def computer_code(self):
         if not self.mapped:
             return ""
-        cfg = self.identity["discord"]
+        cfg = self.cfg
         # A rollback must never interpret a read/open grant as permission to write.
         return digest(["local-computer-read-open-v2", self.audience, self.daily, cfg.get("voice", ""), cfg.get("mode", "")])
 

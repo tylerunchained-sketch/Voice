@@ -283,7 +283,7 @@ class SharedView:
         return cap, snd, silent
 
     def _source(self, turn):
-        epoch = self.owner.watch_connection_id() if turn.capture_source == CaptureSource.DISCORD_VOICE else None
+        epoch = self.owner.watch_connection_id() if turn.capture_source == CaptureSource.CHANNEL_VOICE else None
         return turn.profile_id, turn.capture_source, self.ws.session(turn.profile_id), epoch
 
     def playing_context(self, turn, ctx):
@@ -598,7 +598,7 @@ class SharedView:
         once = command.kind == "screen_test"
         full = command.kind in ("screen_mode", "screen_test")
         pinned = command.kind == "active_game"
-        if pinned != bool(self.cfg["game_exe"]) or pinned != (turn.capture_source == CaptureSource.DISCORD_TEXT):
+        if pinned != bool(self.cfg["game_exe"]) or pinned != (turn.capture_source == CaptureSource.CHANNEL_TEXT):
             return False, "请核对当前的游戏程序或在已绑定的语音频道提出陪看请求。", {}
         minutes = 60 if full else int(command.value or "0")
         if not (0 <= minutes <= 60) or (pinned and not 1 <= minutes <= 10):
@@ -708,7 +708,7 @@ class SharedView:
     def _scope(self, turn):
         """Bind to one utterance, connection, foreground conversation and user stop generation."""
         key = turn.profile_id
-        voice = turn.capture_source == CaptureSource.DISCORD_VOICE
+        voice = turn.capture_source == CaptureSource.CHANNEL_VOICE
         identity = self.owner.connection_id(), self.serial, self.generation, self.ws.session(key)
         expires = monotonic() + 60
 
@@ -805,7 +805,7 @@ class SharedView:
         end = self.ended.get(key)
         if end and end[0] == self.ws.session(key):
             ctx.prefix.append("[上次陪看结束回执] " + end[1])
-        voice = turn.capture_source == CaptureSource.DISCORD_VOICE
+        voice = turn.capture_source == CaptureSource.CHANNEL_VOICE
         if voice and self.cfg["screen_watch"] and not self.cfg["game_exe"] and self._eligible(key):
             try:
                 if daily_view.normal_desktop() and (window := daily_view.maximized_foreground()):
@@ -951,7 +951,7 @@ class SharedView:
     def guidance(self, turn, incoming, ctx):
         if not (self.cfg["view"] and incoming.direct):
             return
-        voice = turn.capture_source == CaptureSource.DISCORD_VOICE
+        voice = turn.capture_source == CaptureSource.CHANNEL_VOICE
         version = self.owner.voice_version(turn.profile_id)
         has_recall = any(t["name"] == "recall_context" for t in ctx.tools)
         if not voice:
@@ -978,7 +978,8 @@ class SharedView:
                 "此旧会话调整截图或批量发送间隔时请调用 recall_context，topic 填 "
                 "陪看：{\"action\":\"configure\",\"target\":\"current\",\"capture_seconds\":20,\"send_seconds\":0,\"speech\":\"原话\"}。"
             )
-            ctx.prefix.append("[本人本轮 Discord 语音。本人请求陪看操作时先调用 voice_view 获取真实结果，再用你自己的话自然回复，"
+            label = "Discord " if self.ws.binding.ids.discord else "渠道"
+            ctx.prefix.append(f"[本人本轮 {label}语音。本人请求陪看操作时先调用 voice_view 获取真实结果，再用你自己的话自然回复，"
                               "讨论、引用、否定不执行。若本人要求打开再关闭、开一下就关、见到首帧即关，"
                               "或接着上文要求复测该功能，即使没提首帧也用 screen_test，"
                               "旧工具只有 screen 时用 screen，Voice 会核对原话。不要要求本人再说一遍关闭。"
@@ -988,7 +989,7 @@ class SharedView:
     def _run_configure(self, turn, incoming, ctx, explicit, *, target, capture_seconds, send_seconds, speech):
         denied = dict(ok=False, error="当前没有调整陪看间隔的授权。")
         key = turn.profile_id
-        voice = turn.capture_source == CaptureSource.DISCORD_VOICE
+        voice = turn.capture_source == CaptureSource.CHANNEL_VOICE
         live = getattr(ctx, "view_scope", None) or self._scope(turn)
         if (getattr(ctx, "_view_used", False) or ctx.responding or not incoming.direct
                 or incoming.forwarded or incoming.coalesced or incoming.attachment or not live()):
@@ -1059,7 +1060,7 @@ class SharedView:
             return dict(ok=True, action="status", state=self.state(key), message=self._description(key))
         live = getattr(ctx, "view_scope", None)
         if (getattr(ctx, "_view_used", False) or ctx.responding or not incoming.direct or not live or not live()
-                or turn.capture_source != CaptureSource.DISCORD_VOICE):
+                or turn.capture_source != CaptureSource.CHANNEL_VOICE):
             return denied
         target = args.get("target", "current")
         capture_seconds = args.get("capture_seconds", 0)
@@ -1259,7 +1260,7 @@ class SharedView:
         self._check_stop()
         if self.follow.target and (monotonic() >= self.follow.deadline or not daily_view.normal_desktop()
                                    or self.follow.source[2] != self.ws.session(self.follow.source[0])
-                                   or self.follow.source[1] == CaptureSource.DISCORD_VOICE
+                                   or self.follow.source[1] == CaptureSource.CHANNEL_VOICE
                                    and self.follow.source[3] != self.owner.watch_connection_id()):
             self.follow.clear()
             self.bound_window = None

@@ -178,6 +178,8 @@ async def stream_pcm(self, piece):
 
 ## 渠道
 
+从[多频道插件开发指南](channels.md)和[独立示例](../examples/channel/voice_room.py)开始。按需接入[附件与语音消息](channel-media.md)和[陪伴扩展](channel-companion.md)。第三方渠道在设置里可独立开启自动连接和授权扩展。
+
 只做一次性投递时实现 `deliver(text)`。用户点击「发送输入框文字到渠道」后，Voice 调用它并释放实例。双向渠道还需提供异步事件流 `events()`。只接收且没有选择 Agent 时，Voice 会展示收到的文字。实现主动回复时，Voice 优先调用 `send_event(event)`，对仅文字的渠道也可以只提供 `deliver(text)`。
 
 | 渠道传给 Voice 的事件 | 内容 |
@@ -190,7 +192,7 @@ async def stream_pcm(self, piece):
 | `reaction` | `emoji` 及可选的 `excerpt`、`channel` |
 | `cursor`、`drained` | `gen` 是播放编号，`ms` 是已播放毫秒数。前者报告进度，后者确认播放完成，失败时可带 `failed=True` |
 
-每个事件都是带 `type` 的字典。对多频道插件，可在实例上提供 `profiles`，将配置名映射到 `voice.models.ProfileConfig`，使用其中的 `discord_channel_id` 匹配 `channel`。这是现有类型里的字段名。
+每个事件都是带 `type` 的字典。对多频道插件，可在实例上提供 `profiles`，将配置名映射到 `voice.models.ProfileConfig`，使用 `ProfileConfig("work", channel_id="room-2")` 的 `channel_id` 匹配 `channel`。旧字段 `discord_channel_id` 仍然可用。
 
 - 文字回传形如 `{"type": "text", "channel": "channel", "text": "你好"}`。默认在回复完成后发送一次。设置 `partial_replies=True` 时可能收到带 `gen` 和 `final` 的全文快照，以及 `cancel_text`。应编辑同一条消息，避免重复发布。
 - 开启语音时设置实例属性 `voice_enabled=True`，按实际连接情况维护 `voice_active`。`send_event` 收到的 `pcm` 为 **48 kHz 双声道**有符号 16 位小端 PCM 字节，附播放编号 `gen`。处理同一编号的 `pause`、`resume`、`stop`、`end`，通过 `events()` 回报实际播放进度和完成状态。持续播放时及时反馈 `cursor` 才能让 Voice 控制缓冲。忽略已取消编号的迟到包。
@@ -220,7 +222,7 @@ async def stream_pcm(self, piece):
 
 `voice.v1.extension` 可以注册带有生命周期的可选功能。它与普通插件有同等的本机访问能力。内置示例是[官方陪伴扩展](companion.md)。安装后用 `python tools/check_plugin.py extension companion` 验证入口，不启动账号或模型。完整运行要求扩展从 `fields()` 返回 `enabled` 布尔开关，可再声明自己的设置。
 
-- 入口的 `async open(host, *, options, identity)` 返回当前连接实例。`identity` 只含配置标识和所选 Discord 受众及频道映射。实例在连接就绪时收到 `start()`，收到输入时收到 `activity(channel, owner=..., voice=...)`。
+- 入口的 `async open(host, *, options, identity)` 返回当前连接实例。`identity` 只含配置标识和所选渠道的受众及频道映射。实例在连接就绪时收到 `start()`，收到输入时收到 `activity(channel, owner=..., voice=...)`。
 - `async before(turn, incoming, context)` 可追加本轮输入、图片和工具。只将本人当轮表达作为指令或留存依据。转发、反应、附件和已经结束的请求不能授予操作权限。长任务和工具提交前应调用 `context.validate()`。观察会话和工具回调的实际契约见[扩展宿主](../voice/extension_host.py)。
 - `context.settle` 仅在当前模型回合成功结束且仍由当前用户控制时提交。若操作还需播放完毕或实际文字送达，使用 `context.on_done`。完整回合结果、已确认的消息、未送达及打断由 `context.finish` 接收。存储按角色、受众和会话分离，不能把排队和开始合成视为送达。
 - `reset(profile)` 只作用于对应会话。`async close()` 应撤销未完成的操作，取消后台工作并释放本机资源。更新设置会先撤销旧权限，再用相同渠道打开新实例。不可把历史草稿当作待重发请求。

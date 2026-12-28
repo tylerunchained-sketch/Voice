@@ -27,7 +27,7 @@ class Workspace:
         self.zone = resolve(self.options["timezone"])
         self.binding = binding = Bindings(self.options, identity)
         if active and not binding.mapped:
-            raise ValueError("请核对日常、读书频道与 Discord 已选用户。")
+            raise ValueError("请核对日常、读书频道与渠道已选用户。")
         self.base = binding.base
         self.audience = binding.audience
         self.root = self.base / "accounts" / self.audience
@@ -74,7 +74,8 @@ class Workspace:
                 "配置里的非空文字优先。日常和读书按账号绑定。请勿公开或提交这个目录。\n")
         self.books = Books(root, library=Path(cfg["library"]) if cfg["library"] else None)
         self._resources.callback(self.books.close)
-        self.solitude = Solitude(root, {**cfg, **self.binding.target}, library=self.books)
+        self.solitude = Solitude(root, {**cfg, **self.binding.target}, library=self.books,
+                                 ids=self.binding.ids)
         self._resources.callback(self.solitude.close)
         self.memory = Memory(root, experiences=self.solitude.experiences, visible_event=self.solitude.visible,
                              drafts=self.solitude.drafts, decline=self.solitude.decline)
@@ -87,7 +88,7 @@ class Workspace:
         self.memory.background = self._background() if self.active else ()
         self.journal = TurnJournal(root / "turns.sqlite3")
         self._resources.callback(self.journal.close)
-        self.reminders = ReminderStore(self.journal)
+        self.reminders = ReminderStore(self.journal, ids=self.binding.ids)
         self.journal.connection.executescript("""
             CREATE TABLE IF NOT EXISTS pending_resets (
                 slot TEXT PRIMARY KEY, room TEXT NOT NULL, previous TEXT NOT NULL

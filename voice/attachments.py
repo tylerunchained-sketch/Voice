@@ -1,5 +1,6 @@
-"""Explicit handling for direct attachments in messages from the selected Discord user."""
+"""Direct attachments only. The transport owns authorization and remote I/O."""
 import asyncio
+from contextlib import aclosing
 from pathlib import Path
 import re
 import tempfile
@@ -48,22 +49,31 @@ def _complete_image(response, path, written):
             and int.from_bytes(head[4:8], "little") + 8 == written)
 
 
-async def _save(client, url, attachment, directory):
+async def _write(chunks, attachment, directory, *, response=None):
+    size = attachment.get("size")
+    limit = 32 * 1024 * 1024
+    if response is None and size is not None:
+        if type(size) is not int or not 0 <= size <= limit:
+            raise ValueError("附件大小无效")
+        limit = size
     destination = directory / (uuid.uuid4().hex + "_" + _name(attachment))
     partial = None
     try:
-        async with client.stream("GET", url, follow_redirects=False) as response:
-            response.raise_for_status()
-            written = 0
-            with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as file:
-                partial = Path(file.name)
-                async for packet in response.aiter_bytes(chunk_size=131072):
-                    file.write(packet)
+        written = 0
+        with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as file:
+            partial = Path(file.name)
+            async with aclosing(chunks):
+                async for packet in chunks:
+                    if not isinstance(packet, bytes):
+                        raise TypeError("附件数据应为 bytes")
                     written += len(packet)
+                    if response is None and written > limit:
+                        raise ValueError("附件超出大小限制")
+                    file.write(packet)
                     await asyncio.sleep(0)
-            if (isinstance(attachment.get("size"), int) and written != attachment["size"]
-                    and not _complete_image(response, partial, written)):
-                raise ValueError("附件大小不符")
+        if (isinstance(size, int) and written != size
+                and (response is None or not _complete_image(response, partial, written))):
+            raise ValueError("附件大小不符")
         partial.rename(destination)
         partial = None
         return str(destination)
@@ -72,12 +82,25 @@ async def _save(client, url, attachment, directory):
             partial.unlink(missing_ok=True)
 
 
-async def prepare(event, mode, folder="", *, client=None):
+async def _save(client, url, attachment, directory):
+    async with client.stream("GET", url, follow_redirects=False) as response:
+        response.raise_for_status()
+        return await _write(response.aiter_bytes(chunk_size=131072), attachment, directory, response=response)
+
+
+async def _plugin_link(source, event, item):
+    url = httpx.URL(await source.attachment_link(event, item))
+    if url.scheme != "https" or not url.host or url.userinfo:
+        raise ValueError("附件链接无效")
+    return str(url)
+
+
+async def prepare(event, mode, folder="", source=None, *, client=None):
     """Keep the message useful even if some files expire. Never follow URLs found in message text."""
     files = event.get("attachments") or []
     if not files:
         return event.get("text") or "", (), []
-    if mode == "local" and client is None:
+    if source is None and mode == "local" and client is None:
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(45, connect=10)) as local:
             return await prepare(event, mode, folder, client=local)
     paths, warnings = [], []
@@ -88,13 +111,24 @@ async def prepare(event, mode, folder="", *, client=None):
         line = f"附件 · {name}" + (f"（{description}）" if description else "")
         try:
             if mode == "links":
-                line += " " + str(_link(item, event["channel"]))
+                if source is None:
+                    line += " " + str(_link(item, event["channel"]))
+                else:
+                    async with asyncio.timeout(45):
+                        line += " " + await _plugin_link(source, event, item)
             elif mode == "local":
                 if not folder or not Path(folder).is_dir():
                     raise ValueError("请先指定附件目录")
-                url = _link(item, event["channel"])
-                paths.append(await _save(client, url, item, Path(folder).resolve()))
-        except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError, httpx.InvalidURL):
+                if source is None:
+                    url = _link(item, event["channel"])
+                    paths.append(await _save(client, url, item, Path(folder).resolve()))
+                else:
+                    async with asyncio.timeout(45):
+                        chunks = source.attachment_chunks(event, item)
+                        paths.append(await _write(chunks, item, Path(folder).resolve()))
+        except Exception:
+            # Plugin SDKs have their own exception types. Never echo a signed URL
+            # or credentials from the exception. Cancellation still propagates.
             warnings.append(f"未能读取附件「{name}」，已保留说明，请检查目录或链接有效期。")
         lines.append(line)
     return "\n".join(filter(None, lines)), tuple(paths), warnings

@@ -24,7 +24,7 @@ def _stereo_pcm(x, volume):
     return stereo.tobytes()
 
 
-class DiscordResampler:
+class ChannelResampler:
     """24 to 48 kHz. Keep the original samples and interpolate only the midpoints."""
 
     # A windowed sinc centered halfway between samples needs 15 past and 16
@@ -48,6 +48,9 @@ class DiscordResampler:
         out[::2] = data[self.radius - 1:self.radius - 1 + count]
         out[1::2] = np.convolve(data, self.taps, mode="valid")
         return _stereo_pcm(out, volume)
+
+
+DiscordResampler = ChannelResampler
 
 
 def to_discord_pcm_48k_stereo(arr: np.ndarray, sr: int, volume: float = 0.85) -> bytes:

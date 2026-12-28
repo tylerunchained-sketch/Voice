@@ -290,6 +290,10 @@ def demo_plugin(target, cache, work):
     example.mkdir(parents=True)
     for name in ("LICENSE", "README.md", "pyproject.toml", "voice_demo.py"):
         shutil.copyfile(PROJECT / "examples/voice_demo" / name, example / name)
+    channel = target / "examples/channel"
+    channel.mkdir()
+    for name in ("pyproject.toml", "voice_room.py"):
+        shutil.copyfile(PROJECT / "examples/channel" / name, channel / name)
     vosk = target / "examples/vosk"
     vosk.mkdir()
     for name in ("pyproject.toml", "voice_vosk.py"):

@@ -270,6 +270,23 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self.settings.value("unrelated"), "keep")
         self.assertEqual(config.values(self.settings, "desktop")["speed"], 1.18)
 
+    def test_channel_access_is_scoped_to_the_plugin_and_bound_to_its_options(self):
+        group = "channel_access.fixture"
+        with patch("voice.plugins.names", side_effect=lambda kind: ["fixture", "discord"] if kind == "channel" else []):
+            groups = self.call("list")["groups"]
+            self.assertIn(group, groups)
+            self.assertNotIn("channel_access.discord", groups)
+            self.assertEqual(self.call("get", group)["values"], dict(auto_connect=False, extensions=False))
+            self.settings.setValue("options/channel/fixture", json.dumps(dict(user="a", secret="local")))
+            changed = self.call("set", group, "auto_connect=true", "extensions=true")
+            self.assertEqual(self.call("get", group)["values"], dict(auto_connect=True, extensions=True))
+            self.assertNotIn("local", self.settings.value("options/channel_access/fixture"))
+            self.assertFalse(config.values(self.settings, "desktop")["auto_connect_discord"])
+            self.settings.setValue("options/channel/fixture", json.dumps(dict(user="b", secret="local")))
+            self.assertEqual(self.call("get", group)["values"], dict(auto_connect=True, extensions=False))
+            self.call("undo", changed["undo_id"])
+            self.assertEqual(self.call("get", group)["values"], dict(auto_connect=False, extensions=False))
+
     def test_companion_watch_interval_settings_support_schema_set_get_and_undo(self):
         companion_dir = str(Path(__file__).resolve().parents[1] / "extensions/companion")
         if companion_dir not in sys.path:

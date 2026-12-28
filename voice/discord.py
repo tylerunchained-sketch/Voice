@@ -22,6 +22,8 @@ def _id(value, field):
 
 
 class Discord:
+    platform_label = "Discord"
+    capabilities = frozenset({"owner", "commands", "panel", "post", "extensions", "barge", "ready"})
     partial_replies = True
 
     def __init__(self):

@@ -69,8 +69,8 @@ class CompanionRuntime:
         self.screen = None
         try:
             if (host.target(self.daily) != self.binding.target
-                    or self.binding.channels != {k: p.discord_channel_id for k, p in host.profiles.items()}):
-                raise ValueError("Discord 频道映射与资料设置不一致。")
+                    or self.binding.channels != {k: p.channel_id for k, p in host.profiles.items()}):
+                raise ValueError("渠道映射与资料设置不一致。")
             self.managed = tuple(k for k in (self.daily, self.binding.reading) if k)
             self.messaged = [k for k in self.managed if self.binding.channels[k]]
             if self.opts["delivery_enabled"] and self.opts["questions"]:
@@ -107,7 +107,8 @@ class CompanionRuntime:
                                "sdk_error", "transport_retry", "session_restart", "destroyed", "attach_failed")):
             clean = detail if isinstance(detail, str) and re.fullmatch(r"[a-zA-Z0-9_:-]{1,40}", detail) else None
             self.ws.journal.record_diag(turn_id="", profile_id=self.binding.slot(self.daily),
-                                        source="discord_voice", sink="discord", action=reason,
+                                        source=self.binding.ids.source(voice=True),
+                                        sink=self.binding.ids.name, action=reason,
                                         eou_reason=clean)
 
     def connection_id(self):
@@ -184,7 +185,7 @@ class CompanionRuntime:
         spans = receipt.get("spans", [[0, len(text)]])
         if (not isinstance(ids, list) or not ids or ids[0] != receipt["message_id"]
                 or not isinstance(spans, list) or len(ids) != len(spans)
-                or not all(isinstance(n, str) and re.fullmatch("[1-9][0-9]{15,19}", n) for n in ids)
+                or not all(map(self.binding.ids.valid, ids))
                 or len(set(ids)) != len(ids)):
             return
         pieces = []
@@ -197,23 +198,25 @@ class CompanionRuntime:
                 return
             end = start + size
             piece = text[start:end]
-            if not piece.strip() or len(piece.encode("utf-16-le")) > 4000:
+            if not piece.strip() or (self.binding.ids.discord and len(piece.encode("utf-16-le")) > 4000):
                 return
             pieces.append(piece)
         if text[end:].strip():
             return
         remote = self.ws.journal.get_session(self.binding.slot(key), provider)
         for msg_id, content in zip(ids, pieces):
-            self._sent[msg_id] = None if msg_id in self._sent else (key, session, provider, remote, record, content)
+            index = msg_id if self.binding.ids.discord else (key, msg_id)
+            self._sent[index] = None if index in self._sent else (key, session, provider, remote, record, content)
         while len(self._sent) > 4096:
             self._sent.pop(next(iter(self._sent)))
 
     def _quoted(self, key, session, provider, incoming):
         if (not incoming.reply_id or incoming.attachment or incoming.forwarded or incoming.coalesced
-                or not re.fullmatch("[1-9][0-9]{15,19}", incoming.message_id or "")
+                or not self.binding.ids.valid(incoming.message_id) or not self.binding.ids.valid(incoming.reply_id)
                 or incoming.message_id == incoming.reply_id):
             return
-        item = self._sent.get(incoming.reply_id)
+        index = incoming.reply_id if self.binding.ids.discord else (key, incoming.reply_id)
+        item = self._sent.get(index)
         if (not item or item[:3] != (key, session, provider)
                 or item[3] != self.ws.journal.get_session(self.binding.slot(key), provider)
                 or item[4] and not self.memory.visible(self.audience, item[4])):
@@ -235,7 +238,7 @@ class CompanionRuntime:
         return TOOL_VERSION if callable(getattr(engine, "stream_context", None)) else 0
 
     def defer_command(self, turn, command):
-        return (turn.capture_source == CaptureSource.DISCORD_VOICE
+        return (turn.capture_source == CaptureSource.CHANNEL_VOICE
                 and command.settings_patch == {"new_session": True} and not command.remainder
                 and self.voice_version(turn.profile_id) >= 2)
 
@@ -347,9 +350,9 @@ class CompanionRuntime:
     async def before(self, turn, incoming, context):
         key = turn.profile_id
         role, session = self.binding.role(key), self.ws.session(key)
-        source = str(turn.capture_source)
         user = "" if incoming.forwarded else incoming.text
-        audio = turn.capture_source == CaptureSource.DISCORD_VOICE
+        audio = turn.capture_source == CaptureSource.CHANNEL_VOICE
+        source = self.binding.ids.source(voice=audio)
         supported = role != "technical"
         info = dict(audience=self.audience, role=role, session=session, turn_id=turn.turn_id)
         command = None
@@ -410,7 +413,8 @@ class CompanionRuntime:
         retired = Event()
         ctx.check = lambda: valid() and turn.turn_id in self.host.turns
         if self.metrics and role == "daily":
-            ctx.metrics = dict(source=source, sink=str(turn.playback_sink), coalesced=incoming.coalesced,
+            sink = self.binding.ids.name if turn.playback_sink == PlaybackSink.CHANNEL else str(turn.playback_sink)
+            ctx.metrics = dict(source=source, sink=sink, coalesced=incoming.coalesced,
                                asr_final_ms=incoming.asr_final_ms, dropped_frames=incoming.dropped_frames,
                                attachment=incoming.attachment, saved=len(incoming.paths))
 
@@ -432,7 +436,7 @@ class CompanionRuntime:
             if receipt and delivered:
                 with journal.connection as db:
                     db.execute("INSERT OR IGNORE INTO confirmations VALUES(?,?,?,?)",
-                               (turn.turn_id, receipt["message_id"], turn.discord_channel_id, time.time()))
+                               (turn.turn_id, receipt["message_id"], turn.channel_id, time.time()))
             if (ctx.commit_reply and delivered and text and user.strip() and ctx.answer is None
                     and ctx.captured_at is None and not ctx.restarted):
                 ctx.commit_reply(user, text)
@@ -453,7 +457,8 @@ class CompanionRuntime:
         if not supported:
             return
         from .daily_view import local_time_text, uploaded_images
-        times = [("Discord 语音开始" if audio else "Discord 文字", incoming.occurred), *incoming.times]
+        label = "Discord " if self.binding.ids.discord else "渠道"
+        times = [(label + ("语音开始" if audio else "文字"), incoming.occurred), *incoming.times]
         if audio:
             ctx.prefix.append("[实时语音。直接回答，不单独用一句开场白占位。已有充分依据时直接使用；"
                               "需要查证时尽量一次查齐相关信息，避免重复检索。]")
@@ -503,8 +508,8 @@ class CompanionRuntime:
         owner_turn = (role == "daily" and self.binding.computer_enabled and incoming.direct
                       and not (incoming.forwarded or incoming.coalesced or incoming.reply_id or incoming.attachment)
                       and bool(user.strip()) and not ctx.private and ctx.controlled and provider == "codex"
-                      and self.host.session.request["channel"]["name"] == "discord"
-                      and (audio or turn.capture_source == CaptureSource.DISCORD_TEXT and bool(incoming.message_id)))
+                      and self.host.session.request["channel"]["name"] == self.binding.ids.name
+                      and (audio or turn.capture_source == CaptureSource.CHANNEL_TEXT and bool(incoming.message_id)))
         epoch = self.host.voice_epoch
 
         def live():

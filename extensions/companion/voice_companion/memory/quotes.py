@@ -1,5 +1,6 @@
 """Versioned source material. Only the latest revision of a topic can be recalled."""
 
+from ..channel_ids import SOURCES, VOICE_SOURCES
 from .daily_memory import _contains_passage, _terms_for, _TERMINATORS
 from .storage import digest, stamp
 from .topic_match import matches, normalize, topic_query
@@ -61,11 +62,11 @@ def _item(row):
     if source in ("voice_summary", "text_summary"):
         label = "语音转写摘要" if source == "voice_summary" else "文字摘要"
         return {**base, "来源": label, "记录时间": when, "大意": row["quote"]}
-    if source not in ("discord_voice", "discord_text"):
+    if source not in SOURCES:
         return {**base, "来源": "来源待核对", "记录时间": when, "记录": row["quote"]}
     return {
         **base, "quote": row["quote"], "时间": when,
-        "渠道": "语音转写" if source == "discord_voice" else "文字",
+        "渠道": "语音转写" if source in VOICE_SOURCES else "文字",
     }
 
 
@@ -94,7 +95,7 @@ def select(db, audience, topic="", *, manual=False):
         rows = db.execute(f"SELECT r.* FROM revisions r WHERE {_LIVE} ORDER BY r.created DESC,r.id DESC",
                           (audience,))
         for row in rows:
-            if not manual and row["source"] not in ("discord_text", "discord_voice"):
+            if not manual and row["source"] not in SOURCES:
                 continue
             item = _item(row)
             if (not query or query == item["id"].casefold() or query in stamp(row["created"])

@@ -4,13 +4,11 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
+from ..channel_ids import SOURCES, TEXT_SOURCES
 from . import continuity, daily_memory, interface, quotes
 from .recollections import MAX_PAGE, View, Visit, dialogue, page
 from .review import Reviews, _owns
 from .storage import Store, context_epoch, current, digest, identifier, policy, set_policy, timestamp
-
-
-SOURCES = ("discord_text", "discord_voice")
 
 
 class Memory(Reviews):
@@ -87,7 +85,7 @@ class Memory(Reviews):
                 return "未能核实这条记忆指令，未更改。"
             return
         action, term, body, expected = control
-        if source != "discord_text" and action != "暂停":
+        if source not in TEXT_SOURCES and action != "暂停":
             return "请在本人文字频道单独发送这条指令。"
         if action == "撤回回忆" and role != "daily":
             return "请在日常文字频道按编号撤回。"

@@ -1,4 +1,5 @@
 """Public configuration vocabulary shared by the panel and the local controller."""
+import hashlib
 import json
 import math
 import os
@@ -60,6 +61,7 @@ def dictation_fields():
 
 def groups():
     return [*BASIC, *("cli." + p for p in PROVIDERS),
+            *("channel_access." + n for n in plugins.names("channel") if n != "discord"),
             *(kind + "." + name for kind in plugins.KINDS for name in plugins.names(kind))]
 
 
@@ -84,6 +86,11 @@ def fields(group, describe=plugins.describe):
     if group == "reading":
         return [dict(key="snippets", type="snippets", label="常用文本列表，每项含 label 和 text", default=[])]
     kind, _, name = group.partition(".")
+    if kind == "channel_access" and name != "discord" and name in plugins.names("channel"):
+        return [
+            dict(key="auto_connect", type="bool", label="启动时自动连接所选渠道"),
+            dict(key="extensions", type="bool", label="允许已启用的扩展使用此渠道的当前配置"),
+        ]
     if kind == "cli" and name in PROVIDERS:
         from .agents import CommandAgent
         return [f for f in CommandAgent.fields() if f["key"] in CLI_FIELDS]
@@ -113,6 +120,12 @@ def schema(group, describe=plugins.describe):
     return result
 
 
+def _channel_binding(settings, name):
+    # Bind approval to the exact destination without duplicating potentially sensitive plugin options.
+    spec = specification(settings, "channel", name)
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def values(settings, group):
     if group == "desktop":
         return dict(volume=settings.value("volume", 100, type=int),
@@ -127,6 +140,10 @@ def values(settings, group):
     if group == "reading":
         return dict(snippets=read_json(settings, "snippets", []))
     kind, _, name = group.partition(".")
+    if kind == "channel_access":
+        access = read_json(settings, option_key(kind, name), {})
+        return dict(auto_connect=access.get("auto_connect") is True,
+                    extensions=access.get("extensions") == _channel_binding(settings, name))
     if kind == "cli":
         return cli_presets(settings).get(name, {})
     return specification(settings, kind, name)["options"]
@@ -277,7 +294,15 @@ def _merge(draft, group, edits):
         draft.save(group, current)
     else:
         kind, _, name = group.partition(".")
-        if group == "agent.cli":
+        if kind == "channel_access":
+            # Keep a previously granted binding intact when only auto-connect changes.
+            key = option_key(kind, name)
+            access = read_json(draft, key, {})
+            access.update(edits)
+            if edits.get("extensions"):
+                access["extensions"] = _channel_binding(draft, name)
+            draft.save(key, access)
+        elif group == "agent.cli":
             provider = edits.get("provider", current.get("provider", "codex"))
             if provider != (current.get("provider") or "codex"):
                 current = dict(cli_presets(draft).get(provider, {}), cwd=current.get("cwd", ""))

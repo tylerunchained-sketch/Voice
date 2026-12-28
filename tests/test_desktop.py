@@ -546,6 +546,71 @@ class DesktopIntegrationTests(unittest.TestCase):
             cli.send.assert_called_once()
             insert.assert_not_called()
 
+    def test_plugin_startup_and_extension_access_never_follow_another_audience(self):
+        from voice import plugins
+        from voice.addons import identity
+
+        p = self.panel
+        original = plugins.names
+        self.enterContext(patch("voice.plugins.names", side_effect=lambda kind:
+                               ["discord", "fixture", "other"] if kind == "channel" else original(kind)))
+        self.enterContext(patch("voice.desktop.Background"))
+        self.enterContext(patch("voice.addons.installed", return_value={"companion": {"enabled": True}}))
+        connect = self.enterContext(patch.object(p.service, "connect_channel"))
+        control = self.enterContext(patch.object(p.service, "bridge_control"))
+        key = option_key("channel", "fixture")
+        self.settings.setValue(key, json.dumps(dict(user="owner", channel="room", token="private")))
+        self.settings.setValue("channel", "fixture")
+        p.agent.setCurrentIndex(p.agent.findData("cli"))
+        p.channel.addItem("Fixture", "fixture")
+        p.channel.addItem("Other", "other")
+        p.channel.setCurrentIndex(p.channel.findData("fixture"))
+        self.assertFalse(p._plugin_access.isHidden())
+        self.assertTrue(p._discord_access.isHidden())
+        audience = identity(self.settings)["channel"]
+        self.assertEqual((audience["name"], audience["user"], audience["channel"]), ("fixture", "owner", "room"))
+        self.assertNotIn("token", audience)
+        p.auto_connect_discord.click()
+        p.enable_desktop()
+        connect.assert_not_called()
+        p._connect()
+        self.assertNotIn("extensions", connect.call_args.kwargs)
+        self.assertNotIn("channel_extensions", connect.call_args.kwargs)
+        p.auto_connect_plugin.click()
+        p.channel_extensions.click()
+        p.channel.setCurrentIndex(p.channel.findData("other"))
+        self.assertFalse(p.auto_connect_plugin.isChecked())
+        self.assertFalse(p.channel_extensions.isChecked())
+        p.channel.setCurrentIndex(p.channel.findData("fixture"))
+        p.enable_desktop()
+        self.assertEqual(connect.call_count, 2)
+        self.assertTrue(connect.call_args.kwargs["channel_extensions"])
+        self.assertEqual(connect.call_args.kwargs["extensions"], {"companion": {"enabled": True}})
+        self.assertNotIn("cli_presets", connect.call_args.kwargs)
+        p.service.bridge = 42
+        p._refresh_extensions()
+        control.assert_called_with("extensions", extensions={"companion": {"enabled": True}})
+        p.channel_extensions.click()
+        control.assert_called_with("extensions", extensions={})
+        control.reset_mock()
+        p.channel_extensions.click()
+        control.assert_not_called()
+        p.service.bridge = None
+        p._connect()
+        p.service.bridge = 43
+        p._channel_event(dict(event="ready_channel", can_post=True))
+        p.question.setPlainText("send to room")
+        p.post.click()
+        self.assertEqual(control.call_args.args, ("post",))
+        self.assertEqual(control.call_args.kwargs["text"], "send to room")
+        self.settings.setValue(key, json.dumps(dict(user="other", channel="room", token="private")))
+        p.apply_config_change({key})
+        control.assert_called_with("extensions", extensions={})
+        self.assertFalse(p.channel_extensions.isChecked())
+        p.service.bridge = None
+        p._connect()
+        self.assertNotIn("extensions", connect.call_args.kwargs)
+
     def test_discord_startup_uses_saved_channel_once_per_launch(self):
         self.assertFalse(self.panel.auto_connect_discord.isChecked())
         self.panel.auto_connect_discord.click()

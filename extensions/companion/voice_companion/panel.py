@@ -189,7 +189,7 @@ class CompanionPanel(QWidget):
         self.banner.setText("此面板只管理本机资料。启用或更改人格、模型和频道，请在 Voice 设置里配置。")
         self.card("对话范围" if info["mapped"] else "先绑定自己的频道",
                   (f"日常  ·  {info['daily']}\n读书  ·  {info['reading'] or '未选择'}\n其余频道独立，不读写日常记忆。"
-                   if info["mapped"] else "在 Discord 设置中选择服务器和用户，填写频道。再到陪伴扩展配置里启用。"),
+                   if info["mapped"] else "在渠道设置中选择服务器和用户，填写频道。再到陪伴扩展配置里启用。"),
                   note="首次连接会创建这个账号独立的空白资料。打开本面板不会登录或发送消息。")
         self.card("资料与书库", "人格和自画像可在配置中编辑。留空时分别读取 persona.md 和 portrait.md。",
                   buttons=[("打开资料目录", lambda: self.folder(self.ws.base)),

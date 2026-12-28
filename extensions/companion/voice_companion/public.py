@@ -58,7 +58,7 @@ class PublicSources:
                 return await reader.call(arguments)
             ctx.tool = call
         ctx.check = current
-        turn = TurnEnvelope(uuid4().hex, 0, CaptureSource.DISCORD_TEXT, "reader", "", PlaybackSink.NONE)
+        turn = TurnEnvelope(uuid4().hex, 0, CaptureSource.CHANNEL_TEXT, "reader", "", PlaybackSink.NONE)
         schema = {k: "" for k in keys}
         text = prompt + "\n最后只返回这个格式的 JSON，值为字符串。\n" + json.dumps(schema)
         try:

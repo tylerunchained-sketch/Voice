@@ -304,7 +304,7 @@ class CPUAudioFrontend:
         vad: VADEngine,
         streaming_asr: StreamingASREngine | None = None,
         eou: SemanticEOU | None = None,
-        source: CaptureSource = CaptureSource.DISCORD_VOICE,
+        source: CaptureSource = CaptureSource.CHANNEL_VOICE,
         allow_barge_in: bool = True,
         can_barge: Callable[[], bool] | None = None,
         outdoor: OutdoorWindow | None = None,
@@ -447,7 +447,7 @@ class CPUAudioFrontend:
             try:
                 await self.poll_timers()
             except Exception:
-                LOGGER.exception("Discord audio frontend timer failed")
+                LOGGER.exception("Channel audio frontend timer failed")
 
     def _latch_after_cap(self) -> None:
         self._take_preroll()
@@ -474,7 +474,7 @@ class CPUAudioFrontend:
 
     async def _discard_candidate(self, cand: _Candidate, now: float, reason: str) -> None:
         turn = cand.old or TurnEnvelope(
-            "outdoor-standby", 0, self._source, self._controller.selected_profile, "", PlaybackSink.DISCORD,
+            "outdoor-standby", 0, self._source, self._controller.selected_profile, "", PlaybackSink.CHANNEL,
         )
         self._controller.record_diag(turn, "candidate_dismiss", eou_reason=reason,
                                      speech_ms=cand.speech_ms, partial_text=cand.text)
@@ -503,10 +503,10 @@ class CPUAudioFrontend:
         elif not self.allow_barge_in and cand.old is not None:
             await self._discard_candidate(cand, now, "barge_in_disabled")
         elif (cand.answer_until is not None and active is not None and active != cand.old
-              and active.capture_source == CaptureSource.DISCORD_TEXT):
+              and active.capture_source == CaptureSource.CHANNEL_TEXT):
             await self._discard_candidate(cand, now, "floor_changed")
         elif active is not None and state in _HOLDABLE and (
-            active == cand.old or active.capture_source == CaptureSource.DISCORD_TEXT
+            active == cand.old or active.capture_source == CaptureSource.CHANNEL_TEXT
             or (cand.old is not None and active.turn_id == cand.old.turn_id)
         ):
             if cand.held and (active != cand.old or not self._controller.is_held(active)):

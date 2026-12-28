@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 import re
 
+from ..channel_ids import VOICE_SOURCES
 from . import quotes
 from .storage import digest, encode, stamp
 
@@ -85,7 +86,7 @@ _VOICE_TRANSCRIPT_HINT = "语音转写可能有误，请结合上下文理解；
 def dialogue(row):
     if not row or row["hidden"] or digest(row["user"]) != row["input_hash"]:
         return
-    speech = row["source"] == "discord_voice"
+    speech = row["source"] in VOICE_SOURCES
     item = {
         "id": "D" + str(row["id"]),
         "时间": stamp(row["occurred"]),

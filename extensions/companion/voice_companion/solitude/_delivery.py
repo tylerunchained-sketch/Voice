@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from . import _contact
 from ._history import History
-from ._journal import MAX_AGE, digest, encode, local_datetime, snowflake
+from ._journal import MAX_AGE, digest, encode, local_datetime
 from ._text import keywords, note
 from ._turn import Interrupted, ask_json, choice, permitted, require
 
@@ -160,7 +160,7 @@ class Delivery(History):
 
     def _settle(self, item, receipt):
         if (not isinstance(receipt, dict) or receipt.get("target") != item["target"]
-                or receipt.get("request_id") != item["request_id"] or not snowflake(receipt.get("message_id"))
+                or receipt.get("request_id") != item["request_id"] or not self.ids.valid(receipt.get("message_id"))
                 or any(key in receipt and receipt[key] != item[key] for key in ("audience", "text", "nonce"))
                 or receipt.get("sent", True) is not True or receipt.get("ok", True) is not True
                 or receipt.get("status", "sent") != "sent"):

@@ -4,7 +4,7 @@ import asyncio
 from .audio import floats
 from .engines import invoke
 from .models import CaptureSource, EventKind, StreamEvent
-from .playback import DiscordResampler
+from .playback import ChannelResampler
 
 
 class ChannelOutput:
@@ -19,7 +19,7 @@ class ChannelOutput:
         self.extensions = None
         self._turn = None
         self._resampler = None
-        self._played = self._sent = 0
+        self._played = self._sent = self._buffered = 0
         self._advanced = asyncio.Event()
 
     def start(self):
@@ -55,15 +55,15 @@ class ChannelOutput:
         return self._played if self._turn == turn else None
 
     async def wait_writable(self, turn):
-        while self._turn == turn and self._sent - self._played > 3000:
+        while self._turn == turn and self._sent - max(self._played, self._buffered) > 3000:
             self._advanced.clear()
             await asyncio.wait_for(self._advanced.wait(), 30)
 
     def write_pcm(self, turn, pcm, *, pace_long_sigh=False):
         if self._turn != turn:
             self._turn = turn
-            self._sent = self._played = 0
-            self._resampler = DiscordResampler()
+            self._sent = self._played = self._buffered = 0
+            self._resampler = ChannelResampler()
         self._send_pcm(turn, pcm)
 
     def _send_pcm(self, turn, pcm, *, final=False):
@@ -107,7 +107,7 @@ class ChannelOutput:
             self._control(turn, "resume")
 
     def publish_progress(self, turn, stage, *, refresh=False):
-        if (not turn.discord_channel_id or not getattr(self.channel, "text_enabled", True)
+        if (not turn.channel_id or not getattr(self.channel, "text_enabled", True)
                 or not getattr(self.channel, "partial_replies", False)
                 or not refresh and self._progress.get(turn.turn_id) == stage):
             return
@@ -116,14 +116,14 @@ class ChannelOutput:
         self._progress[turn.turn_id] = stage
         self._snapshots[turn.turn_id] = asyncio.get_running_loop().time()
         preview = "".join(self._text.get(turn.turn_id, ())).strip()
-        self.enqueue(dict(type="text", channel=turn.discord_channel_id,
+        self.enqueue(dict(type="text", channel=turn.channel_id,
                           text=label + ("\n\n" + preview if preview else ""),
                           gen=turn.playback_gen_id, final=False, progress=True))
 
     def publish_text(self, turn, delta, *, final):
         self.emit("reply", text=delta, final=final, turn=turn.turn_id)
         self._text.setdefault(turn.turn_id, []).append(delta)
-        enabled = turn.discord_channel_id and getattr(self.channel, "text_enabled", True)
+        enabled = turn.channel_id and getattr(self.channel, "text_enabled", True)
         snapshots = getattr(self.channel, "partial_replies", False)
         now = asyncio.get_running_loop().time()
         if final:
@@ -131,7 +131,7 @@ class ChannelOutput:
             self._progress.pop(turn.turn_id, None)
             draft = self._snapshots.pop(turn.turn_id, None) is not None
             if text and enabled:
-                event = dict(type="text", channel=turn.discord_channel_id, text=text)
+                event = dict(type="text", channel=turn.channel_id, text=text)
                 if snapshots:
                     event.update(gen=turn.playback_gen_id, final=True)
                 if self.extensions:
@@ -153,13 +153,13 @@ class ChannelOutput:
             text = "".join(self._text[turn.turn_id]).strip()
             if text:
                 self._snapshots[turn.turn_id] = now
-                self.enqueue(dict(type="text", channel=turn.discord_channel_id, text=text,
+                self.enqueue(dict(type="text", channel=turn.channel_id, text=text,
                                   gen=turn.playback_gen_id, final=False))
 
     def publish_user_text(self, turn, text):
         self.emit("transcript", text=text)
-        if turn.capture_source == CaptureSource.DISCORD_VOICE and getattr(self.channel, "echo", False):
-            self.enqueue(dict(type="text", channel=turn.discord_channel_id, text="🎙️ " + text))
+        if turn.capture_source == CaptureSource.CHANNEL_VOICE and getattr(self.channel, "echo", False):
+            self.enqueue(dict(type="text", channel=turn.channel_id, text="🎙️ " + text))
 
     def error(self, turn, message):
         self.emit("notice", text=message)
@@ -171,12 +171,19 @@ class ChannelOutput:
             return
         if not turn or event.get("gen") != turn.playback_gen_id:
             return
+        if event["type"] == "buffered":
+            # Clip encoders can consume a whole turn before upload. This isn't playback.
+            self._buffered = max(self._buffered, min(float(event["ms"]), self._sent))
+            self._advanced.set()
+            return
         if event["type"] in ("cursor", "drained"):
             if event.get("failed"):
-                self.emit("notice", text="Discord 播放失败，已取消当前音频")
-                if not await self.controller.stop_discord_audio(turn, "channel_failed"):
+                label = getattr(self.channel, "platform_label", "渠道")
+                self.emit("notice", text=f"{label} 播放失败，已取消当前音频")
+                stop = getattr(self.controller, "stop_channel_audio", None) or self.controller.stop_discord_audio
+                if not await stop(turn, "channel_failed"):
                     await self.controller.handle_event(StreamEvent.for_turn(turn, EventKind.ERROR,
-                                                                          text="Discord 语音中断"))
+                                                                          text=f"{label} 语音中断"))
                 return
             self._played = max(self._played, float(event.get("ms", 0)))
             self._advanced.set()
