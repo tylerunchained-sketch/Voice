@@ -169,7 +169,7 @@ class OptionsDialog(QDialog):
             self.populate(schema)
 
     def eventFilter(self, obj, event):
-        # A pass over a form while scrolling should not change a sampling value or device.
+        # A pass over a form while scrolling should not change a sampling value.
         if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
             event.ignore()
             return True
@@ -333,7 +333,7 @@ class OptionsDialog(QDialog):
                 field = QLineEdit(str(value or ""))
                 field.setPlaceholderText(spec.get("placeholder", ""))
                 read = field.text
-            if isinstance(field, (QAbstractSpinBox, QComboBox)):
+            if isinstance(field, QAbstractSpinBox):
                 field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 field.installEventFilter(self)
             field.setAccessibleName(label)

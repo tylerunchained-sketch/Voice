@@ -368,6 +368,13 @@ class VoicePanel(QMainWindow):
                 info = _caption("按需加载")
                 self._load_labels[kind] = info
                 _row(card, info, load, unload, expand=info)
+                if kind == "tts":
+                    self.tts_card = card.parentWidget()
+                    self.tts_details = QWidget()
+                    card.addWidget(self.tts_details)
+                    card = QVBoxLayout(self.tts_details)
+                    card.setContentsMargins(0, 0, 0, 0)
+                    card.setSpacing(8)
                 preload = self._switch("preload_" + kind, "启动时加载", False)
                 setattr(self, "preload_" + kind, preload)
                 self._switch_row(card, "启动时加载", "打开 Voice 时提前准备当前引擎。", preload)
@@ -388,7 +395,6 @@ class VoicePanel(QMainWindow):
                 self.t3_launcher.setToolTip("用于右 Alt 直聊和按项目读取 T3 回复。")
                 card.addWidget(self.t3_launcher)
             if kind == "tts":
-                self.tts_card = card.parentWidget()
                 self.skill_button = _button("表达规则（TTS Skill）", self._edit_skill)
                 self.skill_hint = _caption()
                 card.addWidget(self.skill_button)
@@ -618,6 +624,7 @@ class VoicePanel(QMainWindow):
                 return
             if not self._store({kind: name}):
                 combo.setCurrentIndex(max(0, combo.findData(previous)))
+                self._refresh()
                 return
             if kind == "agent":
                 self._refresh_choices()
@@ -627,6 +634,8 @@ class VoicePanel(QMainWindow):
             elif kind == "tts" and not name:
                 self._disable_tts()
             elif kind == "tts" and not previous:
+                self._load_labels["tts"].setText(self._idle_label("tts"))
+                self._load_labels["tts"].setToolTip("")
                 if self.service.bridge is not None:
                     self._notify("已启用桌面朗读。要在当前频道播报，请点「加载」。")
             elif kind == "tts" and self.service.warming_tts:
@@ -636,6 +645,8 @@ class VoicePanel(QMainWindow):
 
         combo = _combo(select)
         names = plugins.names(kind)
+        if kind == "tts":
+            self._has_tts_plugin = any(name not in plugins.BUILTINS[kind] for name in names)
         options = [("不启用", "")] + [(plugins.label(kind, name), name) for name in names]
         saved = self.settings.value(kind, "", type=str)
         _fill_combo(combo, options, saved if saved in names else "")
@@ -1632,7 +1643,15 @@ class VoicePanel(QMainWindow):
             self.show_page("home")
         self.nav.buttons["reader"].setVisible(speech)
         self.playback_card.setVisible(speech)
-        self.tts_card.setVisible(speech or self._tts_unconfirmed)
+        retry_tts = self._tts_unconfirmed or self._manual_model == "tts"
+        self.tts_card.setVisible(speech or retry_tts or self._has_tts_plugin
+                                 or self.settings.value("ui/tts_used", False, type=bool))
+        self.tts_details.setVisible(speech)
+        config, load, unload = self._picker_widgets["tts"]
+        config.setVisible(speech)
+        load.setVisible(speech)
+        unload.setVisible(speech or retry_tts)
+        self._load_labels["tts"].setVisible(speech or retry_tts)
         self.skill_button.setEnabled(speech and self._manual_model != "tts" and "tts" not in self._deferred_config)
         self.narration_card.setVisible(speech)
         self.barge_row.setVisible(speech)

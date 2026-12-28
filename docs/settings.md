@@ -14,7 +14,7 @@
 .\VoiceCtl.exe setup qwen3-asr --download
 ```
 
-要语音回复时，可用 `setup tts.windows` 启用本机系统音色，或用 `setup melo-zh-en --download` 下载中英文模型。用 `set engines tts=` 停用语音合成并隐藏相关控件，已有的模型文件和参数会保留。只需暂停播报时可用静音。
+要语音回复时，可用 `setup tts.windows` 启用本机系统音色，或用 `setup melo-zh-en --download` 下载中英文模型。用 `set engines tts=` 停用语音合成，收起朗读页和播放控件，保留模型文件和参数。已安装第三方合成插件或停用过合成引擎时，可在「设置 → 语音合成」重新选择引擎。首次使用也可从「添加功能…」启用。只需暂停播报时可用静音。
 
 已有模型时可以离线完成。下面的路径是例子。
 

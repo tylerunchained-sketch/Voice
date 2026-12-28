@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
 from voice import configuration, control, plugins
@@ -25,9 +26,9 @@ class OptionalFeaturesTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = QSettings(str(self.root / "optional.ini"), QSettings.Format.IniFormat)
-        names = plugins.names
-        self.enterContext(patch.object(plugins, "names", side_effect=lambda kind:
-                                         [] if kind == "extension" else names(kind)))
+        self.installed = {kind: sorted(names) for kind, names in plugins.BUILTINS.items()}
+        self.installed["extension"] = []
+        self.enterContext(patch.object(plugins, "names", side_effect=self.installed.__getitem__))
 
     def panel(self, **settings):
         for key, value in settings.items():
@@ -42,6 +43,110 @@ class OptionalFeaturesTests(unittest.TestCase):
     def change(self, panel, tts):
         return control.dispatch(self.settings, dict(action="apply", expected=None, dry_run=False,
                                 patch={"engines": {"tts": tts}}), panel)
+
+    def assert_compact_tts(self, panel):
+        panel.show_page("settings")
+        self.assertTrue(panel.tts_card.isVisible() and panel.tts.isVisible())
+        self.assertEqual(panel.tts.currentData(), "")
+        self.assertTrue(all(not field.isVisible() for field in (
+            *panel._picker_widgets["tts"], panel._load_labels["tts"], panel.preload_tts, panel.global_stop,
+            panel.skill_button, panel.skill_hint, panel.narration_card, panel.barge, panel.nav.buttons["reader"])))
+
+    def test_wheel_over_closed_picker_scrolls_settings_even_with_focus(self):
+        self.installed["tts"].insert(0, "demo")
+        panel = self.panel(tts="demo", asr="qwen3_asr")
+        panel.resize(460, 530)
+        panel.show_page("settings")
+        self.app.processEvents()
+        page = panel.pages.currentWidget()
+        bar = page.verticalScrollBar()
+        picker = panel.tts
+        with patch.object(panel.service, "request") as request:
+            for focus, delta in ((False, 120), (True, -120)):
+                (picker if focus else panel.copy_guide).setFocus()
+                page.ensureWidgetVisible(picker, 20, 120)
+                self.app.processEvents()
+                self.assertEqual(picker.hasFocus(), focus)
+                pos = picker.mapTo(panel, picker.rect().center())
+                self.assertIs(panel.childAt(pos), picker)
+                before = bar.value()
+                QTest.wheelEvent(panel.windowHandle(), pos, QPoint(0, delta))
+                self.app.processEvents()
+                self.assertEqual((picker.currentData(), self.settings.value("tts")), ("demo", "demo"))
+                self.assertTrue(panel.nav.buttons["reader"].isVisible())
+                self.assertLess((bar.value() - before) * delta, 0)
+            request.assert_not_called()
+        QTest.keyClick(picker, Qt.Key.Key_Down)
+        self.assertEqual(self.settings.value("tts"), "breeze")
+
+    def test_popup_scrolls_without_selecting_until_click(self):
+        self.installed["tts"].extend(f"demo-{i}" for i in range(80))
+        panel = self.panel(tts="windows")
+        panel.show_page("settings")
+        self.app.processEvents()
+        picker = panel.tts
+        panel.pages.currentWidget().ensureWidgetVisible(picker)
+        QTest.mouseClick(picker, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        view = picker.view()
+        self.assertTrue(view.isVisible())
+        bar = view.verticalScrollBar()
+        before = bar.value()
+        viewport = view.viewport()
+        pos = viewport.rect().center()
+        popup = view.window()
+        QTest.wheelEvent(popup.windowHandle(), viewport.mapTo(popup, pos), QPoint(0, -120))
+        self.app.processEvents()
+        self.assertGreater(bar.value(), before)
+        self.assertEqual(self.settings.value("tts"), "windows")
+        index = view.indexAt(pos)
+        selected = picker.itemData(index.row())
+        self.assertTrue(selected.startswith("demo-"))
+        QTest.mouseMove(viewport, pos)
+        # Qt suppresses a release immediately after the click that opened the popup.
+        QTest.qWait(self.app.doubleClickInterval() + 50)
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+        self.app.processEvents()
+        self.assertFalse(view.isVisible())
+        self.assertEqual(self.settings.value("tts"), selected)
+
+    def test_installed_plugin_keeps_picker_without_enabling_or_loading_speech(self):
+        self.installed["tts"].append("demo")
+        panel = self.panel(tts="", preload_tts=True)
+        self.assert_compact_tts(panel)
+        with patch.object(panel.service, "preload") as warm:
+            panel._preload()
+            warm.assert_not_called()
+        self.assertEqual(self.settings.value("tts"), "")
+        panel.tts.setCurrentIndex(panel.tts.findData("demo"))
+        panel.tts.activated.emit(panel.tts.currentIndex())
+        self.assertTrue(panel.nav.buttons["reader"].isVisible() and panel.preload_tts.isVisible())
+        self.assertTrue(all(button.isVisible() for button in panel._picker_widgets["tts"]))
+        self.assertEqual(self.settings.value("tts"), "demo")
+
+    def test_explicit_empty_without_prior_use_does_not_advertise_builtins(self):
+        panel = self.panel(asr="qwen3_asr", tts="", preload_tts=True)
+        panel.show_page("settings")
+        self.assertFalse(panel.tts_card.isVisible())
+
+    def test_offline_disable_of_legacy_selection_survives_reopen(self):
+        self.settings.setValue("tts", "windows")
+        self.change(None, "")
+        panel = self.panel()
+        self.assert_compact_tts(panel)
+        self.assertEqual(self.settings.value("tts"), "")
+        self.assertFalse(panel.nav.buttons["reader"].isVisible())
+
+    def test_failed_disable_restores_selection_and_does_not_record_history(self):
+        panel = self.panel(tts="windows")
+        self.settings.sync()
+        with patch("voice.config_store.sync", side_effect=[OSError("write failed"), None]):
+            panel.tts.setCurrentIndex(panel.tts.findData(""))
+            panel.tts.activated.emit(panel.tts.currentIndex())
+        self.assertEqual(panel.tts.currentData(), "windows")
+        self.assertEqual(panel.settings.value("tts"), "windows")
+        self.assertFalse(panel.settings.contains("ui/tts_used"))
+        self.assertTrue(panel.nav.buttons["reader"].isVisible())
 
     def test_fresh_profile_and_asr_only_have_no_speech_or_companion_placeholders(self):
         with patch("voice.addons.bundle", return_value=self.root / "legacy.whl"):
@@ -105,13 +210,16 @@ class OptionalFeaturesTests(unittest.TestCase):
         self.assertEqual(panel.text.toPlainText(), "sample draft")
         panel.tts.setCurrentIndex(panel.tts.findData(""))
         panel.tts.activated.emit(panel.tts.currentIndex())
-        self.assertFalse(panel.tts_card.isVisible())
+        self.assert_compact_tts(panel)
         self.assertEqual(panel.asr.currentData(), "qwen3_asr")
+        self.assert_compact_tts(self.panel())
 
     def test_missing_plugin_does_not_load_windows_or_destroy_saved_selection(self):
         panel = self.panel(asr="qwen3_asr", tts="absent", preload_tts=True)
         self.assertEqual(panel.tts.currentData(), "")
         self.assertFalse(panel.playback_card.isVisible())
+        panel.show_page("settings")
+        self.assertFalse(panel.tts_card.isVisible())
         with patch.object(panel.service, "preload") as preload:
             panel._preload()
             preload.assert_not_called()
@@ -164,11 +272,15 @@ class OptionalFeaturesTests(unittest.TestCase):
             panel.show_page("settings")
             retry = panel._picker_widgets["tts"][-1]
             self.assertTrue(retry.isVisible() and retry.isEnabled())
+            self.assertFalse(panel.preload_tts.isVisible() or panel.global_stop.isVisible())
+            self.assertEqual(panel._load_labels["tts"].text(), "卸载未确认")
             retry.click()
             panel._event(dict(id=4, event="done", text="已卸载", tts_unloaded=True))
-            self.assertFalse(panel.tts_card.isVisible())
-            self.change(panel, "windows")
+            self.assert_compact_tts(panel)
+            panel.tts.setCurrentIndex(panel.tts.findData("windows"))
+            panel.tts.activated.emit(panel.tts.currentIndex())
             self.assertFalse(panel._tts_unloaded)
+            self.assertEqual(panel._load_labels["tts"].text(), "按需加载")
 
     def test_disabling_during_chat_does_not_speak_queued_replies(self):
         panel = self.panel(tts="windows", agent="cli")

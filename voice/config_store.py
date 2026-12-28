@@ -211,6 +211,11 @@ def write_fields(settings, changes, *, before=None):
     """Write one GUI edit or CLI patch. The caller already holds the profile writer lock."""
     if before is None:
         before = {key: settings.value(key) for key in changes}
+    # An empty key alone can come from a fresh profile. Remember only an
+    # explicit switch from an available engine to off, in the same INI write.
+    if changes.get("tts") == "" and before.get("tts") and before["tts"] in plugins.names("tts"):
+        changes = {**changes, "ui/tts_used": True}
+        before = {**before, "ui/tts_used": settings.value("ui/tts_used")}
     try:
         _save(settings, changes)
     except OSError:

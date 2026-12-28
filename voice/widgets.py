@@ -159,6 +159,11 @@ def _row(parent, *widgets, expand=None):
 class _Combo(QComboBox):
     """Fusion drops the arrow once the combo is styled, so draw a quiet chevron."""
 
+    def wheelEvent(self, event):
+        # The popup's list handles its own wheel events. Even a focused picker
+        # must let the surrounding page scroll without activating an item.
+        event.ignore()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         with QPainter(self) as painter:
@@ -172,6 +177,7 @@ class _Combo(QComboBox):
 
 def _combo(callback):
     combo = _Combo()
+    combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
     combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     combo.setCursor(Qt.CursorShape.PointingHandCursor)
