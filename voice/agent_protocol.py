@@ -1,6 +1,58 @@
 """Visible answer framing and typed agent tool responses."""
 import json
+import tomllib
 from typing import Any
+
+
+def argument_list(raw):
+    """Validate the same arguments in the panel, VoiceCtl and the launcher."""
+    try:
+        args = json.loads(raw or "[]")
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError
+    except (ValueError, TypeError) as error:
+        raise ValueError("附加参数必须是 JSON 字符串数组") from error
+    return args
+
+
+def cli_arguments(provider, raw):
+    args = argument_list(raw)
+    return args, split_codex_window(args)[0] if provider == "codex" else None
+
+
+def split_codex_window(args):
+    """Return the effective window and all unrelated options in original order."""
+    window, rest = None, []
+    tokens = iter(args)
+    for token in tokens:
+        rest.append(token)
+        if token == "--":
+            rest.extend(tokens)
+            break
+        paired = token in ("-c", "--config")
+        if paired:
+            assignment = next(tokens, None)
+            if assignment is None:
+                break
+            rest.append(assignment)
+        elif token.startswith("--config="):
+            assignment = token[len("--config="):]
+        elif token.startswith("-c"):
+            assignment = token[2:].removeprefix("=")
+        else:
+            continue
+        key, _, value = assignment.partition("=")
+        if key.strip() != "model_context_window":
+            continue
+        try:
+            parsed = tomllib.loads("window=" + value.strip())
+            window = parsed["window"]
+            if len(parsed) != 1 or type(window) is not int or not 0 < window < 2**63:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Codex 的 model_context_window 需要正整数。") from None
+        del rest[-2 if paired else -1:]
+    return window, rest
 
 
 class CodexAnswer:

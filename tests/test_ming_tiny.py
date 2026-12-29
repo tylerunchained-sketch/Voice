@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
+from io import BytesIO, StringIO
+from itertools import product
 import importlib
 import json
 import os
@@ -16,9 +17,11 @@ import tempfile
 import threading
 import time
 import tomllib
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import wave
+import weakref
 
 import numpy as np
 from scipy.signal import resample_poly
@@ -181,6 +184,8 @@ assert proto['direction_mode'] == 'free'
 assert len(proto['cues']) == 14
 skill_path = engine.tts_skill()
 assert skill_path.is_file()
+engine.configure({'external': True, 'mode': 'freeform'})
+assert engine._build_payload('Test')['text'] == 'Test'
 for heavy in ('torch', 'numpy', 'scipy'):
     assert heavy not in sys.modules, heavy
 """
@@ -208,7 +213,10 @@ for heavy in ('torch', 'numpy', 'scipy'):
             dialog = OptionsDialog(None, "tts", "ming-tiny", {"cfg_scale": 1.65, "flow_steps": 16}, schema=schema)
             try:
                 self.assertTrue(dialog.save.isEnabled())
+                self.assertEqual(dialog.options()["idle_minutes"], 0)
+                dialog.fields["idle_minutes"].setValue(15)
                 opts = dialog.options()
+                self.assertEqual(opts["idle_minutes"], 15)
                 self.assertAlmostEqual(opts["cfg_scale"], 1.65, places=2)
                 self.assertEqual(opts["flow_steps"], 16)
             finally:
@@ -436,6 +444,10 @@ from voice_ming_tiny import server
 def load(self):
     assert self.warmup_ref_text == "测试逐字稿"
     assert self.warmup_ref_audio.endswith("reference.wav")
+    assert self.warmup_speaker_audio.endswith("speaker.wav")
+    assert self.warmup_instruction == "测试表达"
+    assert self.warmup_mode == "freeform"
+    assert self.warmup_target_language == "English"
     assert "VOICE_CHAT_API_KEY" not in os.environ and "VOICE_DISCORD_TOKEN" not in os.environ
     self.ready = True
 def stream(self, payload, cancel):
@@ -446,12 +458,16 @@ raise SystemExit(server.main())
 """, encoding="utf-8")
         source = root / "reference.wav"
         source.touch()
+        speaker = root / "speaker.wav"
+        speaker.touch()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         api = client.MingServerClient(model_dir=str(root), upstream_dir=str(root), port=port,
                                       python_executable=sys.executable, log_path=root / "server.log",
-                                      warmup_ref_audio=str(source), warmup_ref_text="测试逐字稿")
+                                      warmup_ref_audio=str(source), warmup_ref_text="测试逐字稿",
+                                      warmup_speaker_audio=str(speaker), warmup_instruction="测试表达",
+                                      warmup_mode="freeform", warmup_target_language="English")
         self.addCleanup(api.stop)
         with patch.object(client, "__file__", str(root / "client.py")), \
                 patch.object(client, "STARTUP_TIMEOUT_SEC", 15), \
@@ -459,7 +475,8 @@ raise SystemExit(server.main())
             api.start()
             child, old_token = api._proc, api._token
             self.assertTrue(api.is_running())
-            for private in ("测试逐字稿", "reference.wav", old_token):
+            self.assertIn("startup=ready elapsed=", api.log_path.read_text(encoding="utf-8"))
+            for private in ("测试逐字稿", "reference.wav", "speaker.wav", "测试表达", old_token):
                 self.assertNotIn(private, str(child.args))
                 self.assertNotIn(private, api.log_path.read_text(encoding="utf-8"))
             self.assertNotIn(old_token, str(api._health()))
@@ -511,6 +528,79 @@ raise SystemExit(server.main())
             self.assertIsNone(api._proc)
             self.assertIsNone(api._log_file)
 
+    def test_real_launcher_warmup_failure_allows_immediate_same_port_retry(self):
+        import socket
+        from voice_ming_tiny.client import MingServerClient
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "torch.py").write_text("from types import SimpleNamespace\ncuda = SimpleNamespace(is_available=lambda: True)")
+        (root / "quant_manifest.json").write_text("{}")
+        (root / "quant_runtime.py").write_text(
+            "from types import SimpleNamespace as N\n"
+            "def load_quantized_ming_tiny(path, **opts): return N(engine=N(model=object()), sample_rate=44100)")
+        (root / "ming_tiny").mkdir()
+        (root / "ming_tiny/__init__.py").touch()
+        (root / "ming_tiny/inference.py").write_text("raise ImportError('private failure')")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        api = MingServerClient(model_dir=str(root), upstream_dir=str(root), python_executable=sys.executable,
+                               log_path=root / "retry.log", port=port)
+        self.addCleanup(api.stop)
+        with patch("voice_ming_tiny.client.STARTUP_TIMEOUT_SEC", 15):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 500.*准备预热"):
+                api.start()
+            self.assertIsNone(api._proc)
+            self.assertFalse(api.is_running())
+            api.device = "cpu"
+            api.start()
+            self.assertTrue(api.is_running())
+        api.stop()
+        log = api.log_path.read_text()
+        self.assertIn("startup=failed", log)
+        self.assertIn("startup=ready", log)
+        self.assertNotIn("private failure", log)
+
+    def test_job_timeout_preserves_ownership_and_old_host_can_still_stop(self):
+        from voice_ming_tiny.client import MingServerClient
+
+        api = MingServerClient()
+        proc, job = Mock(), Mock()
+        proc.poll.return_value = 1
+        api._proc, api._job = proc, job
+        job.terminate_and_wait.side_effect = [TimeoutError(), None]
+        with self.assertRaises(TimeoutError):
+            api.stop()
+        self.assertIs(api._job, job)
+        job.close.assert_not_called()
+        api.stop()
+        self.assertEqual(job.terminate_and_wait.call_count, 2)
+        job.close.assert_called_once()
+        self.assertIsNone(api._job)
+        proc.poll.return_value = None
+        old = SimpleNamespace(close=Mock())
+        api._job, api._proc = old, proc
+        api.stop()
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once()
+        old.close.assert_called_once()
+
+    def test_failed_forced_stop_still_verifies_the_child_on_retry(self):
+        from voice_ming_tiny.client import MingServerClient
+
+        api = MingServerClient(log_path=self.site / "stop.log")
+        proc = api._proc = Mock()
+        job = api._job = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("ming", 3), 0]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            api.stop()
+        self.assertIs(api._proc, proc)
+        job.close.assert_called_once()
+        api.stop()
+        self.assertEqual(proc.wait.call_count, 2)
+        self.assertIsNone(api._proc)
+
     def test_cancel_while_checking_port_does_not_launch_a_server(self):
         from voice_ming_tiny.client import MingServerClient
 
@@ -528,6 +618,53 @@ raise SystemExit(server.main())
             self.assertIsNone(api._job)
             self.assertIsNone(api._log_file)
 
+    async def test_managed_reload_waits_for_failed_close_without_touching_other_owners(self):
+        from voice_ming_tiny import MingTiny
+        from voice_ming_tiny.client import MingServerClient
+
+        peer = Engines(shared=self.bank)
+        self.addAsyncCleanup(peer.close)
+        managed = dict(name="ming-tiny", options=dict(
+            model=str(self.site), upstream_dir=str(self.site), python_executable=sys.executable, mode="freeform"))
+        external = dict(name="ming-tiny", options=dict(mode="freeform", external=True))
+        starts = []
+
+        def start(client, **kwargs):
+            starts.append(client)
+            client._ready = True
+            if not client.external:
+                client._proc = Mock()
+                client._proc.poll.return_value = None
+
+        self.enterContext(patch.object(MingServerClient, "start", start))
+        self.enterContext(patch.object(MingServerClient, "_control"))
+        self.enterContext(patch("voice.plugins.load", side_effect=lambda *_: MingTiny()))
+        old = await self.bank.get("tts", managed)
+        self.assertIs(await peer.get("tts", managed), old)
+        proc = old.client._proc
+        self.assertFalse(await self.bank.unload("tts"))
+        proc.wait.assert_not_called()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("ming", 5), subprocess.TimeoutExpired("ming", 3),
+                                 subprocess.TimeoutExpired("ming", 3), 0]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            await peer.unload("tts")
+        self.assertTrue(self.bank.release_pending("tts"))
+        self.assertIsNone(await self.bank.get("tts", managed, warm_only=True))
+        remote = await peer.get("tts", external)
+        self.assertTrue(remote.is_running())
+        self.assertEqual(proc.wait.call_count, 2)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            await self.bank.get("tts", managed)
+        self.assertEqual(len(starts), 2)
+        self.assertIs(old.client._proc, proc)
+        replacement = await self.bank.get("tts", managed)
+        self.assertEqual(proc.wait.call_count, 4)
+        self.assertIsNone(old.client)
+        self.assertFalse(self.bank.release_pending("tts"))
+        self.assertIsNot(replacement, old)
+        self.assertTrue(replacement.is_running() and remote.is_running())
+        self.assertEqual(len(starts), 3)
+
     def test_busy_port_still_refuses_managed_start(self):
         import socket
         from voice_ming_tiny.client import MingServerClient
@@ -540,6 +677,46 @@ raise SystemExit(server.main())
             with self.assertRaisesRegex(RuntimeError, "端口.*已被占用"):
                 api.start()
             launch.assert_not_called()
+
+    def test_managed_progress_cancellation_and_same_port_retry(self):
+        from voice_ming_tiny.client import MingServerClient
+
+        client = MingServerClient(model_dir=str(self.site), upstream_dir=str(self.site),
+                                  python_executable=sys.executable, log_path=self.site / "progress.log")
+        first, second = Mock(), Mock()
+        first.poll.return_value = second.poll.return_value = None
+        stopped = threading.Event()
+        stages = []
+
+        def health(**kwargs):
+            stages.append(client.startup_stage)
+            if len(stages) == 1:
+                return {"ready": False, "stage": "weights"}
+            if len(stages) == 2:
+                return {"ready": False, "stage": "private error text"}
+            if len(stages) == 3:
+                stopped.set()
+            return {"ready": True}
+
+        with patch("voice_ming_tiny.client.socket") as network, patch("voice.win_process.WindowsJob"), \
+                patch("voice_ming_tiny.client.subprocess.Popen", side_effect=[first, second]), \
+                patch.object(client, "_health", side_effect=health), patch.object(client, "_control"), \
+                patch("voice_ming_tiny.client.time.sleep"):
+            network.socket.return_value.__enter__.return_value.connect_ex.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "取消"):
+                client.start(cancelled=stopped.is_set)
+            self.assertFalse(client.is_running())
+            self.assertIsNone(client._proc)
+            first.kill.assert_called_once()
+            first.wait.assert_called_once()
+            client.start()
+            self.assertTrue(client.is_running())
+            self.assertEqual(stages, ["启动服务", "加载模型", "加载模型", "启动服务"])
+            client.stop()
+        log = client.log_path.read_text()
+        self.assertIn("startup=cancelled", log)
+        self.assertIn("startup=ready", log)
+        self.assertNotIn("private", log)
 
     async def test_unload_wakes_pending_health_read_without_stopping_external_service(self):
         from voice_ming_tiny import MingTiny
@@ -616,6 +793,155 @@ raise SystemExit(server.main())
             with self.assertRaisesRegex(RuntimeError, "依赖"):
                 client.start()
 
+    def test_warmup_uses_selected_language_acoustic_prompt_speaker_and_style(self):
+        from voice_ming_tiny import MingTiny
+
+        engine = MingTiny()
+        for language, expected in (("auto", "zh"), ("en", "en")):
+            engine.configure(dict(
+                external=True, mode="hybrid", ref_language=language, custom_style="轻声问候",
+                ref_audio="zh.wav", ref_text="中文", speaker_ref_audio="speaker-zh.wav",
+                ref_audio_en="en.wav", ref_text_en="English", speaker_ref_audio_en="speaker-en.wav",
+            ))
+            self.assertEqual(engine.client.warmup_ref_audio, f"{expected}.wav")
+            self.assertEqual(engine.client.warmup_speaker_audio, f"speaker-{expected}.wav")
+            self.assertEqual(engine.client.warmup_instruction, engine._build_payload("你好。")["instruction"])
+            self.assertEqual(engine.client.warmup_target_language, "Chinese" if expected == "zh" else "English")
+            self.assertEqual(engine.client.warmup_mode, "hybrid")
+
+    def test_preload_respects_mode_even_with_transcribed_reference(self):
+        from voice_ming_tiny.server import MingRunner
+
+        prompt = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ref.wav"
+        prompt.touch()
+        for mode in ("paralinguistic", "freeform", "hybrid"):
+            runner = MingRunner("m", "u", warmup_ref_audio=str(prompt), warmup_ref_text="hello",
+                                warmup_mode=mode, warmup_target_language="English")
+            runner._torch = Mock()
+            runner.stream_pcm44k = Mock(return_value=())
+            runner._warmup()
+            payload = runner.stream_pcm44k.call_args.args[0]
+            self.assertEqual(payload["mode"], mode)
+            self.assertEqual(payload["target_language"], "English")
+            self.assertEqual(payload["text"], "Hello.")
+            self.assertEqual(payload["stream_chunk_steps"], 6)
+            self.assertGreater(payload["min_decode_steps"], 6)
+            runner._torch.cuda.synchronize.assert_called_once()
+
+    def test_warmup_survives_removal_of_separate_speaker_reference(self):
+        from voice_ming_tiny.server import MingRunner
+
+        with tempfile.TemporaryDirectory() as temp:
+            prompt = Path(temp) / "prompt.wav"
+            prompt.touch()
+            runner = MingRunner("m", "u", warmup_ref_audio=str(prompt), warmup_ref_text="样音",
+                                warmup_speaker_audio=str(Path(temp) / "removed.wav"))
+            runner._torch = Mock()
+            runner._torch.cuda.is_available.return_value = False
+            runner.stream_pcm44k = Mock(return_value=())
+            runner._warmup()
+            payload = runner.stream_pcm44k.call_args.args[0]
+            self.assertEqual(payload["ref_audio"], str(prompt))
+            self.assertEqual(payload["speaker_ref_audio"], "")
+
+    def test_missing_clone_audio_fails_before_launch_and_during_load(self):
+        from voice_ming_tiny.client import MingServerClient
+        from voice_ming_tiny.server import MingRunner
+
+        options = dict(model_dir=str(self.site), upstream_dir=str(self.site), warmup_mode="hybrid",
+                       warmup_ref_audio=str(self.site / "missing.wav"), warmup_ref_text="示例")
+        client = MingServerClient(**options, python_executable=sys.executable)
+        with patch("voice_ming_tiny.client.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(FileNotFoundError, "参考音频"):
+                client.start()
+            launch.assert_not_called()
+        runner = MingRunner(**options)
+        with self.assertRaises(FileNotFoundError):
+            runner._warmup()
+
+    def test_short_http_chunk_reaches_resampler_before_next_inference_block(self):
+        from voice_ming_tiny.client import MingServerClient
+        from voice_ming_tiny.server import MingRunner, make_handler
+
+        runner = MingRunner("m", "u")
+        runner.ready = True
+        release = threading.Event()
+        second = threading.Event()
+        # Split one sample across a short first HTTP chunk and its successor.
+        pcm = np.arange(17640, dtype="<i2").tobytes()
+
+        def stream(payload, cancelled):
+            yield pcm[:7055]
+            release.wait(2)
+            second.set()
+            yield pcm[7055:]
+
+        runner.stream_pcm44k = stream
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(runner, threading.Event()))
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        client = MingServerClient(port=srv.server_address[1], external=True)
+        audio = client.stream_pcm24k({"text": "hello"})
+        try:
+            first = next(audio)
+            self.assertTrue(first)
+            self.assertFalse(second.is_set(), "client waited across the first HTTP chunk")
+            release.set()
+            whole = first + b"".join(audio)
+            expected = resample_poly(np.frombuffer(pcm, dtype="<i2").astype(np.float64), 80, 147)
+            actual = np.frombuffer(whole, dtype="<i2")
+            np.testing.assert_allclose(actual, expected, atol=1)
+        finally:
+            release.set()
+            audio.close()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
+
+    def test_first_stream_in_fresh_worker_does_not_import_scipy(self):
+        from voice.environment import audio_environment
+
+        fake = _FakeMingServer()
+        self.addCleanup(fake.close)
+        # Use a fresh interpreter so an earlier audio test cannot hide the
+        # first scipy.signal import behind its module cache.
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from voice_ming_tiny.client import MingServerClient
+api = MingServerClient(external=True, port=int(sys.argv[2]), log_path='unused')
+assert 'numpy' not in sys.modules and 'scipy' not in sys.modules
+audio = api.stream_pcm24k({'text': 'hello'})
+assert len(next(audio)) > 0
+assert 'scipy' not in sys.modules
+assert b''.join(audio)
+assert 'scipy' not in sys.modules
+"""
+        subprocess.run([sys.executable, "-B", "-c", script, str(self.site), str(fake.port)],
+                       env=audio_environment(), check=True, timeout=15)
+
+    def test_resampler_matches_scipy_through_every_phase_and_tail(self):
+        from voice_ming_tiny.protocol import ContinuousResampler
+
+        rng = np.random.default_rng(451)
+        for rate, up, down in ((44100, 80, 147), (48000, 1, 2), (24000, 1, 1)):
+            for size in (1, 17, 146, 147, 148, 293, 294, 295, 44100):
+                with self.subTest(rate=rate, size=size):
+                    x = rng.integers(-32768, 32768, size=size) / 32768.0
+                    x[0], x[-1] = -1.0, 32767 / 32768
+                    expected = resample_poly(x, up, down).astype(np.float32)
+                    resampler = ContinuousResampler(rate)
+                    parts = []
+                    pos = 0
+                    while pos < size:
+                        end = pos + int(rng.integers(1, 300))
+                        parts.append(resampler.process(x[pos:end]))
+                        pos = end
+                    parts.append(resampler.process(x[:0], final=True))
+                    actual = np.concatenate(parts)
+                    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-7)
+                    np.testing.assert_array_equal(np.rint(actual * 32768), np.rint(expected * 32768))
+
     def test_continuous_resampler_matches_whole_signal(self):
         from voice_ming_tiny.protocol import ContinuousResampler
 
@@ -624,8 +950,11 @@ raise SystemExit(server.main())
         signal = (0.5 * np.sin(2 * np.pi * 523.25 * t) + 0.2 * rng.standard_normal(t.size)).astype(np.float32)
         expected = resample_poly(signal.astype(np.float64), 80, 147).astype(np.float32)
 
+        shared = ContinuousResampler()
+        self.assertFalse(shared._h.flags.writeable)
         for chunk_sizes in ([3528, 3528, 3528], [1000, 4777, 2333, 8192]):
             resampler = ContinuousResampler(44100, 24000)
+            self.assertIs(shared._h, resampler._h)
             out_parts = []
             pos = 0
             idx = 0
@@ -633,6 +962,7 @@ raise SystemExit(server.main())
                 step = chunk_sizes[idx % len(chunk_sizes)]
                 idx += 1
                 part = resampler.process(signal[pos:pos + step], final=False)
+                self.assertIsNone(resampler._ring.base)
                 if part.size:
                     out_parts.append(part)
                 pos += step
@@ -644,6 +974,196 @@ raise SystemExit(server.main())
             # Interior samples match resample_poly tightly without boundary clicks.
             max_err = float(np.max(np.abs(actual[20:-20] - expected[20:-20])))
             self.assertLess(max_err, 2e-4)
+
+    def test_compile_fallback_releases_failed_model_before_reload(self):
+        from voice_ming_tiny.server import MingRunner
+
+        runner = MingRunner("m", "u")
+        released = []
+        runner._torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: released.append(ref() is None)))
+        ref = None
+        attempts = []
+
+        class Model:
+            pass
+
+        def load(path, *, compile_flow, **options):
+            nonlocal ref
+            attempts.append(compile_flow)
+            model = Model()
+            if compile_flow:
+                ref = weakref.ref(model)
+                model.cycle = model
+                raise RuntimeError("private details")
+            self.assertIsNone(ref())
+            return model
+
+        with redirect_stderr(StringIO()) as log:
+            self.assertIsInstance(runner._load_quantized(load), Model)
+        self.assertNotIn("private details", log.getvalue())
+        self.assertEqual(attempts, [True, False])
+        self.assertEqual(released, [True])
+        with self.assertRaises(ValueError):
+            runner._load_quantized(Mock(side_effect=ValueError()))
+
+    def test_known_resource_or_file_errors_do_not_load_the_entire_model_twice(self):
+        from voice_ming_tiny.server import MingRunner
+
+        for failure in (FileNotFoundError, PermissionError, MemoryError, type("OutOfMemoryError", (RuntimeError,), {})):
+            runner = MingRunner("m", "u")
+            loader = Mock(side_effect=failure())
+            with self.assertRaises(failure):
+                runner._load_quantized(loader)
+            loader.assert_called_once()
+
+    def test_failed_and_empty_cuda_warmups_never_advertise_ready(self):
+        from voice_ming_tiny.server import MingRunner
+
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        tts = SimpleNamespace(engine=SimpleNamespace(model=object()), sample_rate=44100)
+        api = SimpleNamespace(MingTinyTTS=SimpleNamespace(from_pretrained=lambda *a, **k: tts))
+        with patch.dict(sys.modules, {"torch": torch, "ming_tiny.api": api}), patch.dict(os.environ), \
+                patch.object(sys, "path", sys.path.copy()), redirect_stderr(StringIO()):
+            for chunks, ready in ((RuntimeError("failed"), False), ([], False), ([b"pcm"], True)):
+                runner = MingRunner(str(self.site), str(self.site))
+                runner.stream_pcm44k = Mock(side_effect=[chunks])
+                if ready:
+                    runner.load()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        runner.load()
+                self.assertEqual(runner.ready, ready)
+                self.assertEqual(runner.stage, "ready" if ready else "warmup")
+
+    def test_legacy_tuning_cache_reuses_only_matching_choices(self):
+        from voice_ming_tiny import tuning
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, TRITON_CACHE_DIR=str(root), FLA_CACHE_RESULTS="1"))
+        gpu = SimpleNamespace(name="example", major=1, minor=2, multi_processor_count=3)
+        torch = SimpleNamespace(__version__="sample", version=SimpleNamespace(cuda="test"),
+                                cuda=SimpleNamespace(get_device_properties=lambda device: gpu))
+        triton = SimpleNamespace(__version__="3.3.1")
+        self.enterContext(patch.dict(sys.modules, {
+            "triton": triton, "fla": SimpleNamespace(__version__="test"),
+            "triton.compiler.compiler": SimpleNamespace(triton_key=lambda: "compiler"),
+        }))
+        configs = [SimpleNamespace(all_kwargs=lambda n=n: {"BLOCK": n}) for n in (32, 64)]
+        key = (64, True, "torch.float16")
+        tuner = SimpleNamespace(fn=SimpleNamespace(cache_key="kernel"), keys=["N", "FLAG"], configs=configs,
+                                cache={key: configs[1], ("private prompt",): configs[0]})
+        self.enterContext(patch.object(tuning, "_tuners", return_value=[("fla.test", tuner)]))
+        self.assertEqual(tuning.warmup_choices(torch, "cuda", save=True), 1)
+        path, = root.iterdir()
+        self.assertNotIn("private prompt", path.read_text())
+        tuner.cache.clear()
+        self.assertEqual(tuning.warmup_choices(torch, "cuda"), 1)
+        self.assertIs(tuner.cache[key], configs[1])
+        tuner.cache.clear()
+        for obj, field, value in ((tuner.fn, "cache_key", "changed"), (gpu, "major", 4),
+                                  (tuner, "configs", configs[::-1]), (triton, "__version__", "3.4.0")):
+            with patch.object(obj, field, value):
+                self.assertEqual(tuning.warmup_choices(torch, "cuda"), 0)
+        with patch.dict(os.environ, FLA_CACHE_RESULTS="0"):
+            self.assertEqual(tuning.warmup_choices(torch, "cuda"), 0)
+        path.write_bytes(b"partial")
+        self.assertEqual(tuning.warmup_choices(torch, "cuda"), 0)
+        self.assertEqual(tuner.cache, {})
+        self.assertEqual(tuning._restore([("fla.test", tuner)], {
+            "fla.test": (tuning._signature(tuner), [(list(key), -1), (list(key), 2)])
+        }), 0)
+        tuner.cache[key] = configs[0]
+        path.write_bytes(b"x" * (tuning._MAX_BYTES + 1))
+        self.assertFalse(tuning._read(path))
+        with patch.object(tuning.os, "replace", side_effect=PermissionError()):
+            self.assertEqual(tuning.warmup_choices(torch, "cuda", save=True), 0)
+        self.assertEqual(list(root.iterdir()), [path])
+        self.assertEqual(path.stat().st_size, tuning._MAX_BYTES + 1)
+        self.assertEqual(tuning.warmup_choices(torch, "cuda", save=True), 1)
+        tuner.cache.clear()
+        self.assertEqual(tuning.warmup_choices(torch, "cuda"), 1)
+        self.assertIs(tuner.cache[key], configs[0])
+        with patch.dict(sys.modules, {"triton.compiler.compiler": None}):
+            self.assertEqual(tuning.warmup_choices(torch, "cuda"), 0)
+
+    def test_external_ready_acknowledgement_cannot_commit_after_cancel(self):
+        from voice_ming_tiny.client import MingServerClient
+
+        client = MingServerClient(external=True)
+        stopped = threading.Event()
+        with patch.object(client, "_health", side_effect=lambda **kw: stopped.set() or {"ready": True}):
+            with self.assertRaisesRegex(RuntimeError, "取消"):
+                client.start(cancelled=stopped.is_set)
+        self.assertFalse(client.is_running())
+        with patch.object(client, "_health", return_value={"ready": True}):
+            client.start()
+        self.assertTrue(client.is_running())
+        client.stop()
+
+    def test_reference_caches_are_bounded_and_do_not_retain_waveforms(self):
+        from voice_ming_tiny.server import MingRunner
+
+        runner = MingRunner("m", "u")
+        modified = {}
+        runner._ref_key = lambda path: (path, modified.get(path, 0))
+        waveforms = []
+
+        def waveform(path):
+            wav = np.zeros((1, 44100), np.float32)
+            waveforms.append(weakref.ref(wav))
+            return wav
+
+        runner.engine = SimpleNamespace(extract_prompt_waveform=waveform)
+        runner.model = SimpleNamespace(
+            parameters=lambda: iter([SimpleNamespace(device="cpu")]),
+            audio=SimpleNamespace(encode_latent=lambda *a, **kw: (np.ones((1, 4, 5)), None)),
+        )
+        runner._torch = SimpleNamespace(
+            long="long", Generator=lambda **kw: SimpleNamespace(manual_seed=lambda seed: None),
+            tensor=lambda x, **kw: x, isfinite=np.isfinite,
+        )
+        for cache, prepare in ((runner._spk_cache, lambda path: object()), (runner._latent_cache, runner._encode_prompt)):
+            modified.clear()
+            first = runner._reference(cache, "0", prepare)
+            for i in range(1, 8):
+                runner._reference(cache, str(i), prepare)
+            self.assertIs(runner._reference(cache, "0", prepare), first)
+            runner._reference(cache, "8", prepare)
+            self.assertEqual(len(cache), 8)
+            self.assertNotIn("1", cache)
+            self.assertIs(runner._reference(cache, "0", prepare), first)
+            modified["0"] = 1
+            self.assertIsNot(runner._reference(cache, "0", prepare), first)
+            self.assertEqual(len(cache), 8)
+
+        def fail(*args, **kwargs):
+            raise ValueError
+
+        runner.model.audio.encode_latent = fail
+        with self.assertRaises(ValueError):
+            runner._reference(runner._latent_cache, "bad", runner._encode_prompt)
+        self.assertNotIn("bad", runner._latent_cache)
+        self.assertEqual(len(waveforms), 11)
+        self.assertTrue(all(ref() is None for ref in waveforms))
+
+    def test_preloaded_reference_is_rechecked_on_reuse(self):
+        from voice_ming_tiny.server import MingRunner
+
+        runner = MingRunner("m", "u")
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "speaker.wav"
+        path.touch()
+        previous = path.stat().st_mtime_ns
+        prepare = Mock(side_effect=lambda name: object())
+        for cache in (runner._spk_cache, runner._latent_cache):
+            value = runner._reference(cache, str(path), prepare)
+            self.assertIs(value, runner._reference(cache, str(path), prepare))
+        os.utime(path, ns=(previous, previous + 2_000_000_000))
+        for cache in (runner._spk_cache, runner._latent_cache):
+            old = next(iter(cache.values()))[1]
+            self.assertIsNot(old, runner._reference(cache, str(path), prepare))
+            self.assertEqual(len(cache), 1)
+        self.assertEqual(prepare.call_count, 4)
 
     async def test_stream_turn_synthesize_cancel_and_recovery(self):
         fake = _FakeMingServer()
@@ -838,6 +1358,36 @@ raise SystemExit(server.main())
                     done = True
         self.assertTrue(done)
 
+    async def test_cancel_discards_audio_already_in_flight(self):
+        from voice_ming_tiny import MingTiny
+
+        engine = MingTiny()
+        engine.configure({"external": True, "mode": "freeform"})
+        reading = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def stream(*args, **kwargs):
+            loop.call_soon_threadsafe(reading.set)
+            release.wait(3)
+            yield bytes(480)
+
+        async def empty():
+            if False:
+                yield
+
+        engine.client.stream_pcm24k = stream
+        async with aclosing(engine.stream_turn(TURN, SpeechPiece("hello", index=0), empty())) as events:
+            self.assertEqual((await anext(events)).kind, EventKind.SPEAKING)
+            pending = asyncio.create_task(anext(events, None))
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                self.assertTrue(await engine.cancel_and_retire(TURN.playback_gen_id))
+            finally:
+                release.set()
+            self.assertIsNone(await pending)
+        self.assertFalse(engine._active_stops)
+
     async def test_server_stream_error_responses_and_recovery(self):
         import socket
         from voice_ming_tiny.server import make_handler
@@ -868,6 +1418,8 @@ raise SystemExit(server.main())
                 yield pcm
                 if self.behavior == "fail_mid":
                     raise RuntimeError("boom mid stream")
+                if self.behavior == "partial_sample":
+                    yield b"x"
 
         runner = _StubRunner()
         shutdown = threading.Event()
@@ -935,6 +1487,11 @@ raise SystemExit(server.main())
                 async for _ in events:
                     pass
 
+        runner.behavior = "partial_sample"
+        with self.assertRaisesRegex(ValueError, "不完整的 PCM"):
+            list(engine.client.stream_pcm24k({"text": "partial"}))
+        self.assertIsNone(engine.client._active_conn)
+
         runner.behavior = "ok"
         done = False
         async with aclosing(speech.stream_turn(TURN, SpeechPiece("ok", index=0), empty())) as events:
@@ -944,17 +1501,38 @@ raise SystemExit(server.main())
         self.assertTrue(done)
 
     def test_server_stream_chunk_always_flushes_last_chunk(self):
-        from types import SimpleNamespace
+        # Steps, minimum, maximum, requested width. Include stops on both
+        # sides of each opening block, the hard limit and steady refills.
+        cases = (
+            (1, 1, 20, 6), (4, 1, 20, 6), (6, 1, 20, 6), (7, 1, 20, 6),
+            (12, 1, 20, 6), (13, 1, 20, 6), (12, 13, 12, 6), (13, 13, 20, 6),
+            (58, 13, 80, 6), (17, 13, 20, 3), (16, 13, 20, 1), (18, 13, 20, 0),
+        )
+        abort_tail = ("fail_tail", "cancel_tail")
+        for device, alignment, lm in product(("cpu", "cuda"), ("new", "old"), ("reference", "mtp", "unknown")):
+            for case in cases:
+                with self.subTest(device=device, alignment=alignment, lm=lm, case=case):
+                    self._check_decode(device, alignment, lm, *case)
+            with self.subTest(device=device, alignment=alignment, lm=lm, recovery=True):
+                self._check_decode(device, alignment, lm, 16, 13, 16, 6,
+                                   prior_runs=("preload",) if device == "cuda" else ())
+                self._check_decode(device, alignment, lm, 17, 13, 17, 6, prior_runs=("cancel_first",))
+                self._check_decode(device, alignment, lm, 16, 13, 20, 0, prior_runs=abort_tail)
+            if device == "cuda":
+                for cap in (7, 12, 22):
+                    with self.subTest(alignment=alignment, lm=lm, overloaded=cap):
+                        self._check_decode(device, alignment, lm, cap, 13, cap, 6, overloaded=True,
+                                           prior_runs=abort_tail if cap == 7 else ())
+
+    def _check_decode(self, device_type, alignment, lm, total_steps, minimum, maximum, chunk_size,
+                      *, overloaded=False, prior_runs=()):
         from voice_ming_tiny.server import MingRunner
 
-        # Verify server.stream_pcm44k rejects hybrid/paralinguistic without ref_text,
-        # and verify chunk buffering always calls _decode_vae_chunk(..., last_chunk=True)
-        # even when generated steps is an exact multiple of stream_chunk_steps.
         class _FakeTensor:
             def __init__(self, shape, val=0.0):
                 self.shape = shape
                 self.dtype = "f32"
-                self.device = SimpleNamespace(type="cpu")
+                self.device = SimpleNamespace(type=device_type)
                 self.ndim = len(shape)
                 self._val = val
 
@@ -976,6 +1554,11 @@ raise SystemExit(server.main())
             def float(self):
                 return self
 
+            detach = cpu = squeeze = float
+
+            def numpy(self):
+                return np.ones(self.shape[-1], np.float32) * 0.1
+
             def item(self):
                 return self._val
 
@@ -990,89 +1573,199 @@ raise SystemExit(server.main())
             def __setitem__(self, key, value):
                 pass
 
-        for total_steps in (6, 12, 13):
-            runner = MingRunner("m", "u")
-            decode_calls = []
-            step_counter = [0]
+        runner = MingRunner("m", "u")
+        cancel = threading.Event()
+        decode_calls = []
+        decoded_at = []
+        step_counter = [0]
+        stop_probes = []
+        forwards = []
+        active = weakref.WeakSet()
+        caches = weakref.WeakSet()
 
-            class _FakeFlow:
-                def sample(self, *args, **kwargs):
-                    step_counter[0] += 1
-                    return _FakeTensor((1, 1, 4))
+        class _FakeFlow:
+            def sample(self, *args, **kwargs):
+                step_counter[0] += 1
+                step = _FakeTensor((1, 1, 4))
+                active.add(step)
+                return step
 
-            class _FakeModel:
-                config = SimpleNamespace(tts_config={
-                    "patch_size": 1, "history_size": 1, "latent_dim": 4,
-                    "prompt_format": "chat", "sampling_contract": "native", "decode_alignment": "new",
-                })
-                flowloss = _FakeFlow()
+        class _FakeLM:
+            num_nextn_predict_layers = int(lm == "mtp")
 
-                def parameters(self):
-                    return iter([_FakeTensor((1,))])
+            def get_decoder(self):
+                return self._decode
 
-                def build_tts_prompt_ids(self, *args, **kwargs):
-                    return _FakeTensor((1, 4)), None
+            def _decode(self, **kwargs):
+                forwards.append(kwargs["output_hidden_states"])
+                kv = _FakeTensor((1,))
+                caches.add(kv)
+                return SimpleNamespace(
+                    last_hidden_state=_FakeTensor((1, 1, 8)),
+                    past_key_values=kv,
+                )
 
-                def get_input_embeddings(self):
-                    return lambda ids: _FakeTensor((1, 4, 8))
+            def __call__(self, **kwargs):
+                out = self._decode(**kwargs)
+                return SimpleNamespace(hidden_states=[out.last_hidden_state], past_key_values=out.past_key_values)
 
-                def model(self, **kwargs):
-                    return SimpleNamespace(
-                        hidden_states=[_FakeTensor((1, 1, 8))],
-                        past_key_values=None,
-                    )
+        class _UnknownLM(_FakeLM):
+            pass
 
-                def stop_head(self, hidden):
-                    return _FakeTensor((1, 1, 2), 1.0 if step_counter[0] >= total_steps else 0.0)
+        class _FakeModel:
+            config = SimpleNamespace(tts_config={
+                "patch_size": 1, "history_size": 1, "latent_dim": 4,
+                "prompt_format": "chat", "sampling_contract": "native", "decode_alignment": "new",
+            })
+            flowloss = _FakeFlow()
+            model = _UnknownLM() if lm == "unknown" else _FakeLM()
 
-                def linear_proj_audio(self, sampled):
-                    return _FakeTensor((1, 1, 8))
+            def parameters(self):
+                return iter([_FakeTensor((1,))])
 
-            runner.model = _FakeModel()
-            runner.engine = SimpleNamespace(tokenizer=object())
-            runner._torch = SimpleNamespace(
-                inference_mode=lambda: __import__("contextlib").nullcontext(),
-                zeros=lambda *s, **kw: _FakeTensor(s),
-                arange=lambda a, b, **kw: _FakeTensor((b - a,)),
-                cat=lambda items, dim=1: _FakeTensor((1, len(items), 4)),
-                long="long",
-                float32="f32",
-            )
+            def build_tts_prompt_ids(self, *args, **kwargs):
+                return _FakeTensor((1, 4)), None
 
-            def _fake_decode(chunk_latents, *, kv, state, last_chunk, autocast_ctx):
-                decode_calls.append((chunk_latents.shape[1], last_chunk))
-                return np.ones(441, dtype=np.float32) * 0.1, state, kv
+            def get_input_embeddings(self):
+                return lambda ids: _FakeTensor((1, 4, 8))
 
-            runner._decode_vae_chunk = _fake_decode
+            def stop_head(self, hidden):
+                stop_probes.append(step_counter[0])
+                return _FakeTensor((1, 1, 2), 1.0 if step_counter[0] >= total_steps else 0.0)
 
-            fake_inf = SimpleNamespace(seed_everything=lambda s: None)
-            fake_pc = SimpleNamespace(
-                BASE_PROTOCOL="base",
-                NATIVE_FP32_SAMPLING="native",
-                OLD_SHIFT_DECODE_ALIGNMENT="old",
-                decode_alignment=lambda cfg: "new",
-                prompt_format=lambda cfg: "chat",
-                sampling_contract=lambda cfg: "native",
-            )
-            with patch.dict(sys.modules, {
-                "ming_tiny": SimpleNamespace(),
-                "ming_tiny.inference": fake_inf,
-                "ming_tiny.prompt_contract": fake_pc,
-            }):
-                # Also verify server rejects hybrid missing ref_text
-                with self.assertRaisesRegex(ValueError, "逐字稿"):
-                    list(runner.stream_pcm44k(
-                        {"text": "hi", "mode": "hybrid", "ref_audio": "a.wav", "ref_text": ""},
-                        threading.Event(),
-                    ))
-                chunks = list(runner.stream_pcm44k(
-                    {"text": "hi", "mode": "freeform", "stream_chunk_steps": 6, "min_decode_steps": 1, "max_decode_steps": 20},
+            def linear_proj_audio(self, sampled):
+                return _FakeTensor((1, 1, 8))
+
+        runner.model = _FakeModel()
+        runner.engine = SimpleNamespace(tokenizer=object())
+        runner._torch = SimpleNamespace(
+            inference_mode=nullcontext,
+            autocast=lambda **kw: nullcontext(),
+            cuda=SimpleNamespace(is_available=lambda: device_type == "cuda", synchronize=Mock()),
+            zeros=lambda *s, **kw: _FakeTensor(s),
+            arange=lambda a, b, **kw: _FakeTensor((b - a,)),
+            cat=lambda items, dim=1: _FakeTensor((1, len(items), 4)),
+            long="long",
+            float32="f32",
+        )
+
+        def finish_decode():
+            if scenario == "cancel_tail":
+                cancel.set()
+            elif scenario == "fail_tail":
+                raise RuntimeError("decoder failed")
+
+        def _fake_decode(chunk_latents, *, kv, state, last_chunk, autocast_ctx):
+            self.assertGreater(chunk_size, 0)
+            decode_calls.append((chunk_latents.shape[1], last_chunk))
+            self.assertLessEqual(len(active), 1)
+            self.assertEqual(len(caches), 0 if last_chunk else 1)
+            decoded_at.append(step_counter[0])
+            if last_chunk:
+                finish_decode()
+            if len(decode_calls) == 1 and not last_chunk:
+                # The streaming upsampler needs the next block for lookahead.
+                return np.empty(0, np.float32), state, kv
+            return np.full(441, len(decode_calls) / 32768, np.float32), state, kv
+
+        def _whole(chunk_latents):
+            self.assertEqual(chunk_size, 0)
+            self.assertFalse(caches)
+            self.assertLessEqual(len(active), 1)
+            self.assertEqual(chunk_latents.shape[1], total_steps)
+            finish_decode()
+            return _FakeTensor((1, total_steps * 441))
+
+        runner.model.audio = SimpleNamespace(infer_from_latent=_whole)
+        runner._decode_vae_chunk = _fake_decode
+
+        fake_inf = SimpleNamespace(seed_everything=lambda s: None)
+        fake_pc = SimpleNamespace(
+            BASE_PROTOCOL="base",
+            NATIVE_FP32_SAMPLING="native",
+            OLD_SHIFT_DECODE_ALIGNMENT="old",
+            decode_alignment=lambda cfg: alignment,
+            prompt_format=lambda cfg: "chat",
+            sampling_contract=lambda cfg: "native",
+        )
+        clock = SimpleNamespace(perf_counter=lambda: step_counter[0] * (0.15 if overloaded else 0.04))
+        with patch("voice_ming_tiny.server.time", clock), patch.dict(sys.modules, {
+            "ming_tiny": SimpleNamespace(),
+            "ming_tiny.inference": fake_inf,
+            "ming_tiny.prompt_contract": fake_pc,
+            "ming_tiny.modeling_bailing_moe_v3": SimpleNamespace(BailingMoeV3ForCausalLM=_FakeLM),
+        }):
+            # Also verify server rejects hybrid missing ref_text
+            with self.assertRaisesRegex(ValueError, "逐字稿"):
+                list(runner.stream_pcm44k(
+                    {"text": "hi", "mode": "hybrid", "ref_audio": "a.wav", "ref_text": ""},
                     threading.Event(),
                 ))
-            self.assertTrue(chunks)
-            self.assertEqual(sum(n for n, _ in decode_calls), total_steps)
-            self.assertTrue(decode_calls[-1][1], f"last_chunk=True missing for total_steps={total_steps}: {decode_calls}")
-            self.assertTrue(all(not last for _, last in decode_calls[:-1]), decode_calls)
+            payload = {"text": "hi", "mode": "freeform", "stream_chunk_steps": chunk_size,
+                       "min_decode_steps": minimum, "max_decode_steps": maximum}
+            for scenario in prior_runs:
+                if scenario == "preload":
+                    with redirect_stderr(StringIO()):
+                        runner._warmup()
+                    runner._torch.cuda.synchronize.assert_called_once()
+                    self.assertEqual(decoded_at[:2], [4, 6])
+                    self.assertTrue(decode_calls[-1][1])
+                elif scenario == "cancel_first":
+                    stream = runner.stream_pcm44k(payload, cancel)
+                    self.assertTrue(next(stream))
+                    cancel.set()
+                    self.assertEqual(list(stream), [])
+                    self.assertEqual(step_counter[0], 6 if device_type == "cuda" else 12)
+                elif scenario == "fail_tail":
+                    with self.assertRaisesRegex(RuntimeError, "decoder failed"):
+                        next(runner.stream_pcm44k(payload, cancel))
+                else:
+                    self.assertEqual(list(runner.stream_pcm44k(payload, cancel)), [])
+                self.assertFalse(caches)
+                self.assertFalse(active)
+                self.assertFalse(runner._gpu_lock.locked())
+                cancel.clear()
+                decode_calls.clear()
+                decoded_at.clear()
+                step_counter[0] = 0
+                forwards.clear()
+                stop_probes.clear()
+            scenario = None
+            stream = runner.stream_pcm44k(payload, cancel)
+            first = next(stream)
+            self.assertTrue(first)
+            if device_type == "cuda" and chunk_size == 6 and minimum == 13:
+                self.assertEqual(decoded_at[:2], [4, 6])
+                self.assertEqual(step_counter[0], min(total_steps, 12) if overloaded else 6)
+            chunks = [first, *stream]
+
+        expected_forwards = min(maximum, total_steps + int(alignment == "new"))
+        self.assertEqual(forwards, [lm != "reference"] * expected_forwards)
+        self.assertEqual(stop_probes, list(range(minimum, expected_forwards + int(alignment == "old"))))
+        self.assertFalse(caches)
+        self.assertFalse(active)
+        self.assertFalse(runner._gpu_lock.locked())
+        if not chunk_size:
+            self.assertEqual(chunks, [first])
+            self.assertEqual(len(first), total_steps * 441 * 2)
+            self.assertEqual(decode_calls, [])
+            return
+
+        self.assertEqual(sum(n for n, _ in decode_calls), total_steps)
+        self.assertTrue(decode_calls[-1][1], decode_calls)
+        self.assertTrue(all(not last for _, last in decode_calls[:-1]), decode_calls)
+        self.assertTrue(all(n > 0 for n, _ in decode_calls))
+        if chunk_size != 6 or device_type == "cpu":
+            self.assertTrue(all(n == chunk_size for n, _ in decode_calls[:-1]))
+        elif total_steps == 58:
+            self.assertEqual(decode_calls[-3:-1], [(6, False), (6, False)])
+        if overloaded:
+            self.assertEqual(len(first), 2 * 441 * 2)
+            self.assertTrue(all(n == 6 for n, _ in decode_calls[2:-1]))
+        # Each decoder output carries its call number. Check that withheld
+        # opening samples arrive once, in order, including on an early stop.
+        expected = [1] if len(decode_calls) == 1 else range(2, len(decode_calls) + 1)
+        np.testing.assert_array_equal(np.frombuffer(b"".join(chunks), "<i2"), np.repeat(list(expected), 441))
 
 
 if __name__ == "__main__":

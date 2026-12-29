@@ -8,10 +8,12 @@ from turn_fixtures import eventually
 from voice.channel_api import channel_profiles, extension_identity
 from voice_companion.channel_ids import ChannelIds
 from voice_companion.settings import Bindings, digest, normalize
+from voice_companion.workspace import Workspace
 
 
 ROOMS = dict(guild="space:a", user="someone", channel="chat/日常", mode="text",
              default_profile="home", profiles="reading=books")
+QQ = dict(guild="10001", user="fixture_ABC", channel="c2c", default_profile="default", mode="both")
 
 
 class Chat(Transport):
@@ -45,17 +47,87 @@ class ChannelCompanion(SessionTest):
         self.assertFalse(first.ids.valid("bad\n"))
         self.assertFalse(first.ids.valid("x" * 257))
 
-    async def start_chat(self, name):
+    def test_qq_private_route_keeps_manual_discord_roles_and_grants_separate(self):
+        options = normalize(dict(self.options, daily_profile="home", reading_profile="book"))
+        discord = dict(DISCORD, profiles=DISCORD["profiles"].replace("reading=", "book="))
+        legacy = Bindings(options, extension_identity("discord", discord, "demo"))
+        self.assertTrue(legacy.mapped)
+        options.update(controlled=True, computer_binding=legacy.computer_code)
+        self.assertTrue(legacy.computer_enabled)
+        for route in (QQ, dict(QQ, mode="text", default_profile="book")):
+            binding = Bindings(options, extension_identity("qq", route, "demo"))
+            self.assertTrue(binding.mapped)
+            self.assertEqual(binding.role(route["default_profile"]), "daily")
+            self.assertEqual(binding.reading, "")
+            self.assertFalse(binding.computer_enabled)
+        restored = Bindings(options, extension_identity("discord", discord, "demo"))
+        self.assertEqual((restored.daily, restored.reading), ("home", "book"))
+        self.assertTrue(restored.computer_enabled)
+
+        for name, route in (("discord", DISCORD), ("chat", QQ), ("qq", dict(QQ, user="")),
+                            ("qq", dict(QQ, guild="")), ("qq", dict(QQ, channel="group")),
+                            ("qq", dict(QQ, profiles="extra=room")), ("qq", dict(QQ, voice="room")),
+                            ("qq", dict(QQ, mode="unknown")), ("qq", dict(QQ, mode="voice", voice="room"))):
+            with self.subTest(name=name, route=route):
+                identity = extension_identity(name, route, "demo")
+                self.assertFalse(Bindings(options, identity).mapped)
+                with self.assertRaisesRegex(ValueError, "请核对日常"):
+                    Workspace(options, identity, active=True)
+
+    async def start_chat(self, name, rooms=ROOMS, *, authorized=True):
         self.transport = Chat()
         params = request()
-        params.update(channel=dict(name=name, options=ROOMS), channel_extensions=True,
+        params.update(channel=dict(name=name, options=rooms), channel_extensions=authorized,
                       extensions={"companion": dict(self.options, reminders=True)})
         await self.runtime.receive(params)
         await eventually(lambda: self.runtime.bridge is None or self.runtime.bridge._controllable)
         self.assertIsNotNone(self.runtime.bridge, self.events[-2:])
         self.host = self.runtime.bridge.extensions
+        if not authorized:
+            self.assertIsNone(self.host)
+            return
         self.ext = self.host.active[0]
         self.ws = self.ext.ws
+
+    async def test_qq_omitted_mode_defaults_to_text_only_with_extension_access(self):
+        self.options.update(daily_profile="home", reading_profile="book")
+        route = QQ.copy()
+        del route["mode"]
+        self.assertEqual(extension_identity("qq", route, "demo")["channel"]["mode"], "")
+        await self.start_chat("qq", route, authorized=False)
+        await self.disconnect()
+        await self.start_chat("qq", route)
+        self.assertEqual(self.ws.binding.role("default"), "daily")
+        reply = await self.respond("你好。", "c2c", id="text_1")
+        self.assertEqual(reply["text"], "这是已答复的内容。")
+
+    async def test_qq_daily_reply_requires_access_and_isolates_peer_and_platform(self):
+        self.options.update(daily_profile="home", reading_profile="book")
+        await self.start_chat("qq", QQ, authorized=False)
+        await self.disconnect()
+        await self.start_chat("qq", QQ)
+        reply = await self.respond("聊聊航海。", "c2c", id="in_1")
+        self.assertEqual(reply["confirm"]["target"], self.ws.binding.target)
+        self.assertEqual(reply["text"], "这是已答复的内容。")
+        self.assertIn("喜欢航海", self.calls[-1][2])
+        original = self.ws.session("default")
+        recent = self.ws.memory.recent(audience=self.ws.audience, session=original)
+        self.assertEqual(recent[0]["assistant"], reply["text"])
+        await self.respond("十分钟后提醒我出门", "c2c", id="in_2")
+        self.assertTrue(self.ws.reminders.pending())
+        grant = self.ws.binding.computer_code
+        await self.disconnect()
+        for name, route in (("qq", dict(QQ, user="fixture_XYZ")), ("qq", dict(QQ, guild="10002")),
+                            ("chat", QQ)):
+            if name == "chat":
+                self.options.update(daily_profile="", reading_profile="")
+            await self.start_chat(name, route)
+            session = self.ws.session("default")
+            self.assertNotEqual(session, original)
+            self.assertNotEqual(self.ws.binding.computer_code, grant)
+            self.assertFalse(self.ws.memory.recent(audience=self.ws.audience, session=session))
+            self.assertFalse(self.ws.reminders.pending())
+            await self.disconnect()
 
     async def test_memory_quotes_and_receipt_are_scoped_to_platform_and_room(self):
         await self.start_chat("chat")

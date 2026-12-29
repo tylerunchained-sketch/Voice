@@ -6,7 +6,8 @@ import numpy as np
 
 from turn_fixtures import MAX_PCM, VOICE, FakeDriver, FakeTTS, RecordingOutput, SessionController
 from voice.controller import SessionController as DefaultController
-from voice.asr_chunks import CHUNK_SAMPLES, PARTIAL_TRANSCRIPT_NOTICE, RATE
+from voice.asr_chunks import CHUNK_SAMPLES, PARTIAL_TRANSCRIPT_NOTICE, RATE, split_pcm_chunks
+from voice.asr_skill import ASRProtocol
 from voice.models import CaptureSource, EventKind, VoiceState
 
 
@@ -142,6 +143,93 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         self.command.assert_called_once_with(turn, "切到技术讨论，然后 Alpha Beta 完成")
         self.assert_voice_input(turn, "[轻声] 切到技术讨论，然后 Alpha Beta 完成。")
 
+    async def test_preview_uses_absolute_bounds_but_only_decodes_retained_pcm_at_chunk_edges(self):
+        for samples in (RATE - 1, RATE, RATE + 1, 2 * RATE, 2 * RATE + 1):
+            with self.subTest(samples=samples):
+                decode = AsyncMock(return_value=[("", "word")])
+                ctrl = self.controller(decode, preview_asr=lambda: True,
+                                       asr_protocol=lambda: ASRProtocol(chunk_seconds=1))
+                pcm = speech_pcm(samples)
+                turn = await ctrl.begin_capture(VOICE, pcm)
+                if ctrl._active.asr_worker:
+                    await wait(ctrl._active.asr_worker)
+                chunks = split_pcm_chunks(pcm, sample_width=2, max_samples=RATE)
+                tail = chunks[-1]
+                self.assertEqual(ctrl._active.audio, tail)
+                await asyncio.gather(ctrl.preview_tail(turn), ctrl.preview_tail(turn))
+                preview = ctrl._active.preview
+                self.assertIsNotNone(preview)
+                await wait(preview.task)
+                self.assertEqual((preview.start, preview.end), (samples - len(tail) // 2, samples))
+                self.assertEqual(decode.await_args.args[:2], (tail, " ".join(["word"] * (len(chunks) - 1))))
+                self.assertFalse(self.driver.calls)
+                await self.finish(ctrl, turn)
+                self.assertEqual([call.args[0] for call in decode.await_args_list], chunks)
+                self.assertEqual([args[:2] for args in self.driver.calls], [(turn, " ".join(["word"] * len(chunks)))])
+
+    async def test_late_preview_cannot_replace_equal_length_tail_after_prefix_release(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        first, last = speech_pcm(RATE), speech_pcm(RATE, start=RATE)
+        calls = []
+
+        async def decode(pcm, hint, token):
+            calls.append((pcm, hint))
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                return [("", "stale")]
+            return [("", "first" if pcm == first else "last")]
+
+        ctrl = self.controller(decode, preview_asr=lambda: True,
+                               asr_protocol=lambda: ASRProtocol(chunk_seconds=1))
+        turn = await ctrl.begin_capture(VOICE, first)
+        await ctrl.preview_tail(turn)
+        await wait(started.wait())
+        old = ctrl._active.preview
+        await self.feed(ctrl, turn, last)
+        await wait(ctrl._active.asr_worker)
+        self.assertEqual(ctrl._active.audio, last)
+        await ctrl.preview_tail(turn)
+        self.assertIsNone(ctrl._active.preview)
+        release.set()
+        await wait(old.task)
+        await ctrl.preview_tail(turn)
+        await self.finish(ctrl, turn)
+        self.assertEqual(calls, [(first, ""), (first, ""), (last, "first")])
+        self.assertEqual(self.driver.calls[0][:2], (turn, "first last"))
+
+    async def test_qwen_preview_wakes_idle_model_but_reuse_after_release_does_not_reload(self):
+        from voice import qwen_hybrid
+        from voice.engines import Engines
+        from voice.qwen_asr import QwenRecognizer
+
+        bank = Engines()
+        self.addAsyncCleanup(bank.close)
+        self.enterContext(patch("voice.plugins.load", return_value=QwenRecognizer()))
+        self.enterContext(patch.object(qwen_hybrid, "configuration", return_value={}))
+        load = self.enterContext(patch.object(qwen_hybrid, "load"))
+        load.return_value.asr.return_value.text = "已识别"
+        spec = dict(name="qwen3_asr", options=dict(model=".", backend="gguf", idle_minutes=1))
+        engine = await bank.get("asr", spec)
+        idle = bank._idle[id(engine)]
+        ctrl = self.controller(lambda pcm, hint, token: bank.decode(engine, pcm, hint),
+                               preview_asr=lambda: engine.supports_tail_preview,
+                               asr_engine_token=lambda: id(engine))
+        turn = await ctrl.begin_capture(VOICE, speech_pcm(RATE))
+        idle._expire()
+        await wait(idle._release)
+        self.assertFalse(engine.is_running())
+        await ctrl.preview_tail(turn)
+        await wait(ctrl._active.preview.task)
+        self.assertTrue(engine.is_running())
+        idle._expire()
+        await wait(idle._release)
+        await self.finish(ctrl, turn)
+        self.assert_voice_input(turn, "已识别")
+        self.assertFalse(engine.is_running())
+        self.assertEqual(load.call_count, 2)
+        load.return_value.asr.assert_called_once()
+
     async def test_cap_seals_exact_fill_and_oversized_frame_and_refuses_reopen(self):
         decode = AsyncMock(return_value=[("", "part")])
         ctrl = self.controller(decode)
@@ -160,6 +248,66 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(decode.await_count, 12)
                 self.assertEqual(b"".join(call.args[0] for call in decode.await_args_list), audio[:MAX_PCM])
                 self.assertEqual(self.driver.calls[-1][1], " ".join(["part"] * 12))
+
+    async def test_quiet_splits_and_capture_limit_survive_releasing_prefixes_and_reopening(self):
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                await self.check_quiet_splits_and_reopen(preview)
+
+    async def check_quiet_splits_and_reopen(self, preview):
+        decode = AsyncMock(side_effect=[[("", word)] for word in ("one", "provisional", "two", "three")])
+        ctrl = self.controller(decode, capture_limit_s=55, preview_asr=lambda: preview)
+        audio = bytearray(speech_pcm(56 * RATE))
+        for second in (23, 46):
+            start = second * 2 * RATE
+            audio[start:start + RATE] = bytes(RATE)
+        expected = split_pcm_chunks(bytes(audio[:55 * RATE * 2]), sample_width=2)
+        self.assertEqual(len(expected), 3)
+        self.assertTrue(all(len(pcm) < 2 * CHUNK_SAMPLES for pcm in expected))
+
+        offset = 27 * RATE * 2
+        turn = await ctrl.begin_capture(VOICE, audio[:offset])
+        await wait(ctrl._active.asr_worker)
+        self.assertEqual(ctrl._active.audio, audio[len(expected[0]):offset])
+        if preview:
+            await ctrl.preview_tail(turn)
+            await wait(ctrl._active.preview.task)
+            self.assertEqual(decode.await_args.args[:2], (audio[len(expected[0]):offset], "one"))
+        self.assertTrue(await ctrl.end_utterance(turn, semantic_eou=True, commit_delay_ms=60000))
+        await wait(ctrl._active.asr_worker)
+        self.assertEqual(ctrl._active.preview_used, preview)
+        self.assertEqual(ctrl._active.pending_transcript, "one provisional")
+
+        resumed = 51 * RATE * 2
+        reopened = await ctrl.speech_onset(turn, VOICE, audio[offset:resumed])
+        self.assert_reopened(ctrl, turn, reopened)
+        await wait(ctrl._active.asr_worker)
+        prefix_bytes = len(expected[0]) + len(expected[1])
+        self.assertEqual(ctrl._active.committed_samples * 2, prefix_bytes)
+        self.assertEqual(ctrl._active.audio, audio[prefix_bytes:resumed])
+        self.assertEqual(await self.feed(ctrl, reopened, audio[resumed:]), "sealed")
+        await wait(ctrl._active.asr_worker)
+        calls = decode.await_args_list
+        self.assertEqual([calls[index].args[0] for index in (0, 2, 3)], expected)
+        self.assertEqual(calls[3].args[1], "one two")
+        self.assert_voice_input(reopened, "one two three")
+
+    async def test_recorded_message_commits_every_byte_exactly_once_across_chunks(self):
+        from voice.audio_frontend import CPUAudioFrontend, EnergyVAD
+
+        decode = AsyncMock(return_value=[("", "word")])
+        ctrl = self.controller(decode, asr_protocol=lambda: ASRProtocol(chunk_seconds=1))
+        frontend = CPUAudioFrontend(ctrl, vad=EnergyVAD())
+        self.addAsyncCleanup(frontend.close)
+        frames = [(1000 + index).to_bytes(2, "little") * 512 for index in range(75)]
+        await frontend.feed_recording(frames)
+        turn = ctrl.active_turn
+        await wait(ctrl._active.asr_worker)
+        self.assertEqual(b"".join(call.args[0] for call in decode.await_args_list), b"".join(frames))
+        self.assertEqual(len(self.driver.calls), 1)
+        reply_turn, text, prompt = self.driver.calls[0]
+        self.assertEqual((reply_turn, text), (turn, "word word word"))
+        self.assertTrue(prompt.endswith(text))
 
     async def test_reopen_before_prefix_commit_drops_stale_worker_error(self):
         started = asyncio.Event()
@@ -214,7 +362,7 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctrl._active.committed_samples, CHUNK_SAMPLES)
         self.assertEqual(ctrl._active.prefix_segments, retired.prefix_segments)
         self.assertIsNot(ctrl._active.prefix_segments, retired.prefix_segments)
-        self.assertEqual(ctrl._active.audio, audio + preroll)
+        self.assertEqual(ctrl._active.audio, audio[CHUNK_SAMPLES * 2:] + preroll)
         self.assertEqual(await self.feed(ctrl, turn, preroll), "stale")
         await self.finish(ctrl, reopened)
         self.assertEqual(b"".join(call.args[0] for call in decode.await_args_list), audio + preroll)
@@ -249,7 +397,7 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         reopened = await ctrl.speech_onset(turn, VOICE, preroll)
         self.assert_reopened(ctrl, turn, reopened)
         self.assertEqual(ctrl._active.committed_samples, CHUNK_SAMPLES)
-        self.assertEqual(ctrl._active.audio, audio + preroll)
+        self.assertEqual(ctrl._active.audio, audio[CHUNK_SAMPLES * 2:] + preroll)
         await wait(stale_worker)
         self.assertTrue(cancelled.is_set())
         self.assertEqual(self.driver.calls, [])
@@ -271,6 +419,7 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         decode = AsyncMock(side_effect=[
             [("轻笑", "切到技术讨论")],
             EarUnavailable("unprocessable", partial_segments=[("轻笑", "Alpha"), ("", "Beta")]),
+            [("", "recovered")],
         ])
         ctrl = self.controller(decode)
         turn = await ctrl.begin_capture(VOICE, speech_pcm(26 * RATE))
@@ -287,6 +436,12 @@ class StreamingControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctrl.selected_profile, "casual")
         self.assertEqual(self.driver.calls, [])
         self.command.assert_not_called()
+
+        fresh = speech_pcm(RATE)
+        retry = await ctrl.begin_capture(VOICE, fresh)
+        await self.finish(ctrl, retry)
+        self.assertEqual(decode.await_args.args[:2], (fresh, ""))
+        self.assert_voice_input(retry, "recovered")
 
     async def test_engine_switch_while_decoding_rejects_result_without_fallback(self):
         entered = asyncio.Event()

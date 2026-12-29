@@ -100,6 +100,20 @@ class WarmupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.asr.closed, self.tts.closed), (1, 1))
         self.assertFalse(self.host.bank.slots or self.host._preloads)
 
+    async def test_idle_preference_change_does_not_supersede_inflight_model(self):
+        self.asr.supports_idle_release = True
+        task = await self.warm(1, "asr", "words")
+        await self.host.receive(dict(id=0, action="idle_policy", kind="asr", engine="words", minutes=5))
+        await self.host.receive(dict(id="new", action="dictate", asr=dict(name="words", options=dict(idle_minutes=5))))
+        self.assertFalse(task.cancelling())
+        mic, done = self.host.dictations["new"]
+        mic.feed(bytes(320))
+        mic.stop()
+        self.asr.ready.set()
+        await asyncio.wait_for(done, 2)
+        self.assertEqual(self.asr.starts, 1)
+        self.assertEqual(self.host.bank._idle[id(self.asr)].seconds, 300)
+
     async def test_preencode_voice_only_on_own_service(self):
         for external in (True, False):
             with self.subTest(external=external):

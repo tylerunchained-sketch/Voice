@@ -10,6 +10,7 @@ import uuid
 
 from . import discord_settings
 from .agents import pipe_process, read_message, write_message
+from .channel_api import ChannelReady
 from .environment import DISCORD_KEY, access_key
 from .models import ProfileConfig
 
@@ -34,7 +35,7 @@ class Discord:
         self.can_speak = True
         self._notices = []
         self.grants = {}
-        self.ready = asyncio.Event()
+        self.ready = ChannelReady()
         self._lock = asyncio.Lock()
 
     @staticmethod

@@ -1,4 +1,4 @@
-// Windows' in-box .NET Framework compiler builds both entry points.
+// Windows' in-box .NET Framework compiler builds the GUI entry points.
 // The interpreter remains a normal console executable so QProcess has working pipes.
 using System;
 using System.Diagnostics;
@@ -10,6 +10,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Voice")]
 #if PLUGINS
 [assembly: AssemblyTitle("Voice Plugins")]
+#elif UPGRADE
+[assembly: AssemblyTitle("Voice Upgrade")]
 #else
 [assembly: AssemblyTitle("Voice")]
 #endif
@@ -23,6 +25,8 @@ internal static class Launcher
         string root = AppDomain.CurrentDomain.BaseDirectory;
 #if PLUGINS
         string module = "package_plugins";
+#elif UPGRADE
+        string module = "voice.upgrade_ui";
 #else
         string module = "voice";
 #endif
@@ -36,7 +40,7 @@ internal static class Launcher
                 CreateNoWindow = true
             };
             // A different Qt installation in PATH must not load its own plugins here.
-#if PLUGINS
+#if PLUGINS || UPGRADE
             info.EnvironmentVariables.Remove("VOICE_CHAT_API_KEY");
             info.EnvironmentVariables.Remove("VOICE_DISCORD_TOKEN");
 #endif
@@ -59,8 +63,13 @@ internal static class Launcher
 
     static void ShowError(string detail)
     {
+#if UPGRADE
+        MessageBox.Show("Voice 升级工具无法正常运行。请把新版完整解压到单独的空目录，再运行其中的 Upgrade.exe。\n\n" + detail,
+                        "Voice · 升级与回退", MessageBoxButtons.OK, MessageBoxIcon.Error);
+#else
         MessageBox.Show("Voice 无法正常运行。请先完整解压，再重试。\n" +
                         "若最近改过插件，可在 Plugins.exe 中恢复上次配置。\n\n" + detail,
                         "Voice", MessageBoxButtons.OK, MessageBoxIcon.Error);
+#endif
     }
 }

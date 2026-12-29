@@ -132,6 +132,20 @@ class _Sound:
     letter: str
     reading: str
     family: str
+    initial: str = ""
+    final: str = ""
+
+
+@lru_cache(maxsize=512)
+def _syllable(base):
+    """Keep just syllable components, never the utterance or the original letter."""
+    match = _INITIAL.match(base)
+    initial = match[0] if match else ""
+    family = re.sub(r"^([zcs])h", r"\1", base)
+    family = re.sub(r"^l", "n", family)
+    family = re.sub(r"^h", "f", family)
+    family = re.sub(r"([aei]n)g$", r"\1", family)
+    return family, initial, base[len(initial):]
 
 
 def _sounds(text):
@@ -150,11 +164,7 @@ def _sounds(text):
         tone = _TONE.fullmatch(reading)
         if tone:
             # Keep tone separately for scoring. Group common initial and nasal-final confusions.
-            family = re.sub(r"^([zcs])h", r"\1", tone[1])
-            family = re.sub(r"^l", "n", family)
-            family = re.sub(r"^h", "f", family)
-            family = re.sub(r"([aei]n)g$", r"\1", family)
-            yield pos, _Sound(letter, reading, family)
+            yield pos, _Sound(letter, reading, *_syllable(tone[1]))
         else:
             yield pos, _Sound(letter, "", "=" + letter)
 
@@ -170,6 +180,11 @@ def _vocabulary(value):
     return groups
 
 
+def warm_hotwords(value):
+    """Load pinyin and populate the same index used by phonetic_matches."""
+    _vocabulary(value)
+
+
 def _distance(a, b, partial=False):
     # Hundredths of an edit. Exact spelling also covers polyphonic words in a new context.
     if a.letter == b.letter or (a.reading and a.reading == b.reading):
@@ -178,9 +193,7 @@ def _distance(a, b, partial=False):
         if partial and a.reading and b.reading:
             # A shared initial or final can suggest a word for an acoustic
             # check. It is never sufficient for a direct text replacement.
-            x, y = a.reading[:-1], b.reading[:-1]
-            left, right = _INITIAL.match(x), _INITIAL.match(y)
-            if (left and right and left[0] == right[0]) or _INITIAL.sub("", x, 1) == _INITIAL.sub("", y, 1):
+            if (a.initial and a.initial == b.initial) or a.final == b.final:
                 return 60
         return 100
     return 10 * (a.reading[-1] != b.reading[-1]) + 20 * (a.reading[:-1] != b.reading[:-1])
@@ -219,13 +232,16 @@ def _matches(word, source, start, budget, partial=False):
         yield start + length, cost
         return
 
-    # Longer words may have a missing or extra syllable. Score every eligible end position.
+    # Every insertion/deletion costs 100. Outside this diagonal band even
+    # perfect substitutions cannot bring a prefix back within the budget.
     previous = list(range(0, (width + 1) * 100, 100))
+    unreachable = (length + width + 1) * 100
     for i, wanted in enumerate(word, 1):
-        row = [100 * i]
-        for j in range(width):
-            row.append(min(row[-1] + 100, previous[j + 1] + 100,
-                           previous[j] + _distance(wanted, source[start + j], partial)))
+        row = [unreachable] * (width + 1)
+        row[0] = 100 * i
+        for j in range(max(1, i - edits), min(width, i + edits) + 1):
+            row[j] = min(row[j - 1] + 100, previous[j] + 100,
+                         previous[j - 1] + _distance(wanted, source[start + j - 1], partial))
         if min(row) > budget:
             return
         previous = row

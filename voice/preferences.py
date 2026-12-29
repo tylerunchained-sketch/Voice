@@ -53,12 +53,37 @@ def cli_presets(settings):
     return profiles
 
 
+def saved_codex_window(profiles):
+    """Only project a safe number from saved arguments for a channel switch."""
+    from .agent_protocol import cli_arguments
+
+    try:
+        return cli_arguments("codex", profiles.get("codex", {}).get("args"))[1]
+    except ValueError:
+        pass  # An invalid inactive preset must not block use of other providers.
+
+
+def retire_legacy_window(settings):
+    key = option_key("extension", "companion")
+    legacy = read_json(settings, key, {})
+    if legacy.pop("daily_astra_544k", None) is True:
+        settings.setValue(key, json.dumps(legacy, ensure_ascii=False))
+
+
+def save_presets(settings, profiles):
+    # Once the shared window is edited, removing it must restore the client
+    # default, not resurrect the retired per-role setting. Keep undo atomic.
+    if saved_codex_window(profiles) != saved_codex_window(cli_presets(settings)):
+        retire_legacy_window(settings)
+    settings.setValue("cli/presets", json.dumps(profiles, ensure_ascii=False))
+
+
 def save_cli(settings, options, drafts=None):
     profiles = cli_presets(settings)
     if drafts:
         profiles.update(_cli_profiles(drafts))
     profiles[options.get("provider") or "codex"] = _cli_options(options)
-    settings.setValue("cli/presets", json.dumps(profiles, ensure_ascii=False))
+    save_presets(settings, profiles)
     settings.setValue(option_key("agent", "cli"), json.dumps(options, ensure_ascii=False))
 
 
@@ -110,8 +135,66 @@ class _Check(QCheckBox):
                 p.drawPolyline([center + QPointF(-3.5, 0), center + QPointF(-.5, 3), center + QPointF(4.5, -3)])
 
 
+class _CodexWindow(QWidget):
+    """An editor for part of args. It never stores a second setting."""
+
+    def __init__(self, legacy):
+        super().__init__()
+        self.legacy = legacy
+        self.reset = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = "上下文长度（token）"
+        layout.addWidget(_label(title, "rowTitle"))
+        self.edit = QLineEdit()
+        self.edit.setAccessibleName(title)
+        self.edit.setPlaceholderText("留空使用 Codex 默认值")
+        layout.addWidget(self.edit)
+        self.note = _caption()
+        layout.addWidget(self.note)
+
+    def load(self, field):
+        from .agent_protocol import argument_list, split_codex_window
+
+        self.original = field.text()
+        try:
+            window, rest = split_codex_window(argument_list(self.original))
+        except ValueError:
+            window = None  # Leave invalid arguments visible for correction.
+        else:
+            if window:
+                field.setText(json.dumps(rest, ensure_ascii=False))
+        self.other = field.text()
+        self.inherited = self.legacy and not self.reset and not window
+        self.initial = "544000" if self.inherited else str(window or "")
+        self.edit.setText(self.initial)
+        self.note.setText("沿用旧版 Astra 设置，客户端已指定时优先。清空可取消，修改后所有 Codex 会话共用。"
+                          if self.inherited else "日常、读书和其他 Codex 会话共用长度。长上下文可能增加用量和等待时间。")
+
+    def finish_edit(self):
+        if self.initial and not self.edit.text().strip():
+            self.reset = True
+
+    def merge(self, raw):
+        from .agent_protocol import argument_list, split_codex_window
+
+        text = self.edit.text().strip()
+        if text == self.initial and raw == self.other:
+            return self.original
+        if text and (not text.isascii() or not text.isdecimal() or len(text) > 19 or not 0 < int(text) < 2**63):
+            raise ValueError("上下文长度请填写正整数或留空。")
+        pasted, args = split_codex_window(argument_list(raw))
+        if pasted is not None:
+            if (text != self.initial or text and not self.inherited) and str(pasted) != text:
+                raise ValueError("上下文长度与附加参数冲突，请只在上下文长度栏填写。")
+            return raw
+        if not text or self.inherited and text == self.initial:
+            return raw
+        return json.dumps(["-c", f"model_context_window={int(text)}", *args], ensure_ascii=False)
+
+
 class OptionsDialog(QDialog):
-    def __init__(self, parent, kind, name, saved, *, schema=None, presets=None):
+    def __init__(self, parent, kind, name, saved, *, schema=None, presets=None, legacy_window=False):
         super().__init__(parent)
         self.setWindowTitle(plugins.label(kind, name))
         self.resize(475, 610)
@@ -122,6 +205,8 @@ class OptionsDialog(QDialog):
         self.values = {}
         self.fields = {}
         self.presets = dict(presets or {})
+        self.codex_window = None
+        self._legacy_window = legacy_window
         self.devices = {}
         self.preview = False
         self.process = None
@@ -188,6 +273,8 @@ class OptionsDialog(QDialog):
                     self.fields[key].setText(value)
             key = None
             validate_group(self.kind + "." + self.name, self.options())
+            if self.codex_window and self._provider == "codex":
+                self.codex_window.finish_edit()
         except ValueError as error:
             self.preview = False
             if key is not None:
@@ -275,6 +362,9 @@ class OptionsDialog(QDialog):
             kind = spec.get("type", "string")
             label = spec.get("label", key)
             value = self.saved.get(key, spec.get("default"))
+            if (self.kind, self.name, key) == ("agent", "cli", "args"):
+                self.codex_window = _CodexWindow(self._legacy_window)
+                form.addWidget(self.codex_window)
             if kind != "bool":
                 form.addWidget(_label(label, "rowTitle"))
             if (self.kind, self.name, key) == ("tts", "breeze", "ref_language"):
@@ -349,7 +439,7 @@ class OptionsDialog(QDialog):
                     form.addWidget(page)
                 form.addWidget(_caption("两套音频和逐字稿分别保存。选中哪一套，保存后就用哪一套。"))
                 self._select_reference(value)
-            if spec.get("hint"):
+            if spec.get("hint") and not (key == "args" and self.codex_window):
                 form.addWidget(_caption(spec["hint"]))
             form.addSpacing(4)
         self.form.addStretch()
@@ -371,7 +461,12 @@ class OptionsDialog(QDialog):
         if self.kind == "agent" and self.name == "cli" and "provider" in self.fields:
             self._provider = self.values["provider"]() or "codex"
             self.fields["provider"].activated.connect(self._switch_provider)
+            self._show_codex_window()
             self.hint.setText("各后端分别保存程序、模型和参数，工作目录共用。")
+        if "idle_minutes" in self.fields:
+            # Older profiles may omit most defaults. A timer-only edit must
+            # not materialize those defaults and look like a different model.
+            self.initial_options = self.options()
         self._scan_state(False)
 
     def _select_reference(self, language):
@@ -481,13 +576,28 @@ class OptionsDialog(QDialog):
         self.hint.setText(("请核对或补充 " + "、".join(labels) + "。") if labels else
                           "已填入模型文件。核对后点保存即可生效。")
 
+    def _show_codex_window(self):
+        if self.codex_window:
+            self.codex_window.setVisible(self._provider == "codex")
+            if self._provider == "codex":
+                self.codex_window.load(self.fields["args"])
+
     def _switch_provider(self, index):
         provider = self.fields["provider"].itemData(index)
         if provider == self._provider:
             return
         # Looking at an unconfigured backend is not an instruction to add it.
         # Keep explicit edits, including clearing a previously saved value.
-        draft = _cli_options(self.options())
+        try:
+            draft = _cli_options(self.options())
+            if self.codex_window and self._provider == "codex":
+                from .configuration import validate_group
+                validate_group("cli.codex", draft)
+                self.codex_window.finish_edit()
+        except ValueError as error:
+            self.fields["provider"].setCurrentIndex(self.fields["provider"].findData(self._provider))
+            self.hint.setText(str(error))
+            return
         if self._provider in self.presets or any(value != ("[]" if key == "args" else "")
                                                  for key, value in draft.items()):
             self.presets[self._provider] = draft
@@ -505,5 +615,10 @@ class OptionsDialog(QDialog):
             else:
                 field.setText(value)
 
+        self._show_codex_window()
+
     def options(self):
-        return {key: read() for key, read in self.values.items()}
+        options = {key: read() for key, read in self.values.items()}
+        if self.codex_window and self._provider == "codex":
+            options["args"] = self.codex_window.merge(options["args"])
+        return options

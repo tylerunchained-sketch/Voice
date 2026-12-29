@@ -42,6 +42,8 @@ WHEELS = {
         "c2f03a0f73f804a13c2735b99392b0cd426bb4f2c4d0178e5ac966a0f21618d5",
     "scipy-1.18.1-cp315-cp315-win_amd64.whl":
         "92c14f5bdbfb6216315ce33e78080474082de8b3830122ba97809bfbe65f75c0",
+    "segno-1.6.6-py3-none-any.whl":
+        "28c7d081ed0cf935e0411293a465efd4d500704072cdb039778a2ab8736190c7",
     "sherpa_onnx-2.0.4-cp315-cp315-win_amd64.whl":
         "94c736abfe28d33497916e24a3dc8695b053a0b7a285cfd704c2d9ec60e72f85",
     "sherpa_onnx_core-2.0.4-py3-none-win_amd64.whl":
@@ -126,22 +128,29 @@ QT_SOURCES = {
 # Only application modules and documentation listed here enter a portable release.
 # Private local experiments, profiles and auxiliary files stay out of the archive.
 APPLICATION = (
+    "qq",
     "__init__", "__main__", "addons", "afterimage_ui", "agent_protocol", "agents", "asr_chunks", "asr_skill", "asr_terms", "attachments", "audio", "audio_frontend",
     "background", "barge_evidence", "breeze", "breeze_client", "breeze_protocol", "breeze_ws", "capture", "channel",
     "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings", "channel_settings", "channel_api", "voice_messages",
-    "engines", "environment", "extension_host", "hotkeys", "local_asr", "model_catalog", "model_discovery", "model_guide", "model_source", "model_ui", "models", "onboarding", "onnx_models", "output", "playback", "plugins",
-    "preferences", "probe", "qwen_asr", "qwen_hybrid", "runtime", "service", "session_ui", "settings_cli", "speech_pacing", "stretch", "t3_integration",
-    "t3_replies", "text_input", "tts_http", "tts_plugin", "tts_skill", "tts_skill_ui", "voice_protocol", "widgets", "windows", "win_process", "worker",
+    "engines", "environment", "extension_host", "hotkeys", "local_asr", "model_catalog", "model_discovery", "model_guide", "model_idle", "model_source", "model_ui", "models", "onboarding", "onnx_models", "output", "playback", "plugins",
+    "preferences", "probe", "qwen_asr", "qwen_hybrid", "runtime", "service", "session_ui", "settings_cli", "speech_pacing", "stretch", "t3_activity", "t3_integration",
+    "qq_credentials", "qq_setup", "qq_setup_ui",
+    "t3_replies", "text_input", "tts_http", "tts_plugin", "tts_skill", "tts_skill_ui", "upgrade", "upgrade_ui", "voice_protocol", "widgets", "windows", "win_process", "worker",
 )
 SKILLS = ("breeze/SKILL.md", "omni_30b/SKILL.md")
-BRIDGE = ("package.json", "package-lock.json", "audio.cjs", "media.cjs", "bridge.cjs", "text.cjs")
+ENGINE_CONFIGS = ("qwen_cpu.conf",)
+BRIDGE = ("package.json", "package-lock.json", "audio.cjs", "media.cjs", "bridge.cjs", "text.cjs",
+          "qq.cjs")
 DOCUMENTATION = ("packaging.md", "plugins.md", "discord.md", "channels.md", "channel-media.md", "channel-companion.md", "dictation-text.md", "engines.md",
+                 "qq.md", "performance.md",
                  "agents.md", "roadmap.md", "release.md", "settings.md", "agent-quickstart.md",
                  "companion.md", "companion-books.md", "companion-memory.md", "companion-solitude.md",
+                 "qq-setup.md",
                  "tts-skills/ming-tiny-SKILL.md", "tts-plugin.md", "tts-kokoro.json")
+BRIDGE += ("qq_setup.cjs",)
 
 # Shipped, never loaded or installed by a clean Voice runtime.
-MING_TINY_FILES = ("__init__.py", "client.py", "protocol.py", "server.py", "SKILL.md")
+MING_TINY_FILES = ("__init__.py", "client.py", "protocol.py", "server.py", "tuning.py", "SKILL.md")
 
 EXTENSION_WHEELS = {'pillow-12.3.0-cp315-cp315-win_amd64.whl': 'fa4ecea169a355be7a3ade2c783e2ed12f0e40d2c5621cda8b3297faf7fbb9f5',
  'pypdfium2-5.15.2-py3-none-win_amd64.whl': '74d1bace34fb01c660d0b64344d5a4b7d276942b7c6623c88ab59ea21c5acfbd',
@@ -152,7 +161,7 @@ COMPANION_FILES = (
     "browser_text.py", "channel_ids.py", "clock.py", "computer.py", "daily_browser.py", "daily_controls.py", "daily_output.py", "daily_view.py",
     "edge_chat.mjs", "edge_reader.mjs", "edge_rednote.mjs", "edge_session.mjs",
     "management.py", "memory/__init__.py", "memory/closing.py", "memory/continuity.py",
-    "memory/daily_memory.py", "memory/interface.py", "memory/quotes.py", "memory/recollections.py",
+    "memory/daily_memory.py", "memory/interface.py", "memory/project_pulse.py", "memory/quotes.py", "memory/recollections.py",
     "memory/review.py", "memory/storage.py", "memory/topic_match.py", "panel.py",
     "public.py", "public_edge.mjs", "public_reader.py", "reader_engine.mjs",
     "reminders.py", "runtime.py", "settings.py", "solitude/__init__.py",

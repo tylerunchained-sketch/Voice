@@ -1,9 +1,8 @@
 """Public download recipes. Neither installation nor discovery contacts a server."""
 from dataclasses import dataclass
-import os
-from pathlib import Path
 
 from . import model_source
+from .environment import data_root
 from .model_source import Asset, Bundle
 
 
@@ -27,7 +26,7 @@ class Recipe:
 
 
 def library():
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceFramework" / "Models"
+    return data_root() / "Models"
 
 
 _BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"

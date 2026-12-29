@@ -6,10 +6,10 @@ import re
 import tempfile
 import uuid
 
-import httpx
-
 
 def _link(attachment, channel):
+    import httpx
+
     url = httpx.URL(attachment["url"])
     parts = url.path.split("/")
     if (url.scheme != "https" or url.host not in {"cdn.discordapp.com", "media.discordapp.net"}
@@ -89,6 +89,8 @@ async def _save(client, url, attachment, directory):
 
 
 async def _plugin_link(source, event, item):
+    import httpx
+
     url = httpx.URL(await source.attachment_link(event, item))
     if url.scheme != "https" or not url.host or url.userinfo:
         raise ValueError("附件链接无效")
@@ -101,6 +103,8 @@ async def prepare(event, mode, folder="", source=None, *, client=None):
     if not files:
         return event.get("text") or "", (), []
     if source is None and mode == "local" and client is None:
+        import httpx
+
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(45, connect=10)) as local:
             return await prepare(event, mode, folder, client=local)
     paths, warnings = [], []

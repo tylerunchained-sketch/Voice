@@ -1,5 +1,6 @@
 """Exercise real package discovery without network access, devices or live channels."""
 import asyncio
+import base64
 from contextlib import aclosing
 import importlib
 import json
@@ -15,11 +16,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
+
 from tools import check_plugin
 from voice import plugins
 from voice.audio import wav_bytes
 from voice.capture import transcribe_file
 from voice.channel import ChannelOutput
+from voice.discord import Discord
 from voice.engines import Driver, Engines, Speech
 from voice.models import CaptureSource, EventKind, PlaybackSink, SpeechPiece, StreamEvent, TurnEnvelope
 from voice.runtime import Runtime
@@ -352,6 +356,43 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await anext(events, None))
         engine.cancel_and_retire.assert_awaited_once_with(1)
         self.assertTrue(closed.is_set())
+
+    async def test_discord_pcm_is_independent_of_tts_refill_sizes_at_playback_speed(self):
+        t = np.arange(24000 * 2 + 137) / 24000
+        samples = (10000 * np.sin(2 * np.pi * (170 * t + 12 * t**2))
+                   + 4000 * np.sin(2 * np.pi * 9000 * t)).astype("<i2")
+
+        async def render(parts):
+            async def stream_pcm(piece):
+                for part in parts:
+                    yield part.tobytes()
+
+            lines = []
+            discord = Discord()
+            discord.child = SimpleNamespace(stdin=SimpleNamespace(write=lines.append, drain=AsyncMock()))
+            discord.ready.set()
+            output = ChannelOutput(SimpleNamespace(emit=Mock(), volume=0.8), discord)
+            output.start()
+            self.addAsyncCleanup(output.close)
+            speech = Speech(Engines(), SimpleNamespace(stream_pcm=stream_pcm), lambda: 1.1)
+            async for event in speech.stream_turn(TURN, SpeechPiece("hello"), pieces()):
+                if event.kind == EventKind.PCM:
+                    output.write_pcm(TURN, event.pcm)
+            output.finish_audio(TURN)
+            await asyncio.wait_for(output.queue.join(), 3)
+            messages = [json.loads(line) for line in lines]
+            self.assertEqual(messages[-1]["type"], "end")
+            return b"".join(base64.b64decode(m["pcm"], validate=True) for m in messages[:-1])
+
+        reference = await render([samples])
+        # A four-step opening followed by shorter refills, plus a tiny final filter tail.
+        cuts = np.cumsum([4, 2, 2, 2, 2, 3, 3, 3, 4]) * 1920 - 10
+        fragmented = await render(np.split(samples, [*cuts, len(samples) - 10]))
+        self.assertEqual(fragmented, reference)
+        frames = np.frombuffer(fragmented, dtype="<i2").reshape(-1, 2)
+        self.assertAlmostEqual(len(frames), 2 * len(samples) / 1.1, delta=1920)
+        np.testing.assert_array_equal(frames[:, 0], frames[:, 1])
+        self.assertAlmostEqual(int(np.max(np.abs(frames[::2, 0]))), 14000 * 0.8, delta=100)
 
     async def test_channel_audio_and_stale_feedback_use_in_memory_transport(self):
         outgoing = []

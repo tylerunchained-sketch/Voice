@@ -29,6 +29,7 @@ NODE_VERSION, NODE_DIGEST = lock.NODE
 PY_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/python-{PY_VERSION}-embed-amd64.zip"
 NODE_NAME = f"node-v{NODE_VERSION}-win-x64"
 NODE_URL = f"https://nodejs.org/dist/v{NODE_VERSION}/{NODE_NAME}.zip"
+GUI_LAUNCHERS = {"Voice": "voice", "Plugins": "package_plugins", "Upgrade": "voice.upgrade_ui"}
 
 
 def sha(file):
@@ -155,6 +156,7 @@ def unpack_wheel(file, runtime):
     if not notices:
         raise ValueError(f"No license text for {name}")
     license_name = {
+        "segno": "BSD-3-Clause",
         "sherpa-onnx": "Apache-2.0", "sherpa-onnx-core": "Apache-2.0",
         "pyside6-essentials": "LGPL-3.0-only", "scipy": "BSD-3-Clause + bundled notices",
         "shiboken6": "LGPL-3.0-only", "opencc-python-reimplemented": "Apache-2.0",
@@ -202,6 +204,8 @@ def discord_bridge(target, cache, work, offline):
         "--cache", cache / "npm", *(["--offline"] if offline else []),
     ], cwd=bridge, env=plugins.build_env(home, tool), check=True)
     shutil.copyfile(tool / "node.exe", bridge / "node.exe")
+    # The npm tarball includes the MIT wrapper license, but not the embedded codec notices.
+    shutil.copyfile(source / "NOTICE-SILK.txt", bridge / "node_modules/silk-wasm/NOTICE-SILK.txt")
     (bridge / "node_modules/.package-lock.json").unlink(missing_ok=True)
     report = []
     for name, item in packages.items():
@@ -276,7 +280,7 @@ def launchers(target, work, version):
         f'[assembly: System.Reflection.AssemblyVersion("{numeric}.0")]\n'
         f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n', encoding="ascii",
     )
-    for name in ("Voice", "Plugins", "VoiceCtl"):
+    for name in (*GUI_LAUNCHERS, "VoiceCtl"):
         cli = name == "VoiceCtl"
         subprocess.run([
             compiler, "/nologo", "/target:exe" if cli else "/target:winexe", "/optimize+", "/platform:x64", "/codepage:65001",
@@ -424,6 +428,8 @@ def stage_application(target):
     for module in lock.APPLICATION:
         file = source / (module + ".py")
         shutil.copyfile(file, package / file.name)
+    for name in lock.ENGINE_CONFIGS:
+        shutil.copyfile(source / name, package / name)
     for skill in lock.SKILLS:
         dest = package / "skills" / skill
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -438,6 +444,7 @@ def stage_application(target):
         guide = (PROJECT / "docs" / name).read_text(encoding="utf-8")
         dest = docs / name
         dest.parent.mkdir(parents=True, exist_ok=True)
+        guide = guide.replace("](../extensions/ming_tiny/README.md", "](../addons/ming-tiny/README.md")
         dest.write_text(guide.replace("](../voice/", "](../app/voice/"), encoding="utf-8", newline="\n")
     # End users and their agents need operating instructions, not repository development rules.
     (target / "AGENTS.md").write_text(agent_instructions(docs), encoding="utf-8", newline="\n")
@@ -452,7 +459,7 @@ def stage(target, cache, work, offline, version):
     wheels = python_runtime(target, cache, offline)
     launchers(target, work, version)
     demo_plugin(target, cache, work)
-    print("Collecting licenses and installing the locked Discord bridge", flush=True)
+    print("Collecting licenses and installing the locked Discord and QQ bridges", flush=True)
     notices(target, cache, offline)
     npm = discord_bridge(target, cache, work, offline)
     archive, addon = companion(target, cache, work, offline)
@@ -484,7 +491,7 @@ def audit_member(name, data, private):
     if (path.suffix.lower() in BANNED and name != "runtime/Lib/site-packages/certifi/cacert.pem"
             or path.name.lower().startswith(".env")
             or ".log." in path.name.lower()
-            or path.name.lower() in {"config.json", ".npmrc", "pip.ini", "direct_url.json", "voice.profile"}
+            or path.name.lower() in {"config.json", ".npmrc", "pip.ini", "direct_url.json", "voice.profile", "voice.home"}
             or {".git", ".venv", "__pycache__", "recordings", "models", ".cache"} & {s.lower() for s in path.parts}):
         raise ValueError(f"Unexpected file in the portable distribution: {name}")
     folded = data.lower()
@@ -707,7 +714,7 @@ def verify_release(archive, work, expected, addon):
     for name, digest in expected.items():
         if sha(target / name) != digest:
             raise ValueError(f"Archive content mismatch: {name}")
-    for launcher, module in (("Voice", "voice"), ("Plugins", "package_plugins")):
+    for launcher, module in GUI_LAUNCHERS.items():
         result = subprocess.run([target / f"{launcher}.exe", "--check"], cwd=home, timeout=90,
                                 env=plugins.build_env(home, target / "runtime"))
         if result.returncode:

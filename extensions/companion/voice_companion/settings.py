@@ -12,6 +12,15 @@ from .channel_ids import ChannelIds
 SITES = ("bilibili", "youtube", "xiaohongshu", "reddit", "x")
 
 
+def data_root():
+    from voice import environment
+
+    if hasattr(environment, "data_root"):
+        return environment.data_root()
+    # Standalone Companion packages can run on older Voice hosts.
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceFramework"
+
+
 def fields():
     def flag(key, label, default=False, **more):
         return dict(key=key, type="bool", label=label, default=default, **more)
@@ -29,8 +38,6 @@ def fields():
              hint='填写 JSON 数组，例如 [{"terms":["帆船"],"text":"周末练习航海"}]。留空时读取本机账号的 background.json。'),
         dict(key="directory", section="会话", label="资料目录（留空自动创建）", type="directory", absolute=True),
         dict(key="daily_profile", label="日常频道名称（留空使用默认频道）"),
-        flag("daily_astra_544k", "日常 Codex 的 gpt-6.3-astra 使用 54.4 万上下文",
-             hint="仅限明确选择该模型的日常会话。长上下文可能增加用量和等待时间，关闭后恢复客户端默认。"),
         dict(key="reading_profile", label="读书频道名称（留空使用名为 reading 的频道）",
              hint="日常与读书可共享原话和长期记忆。其他频道保留独立会话，不加入记忆。"),
         dict(key="workspace", label="日常与读书工作目录（留空使用独立目录）", type="directory", absolute=True),
@@ -145,9 +152,16 @@ class Bindings:
                 self.channels[name] = channel
         else:
             self.channels[default] = ""
-        self.daily = self.options["daily_profile"].strip() or default
-        self.reading = self.options["reading_profile"].strip() or (
-            "reading" if "reading" in self.channels and self.daily != "reading" else "")
+        # QQ has one owner DM. Keep the saved multi-room choices for other channels.
+        if (self.ids.name == "qq" and cfg.get("channel") == "c2c"
+                and cfg.get("mode", "") in ("", "text", "both") and not cfg.get("profiles")
+                and not cfg.get("voice") and all(self.ids.valid(cfg.get(k)) for k in ("guild", "user"))
+                and self.ids.valid(default)):
+            self.daily, self.reading = default, ""
+        else:
+            self.daily = self.options["daily_profile"].strip() or default
+            self.reading = self.options["reading_profile"].strip() or (
+                "reading" if "reading" in self.channels and self.daily != "reading" else "")
         if self.daily == self.reading:
             raise ValueError("日常和读书必须选择不同的频道。")
         self.guild, self.user = (cfg.get(k, "").strip() for k in ("guild", "user"))
@@ -193,4 +207,4 @@ class Bindings:
         profile = self.identity.get("profile") or "default"
         if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
             raise ValueError("配置名称无效。")
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceFramework" / "Companion" / profile
+        return data_root() / "Companion" / profile

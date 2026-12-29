@@ -50,6 +50,12 @@ class _VoiceParser(argparse.ArgumentParser):
         raise ValueError(f"{self.prog} {message}。请用 {self.prog} --help 查看示例。")
 
 
+def _upgrade_path(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("请提供非空路径。")
+    return Path(value)
+
+
 def _parser():
     parser = _VoiceParser(prog="VoiceCtl", description="读取和管理本机 Voice 设置，输出 UTF-8 JSON。")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -80,6 +86,13 @@ def _parser():
     live.add_argument("session", choices=["desktop", "channel"])
     live.add_argument("assignment", metavar="KEY=VALUE")
     live.add_argument("--scope", help="status 返回的会话版本标识")
+    upgrade = commands.add_parser(
+        "upgrade", help="从单独解压的新版升级或回退已有安装", allow_abbrev=False,
+        description="从单独解压的新版运行。先用 --dry-run 预检，实际操作前请从托盘退出 Voice。")
+    upgrade.add_argument("target", type=_upgrade_path, help="原安装目录（含 Voice.exe）")
+    upgrade.add_argument("--companion", type=_upgrade_path, metavar="PATH", help="与新版配套的 .voiceaddon 文件")
+    upgrade.add_argument("--rollback", type=_upgrade_path, metavar="PATH", help="回退到指定程序备份，保留当前用户数据")
+    upgrade.add_argument("--dry-run", action="store_true", help="仅预检，无需退出 Voice")
     from .addons import commands_for_addons
     commands_for_addons(commands)
     from .onboarding import add_commands
@@ -114,6 +127,9 @@ def execute(settings, args):
         return schemas[key]
 
     action = args.action
+    if action == "upgrade":
+        from .upgrade import run
+        return run(args.target, companion=args.companion, rollback=args.rollback, dry_run=args.dry_run)
     if action == "tts-plugin":
         from .tts_plugin import run
         return run(args, _parse)
@@ -219,7 +235,10 @@ def main(argv=None, *, settings=None):
     app = QCoreApplication.instance() or QCoreApplication(["VoiceCtl"])
     try:
         args = _parser().parse_args(argv)
-        result = execute(settings if settings is not None else config.user_settings(), args)
+        # Upgrade reads the target's configuration, never the fresh package's profile.
+        if settings is None and args.action != "upgrade":
+            settings = config.user_settings()
+        result = execute(settings, args)
         response = dict(ok=True, **result)
         output = json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf8")
     except (ValueError, OSError, TypeError, KeyError, RuntimeError, OverflowError, sqlite3.Error,

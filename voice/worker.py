@@ -13,7 +13,9 @@ def validate_wav(data: bytes):
         if audio.getsampwidth() != 2 or audio.getnchannels() not in (1, 2):
             raise ValueError("请使用 16 位单声道或双声道 PCM WAV")
         frames = audio.getnframes()
-        if not frames or len(audio.readframes(frames)) != frames * 2 * audio.getnchannels():
+        if frames:
+            audio.setpos(frames - 1)
+        if not frames or len(audio.readframes(1)) != 2 * audio.getnchannels():
             raise ValueError("音频为空或不完整")
 
 
@@ -63,4 +65,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from .environment import configure_audio_worker
+
+    configure_audio_worker()
     raise SystemExit(main())

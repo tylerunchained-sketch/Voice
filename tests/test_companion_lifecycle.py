@@ -555,7 +555,8 @@ class ScreenTests(SessionTest):
         self.assertFalse(self.screen._valid(item))
         await self.screen.tick()
         self.assertIsNone(self.screen.watch)
-        self.assertIsNone(item.frame)
+        self.assertFalse(item.buffer)
+        self.assertIsNone(item.last_sent_sig)
 
     async def test_speech_confirmation_requires_actual_audio_completion(self):
         turn, event = await self.voice("开启屏幕陪看", action="screen", audio=True)
@@ -636,7 +637,7 @@ class ScreenTests(SessionTest):
         with patch("voice_companion.view.daily_view.normal_desktop", return_value=False):
             await self.screen.tick()
         self.assertFalse(self.screen.watch)
-        self.assertIsNone(item.frame)
+        self.assertFalse(item.buffer)
 
     async def test_model_view_tool_cannot_use_other_words_or_text_messages(self):
         results = []
@@ -672,7 +673,7 @@ class ScreenTests(SessionTest):
             await self.ack(response)
         self.capture.assert_not_called()
 
-    async def test_overbroad_request_rejected_and_status_requires_no_new_frame(self):
+    async def test_overbroad_request_rejected_and_status_uses_only_the_speech_frame(self):
         for phrase in ("只看一眼我的屏幕", "游戏模式开了吗？", "开启游戏模式半小时", "续看一小时", "新开对话"):
             _, response = await self.voice(phrase, action="screen")
             self.assertFalse(self.tool_result["ok"], phrase)
@@ -685,8 +686,9 @@ class ScreenTests(SessionTest):
         _, status = await self.voice("屏幕陪看还剩几分钟？", action="status")
         self.assertFalse(self.tool_result["state"]["screen_watch_open"])
         self.assertTrue(self.tool_result["state"]["game_mode_open"])
-        self.assertFalse(self.calls[-1][3].images)
-        self.capture.assert_not_called()
+        self.assertEqual(len(self.calls[-1][3].images), 1)
+        self.capture.assert_called_once_with("window", (10, 20))
+        self.capture.reset_mock()
         self.step = None
         _, response = await self.voice("别看了")
         self.assertIn("已立即停止陪看", self.calls[-1][2])
@@ -909,13 +911,12 @@ class ScreenTests(SessionTest):
             await self.screen.tick()
             await self.screen.sample
         self.assertEqual(len(item.buffer), 2)
-        item.sampled = 0
         self.step = None
         _, reply = await self.voice("刚才那波怪怎么突然秒了我？")
         await self.ack(reply)
         sent_images = self.calls[-1][3].images
         self.assertEqual(len(sent_images), 3)
-        self.assertIn("缓存的 3 帧变化画面", self.calls[-1][2])
+        self.assertIn("前 2 帧为缓存，最后一帧为本轮新截图", self.calls[-1][2])
         self.assertEqual(item.buffer, [])
 
     async def test_voice_and_resumed_interval_adjustment_updates_watch_and_persists(self):
@@ -938,7 +939,8 @@ class ScreenTests(SessionTest):
         self.assertEqual(item.capture_interval, 20)
         self.assertEqual(self.ext.opts["game_capture_interval"], 20)
         self.assertIn("调到20秒", response["text"])
-        self.capture.assert_not_called()
+        self.capture.assert_called_once_with("window", (10, 20))
+        self.assertEqual(len(self.calls[-1][3].images), 1)
         sync_events = [e for e in self.events if e.get("event") == "extension_settings"]
         self.assertTrue(sync_events)
         self.assertEqual(sync_events[-1]["extension"], "companion")
@@ -1151,7 +1153,7 @@ class ScreenTests(SessionTest):
             self.assertEqual(self.capture.call_count, 3)
             self.assertEqual(item.capture_budget, 0)
 
-    async def test_stale_still_frame_replaced_on_speech_and_interrupted_turn_preserves_buffer(self):
+    async def test_still_frame_appended_on_speech_and_interrupted_turn_preserves_buffer(self):
         await self.disconnect()
         await self.connect(view=True, screen_watch=True, game_capture_interval=5,
                            game_send_interval=120, watch_silent=True)
@@ -1168,12 +1170,12 @@ class ScreenTests(SessionTest):
         await self.screen.tick()
         await self.screen.sample
         self.assertEqual(len(item.buffer), 1)
-        item.sampled = 0
         self.step = None
         _, reply = await self.voice("画面里现在是什么？")
         await self.ack(reply)
-        self.assertEqual(len(self.calls[-1][3].images), 1)
-        self.assertIs(self.calls[-1][3].images[0], fresh_same)
+        self.assertEqual(len(self.calls[-1][3].images), 2)
+        self.assertIs(self.calls[-1][3].images[0], old_scene)
+        self.assertIs(self.calls[-1][3].images[1], fresh_same)
         self.assertEqual(item.buffer, [])
 
         # If a user turn fails before completion, buffered frames are NOT dropped.
@@ -1185,7 +1187,6 @@ class ScreenTests(SessionTest):
         await self.screen.tick()
         await self.screen.sample
         self.assertEqual(len(item.buffer), 1)
-        item.sampled = 0
 
         async def fail_turn(*_):
             raise RuntimeError("transient provider error")
@@ -1198,10 +1199,9 @@ class ScreenTests(SessionTest):
         self.assertEqual(len(item.buffer), 1)
         self.assertIs(item.buffer[0], b_scene)
 
-        # If keep_current() expires and drops attached images before send, commit_frames must NOT consume buffer.
+        # An already stale capture cannot serve as the new frame or consume the buffer.
         expired_scene = self._jpeg_frame((120, 40, 220), at=time.time() - 12)
         self.capture.side_effect = lambda *_: expired_scene
-        item.sampled = 0
         prev_sig = item.last_sent_sig
 
         async def delayed_send(_, __, prompt, ctx):

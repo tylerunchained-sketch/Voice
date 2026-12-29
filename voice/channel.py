@@ -4,7 +4,6 @@ import asyncio
 from .audio import floats
 from .engines import invoke
 from .models import CaptureSource, EventKind, StreamEvent
-from .playback import ChannelResampler
 
 
 class ChannelOutput:
@@ -16,6 +15,7 @@ class ChannelOutput:
         self._text = {}
         self._snapshots = {}
         self._progress = {}
+        self._anchors = {}
         self.extensions = None
         self._turn = None
         self._resampler = None
@@ -45,7 +45,20 @@ class ChannelOutput:
             finally:
                 self.queue.task_done()
 
-    def enqueue(self, event):
+    def bind_input(self, turn, message_id):
+        # A suspended turn can resume under a different playback generation.
+        if turn and message_id and getattr(self.channel, "reply_anchors", False):
+            self._anchors.setdefault(turn.turn_id, message_id)
+            if len(self._anchors) > 32:
+                self._anchors.pop(next(iter(self._anchors)))
+
+    def enqueue(self, event, *, turn=None, reply_to=None):
+        if getattr(self.channel, "reply_anchors", False):
+            anchor = self._anchors.get(turn.turn_id) if turn else reply_to
+            if anchor:
+                event["reply_to"] = anchor
+            if event["type"] == "text" and hasattr(self.channel, "reply_epoch"):
+                event["reply_epoch"] = self.channel.reply_epoch
         self.queue.put_nowait(event)
 
     def _control(self, turn, action):
@@ -61,6 +74,8 @@ class ChannelOutput:
 
     def write_pcm(self, turn, pcm, *, pace_long_sigh=False):
         if self._turn != turn:
+            from .playback import ChannelResampler
+
             self._turn = turn
             self._sent = self._played = self._buffered = 0
             self._resampler = ChannelResampler()
@@ -74,7 +89,7 @@ class ChannelOutput:
         if target := getattr(self.controller, "buffer_target_ms", None):
             event["bufferMs"] = target(turn, self._sent - self._played)
         self._sent += len(audio) / 192
-        self.enqueue(event)
+        self.enqueue(event, turn=turn)
 
     def finish_audio(self, turn):
         if self._turn == turn:
@@ -140,7 +155,7 @@ class ChannelOutput:
                 # replace the draft that was posted under this generation.
                 if draft and "gen" not in event:
                     self.enqueue(dict(type="cancel_text", gen=turn.playback_gen_id, completed=True))
-                self.enqueue(event)
+                self.enqueue(event, turn=turn)
             else:
                 if draft:
                     self.enqueue(dict(type="cancel_text", gen=turn.playback_gen_id, completed=True))
@@ -159,7 +174,7 @@ class ChannelOutput:
     def publish_user_text(self, turn, text):
         self.emit("transcript", text=text)
         if turn.capture_source == CaptureSource.CHANNEL_VOICE and getattr(self.channel, "echo", False):
-            self.enqueue(dict(type="text", channel=turn.channel_id, text="🎙️ " + text))
+            self.enqueue(dict(type="text", channel=turn.channel_id, text="🎙️ " + text), turn=turn)
 
     def error(self, turn, message):
         self.emit("notice", text=message)

@@ -264,8 +264,9 @@ class CompanionRuntime:
         prior = ws.journal.get_session(slot, provider)
         current = prior
         interaction.session_key = session
-        if (role == "daily" and provider == "codex" and self.opts.get("daily_astra_544k")
-                and interaction.purpose == "dialogue" and not interaction.private):
+        # Old profiles opted into this model only. All turns on a thread must
+        # use the same fallback, including private reviews and observations.
+        if provider == "codex" and self.opts.get("daily_astra_544k") is True:
             interaction.model_window = ("gpt-6.3-astra", 544000)
         interaction.home = ws.technical_home if role == "technical" else ws.home
         interaction.cwd = ws.technical if role == "technical" else ws.cwd
@@ -374,6 +375,11 @@ class CompanionRuntime:
                 context.finish = bound(self.ws.zone, local_finish)
             command = parse_direct(user, aliases=self._aliases(), screen_watch=self.opts["screen_watch"] and not self.opts["game_exe"],
                                    discord_voice=audio, watching=self.screen.busy)
+            if incoming.attachment and command and command.kind in ("view", "again", "game_mode", "screen_mode", "follow"):
+                command = None
+            if command and command.kind in ("view", "again") and not self.opts["view"]:
+                context.answer = "未启用主动展示，本轮没有截图。"
+                return
             if command and command.kind in {"add", "query", "clarify", "cancel", "cancel_id"}:
                 if self.opts["reminders"] and key in self.messaged:
                     context.answer = handle_reminder(command, self.reminders, self.binding.slot(key))
@@ -395,17 +401,22 @@ class CompanionRuntime:
                 self.host.controller._clear_session_history(key)
                 context.answer = "已新开对话。"
                 return
-            if command and command.kind == "stop":
-                self.screen.stop(key)
-                stopped_with_tail = True
-                context.view_claims.add("view_stop")
-                context.fallback_answer = "已停止陪看。"
-                if command.label:
-                    context.prefix.append("[Voice 已立即停止陪看并停止采集画面。请用你自己的话自然回应本人并回答后续问题，不执行其他操作。]")
-                else:
-                    context.prefix.append("[Voice 已立即停止陪看并停止采集画面。请用你自己的话自然告诉本人已经不看了，不执行其他操作。]")
-                incoming = replace(incoming, direct=False)
-                command = None
+        elif supported and audio and self.screen.busy and not incoming.forwarded:
+            # An interruption can merge prompts. Only honor revocation from the latest speech.
+            latest = parse_direct(user, aliases=self._aliases(), discord_voice=True, watching=True)
+            if latest and latest.kind == "stop":
+                command = latest
+        if command and command.kind == "stop":
+            self.screen.stop(key)
+            stopped_with_tail = True
+            context.view_claims.add("view_stop")
+            context.fallback_answer = "已停止陪看。"
+            if command.label:
+                context.prefix.append("[Voice 已立即停止陪看并停止采集画面。请用你自己的话自然回应本人并回答后续问题，不执行其他操作。]")
+            else:
+                context.prefix.append("[Voice 已立即停止陪看并停止采集画面。请用你自己的话自然告诉本人已经不看了，不执行其他操作。]")
+            incoming = replace(incoming, direct=False)
+            command = None
 
         role, session, provider = self._binding(key, context, turn_id=turn.turn_id)
         ctx = context
@@ -474,9 +485,12 @@ class CompanionRuntime:
             except OSError:
                 images = []
             ctx.validate()
-            if images and hasattr(self.host.provider(key), "stream_context") and provider not in ("agy", "claude"):
-                ctx.images.extend(images)
-                ctx.prefix.append(f"[前 {len(images)} 张图片是本人发来的附件，不是当前屏幕。]")
+            if images:
+                if self.screen.accepts_images(key):
+                    ctx.images.extend(images)
+                    ctx.prefix.append(f"[前 {len(images)} 张图片是本人发来的附件，不是当前屏幕。]")
+                else:
+                    ctx.prefix.append("[当前对话引擎不支持图片输入，未收到附件图片。请据实告知本人。]")
         if incoming.attachment and not incoming.paths and getattr(self.host.channel, "attachment_mode", "") == "local":
             ctx.prefix.append("本轮附件本地下载失败，只收到说明，未取得附件内容。")
         if self.opts["view"] and await self.screen.prepare(turn, incoming, ctx, command):

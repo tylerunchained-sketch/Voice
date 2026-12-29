@@ -3,6 +3,7 @@ from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import threading
@@ -80,6 +81,32 @@ class DictationDeliveryTests(unittest.TestCase):
 
 
 class DictationTextTests(unittest.TestCase):
+    def test_weighted_matches_preserve_all_eligible_ends_and_exact_costs(self):
+        from voice.dictation_text import _distance, _matches, _sounds
+
+        sounds = [s for _, s in _sounds("长江银行航行市场诗词知识资助文闻文字服务abc123")]
+        rng = random.Random(19)
+        for _ in range(240):
+            word = rng.choices(sounds, k=rng.randint(1, 18))
+            source = rng.choices(sounds, k=rng.randint(0, 6)) + word + rng.choices(sounds, k=2)
+            for _ in range(3):
+                source[rng.randrange(len(source))] = rng.choice(sounds)
+            start = rng.randrange(min(len(source), 5))
+            partial = rng.choice((False, True))
+            length = len(word)
+            budget = rng.choice((0, 60, 99.99, 100, 101, 200, 0.2 * length * 100, length * 100))
+            # Full matrix recurrence, independent of the optimized band's boundaries.
+            previous = [j * 100 for j in range(len(source) - start + 1)]
+            for wanted in word:
+                row = [previous[0] + 100]
+                for j, heard in enumerate(source[start:]):
+                    row.append(min(previous[j + 1] + 100, row[-1] + 100,
+                                   previous[j] + _distance(wanted, heard, partial)))
+                previous = row
+            expected = [(start + k, cost) for k, cost in enumerate(previous)
+                        if k and cost <= budget and cost < length * 100]
+            self.assertEqual(list(_matches(word, source, start, budget, partial)), expected)
+
     def test_empty_and_panel_defaults_preserve_every_character(self):
         schema = json.loads(json.dumps(fields()))
         options = {item["key"]: item.get("default", "") for item in schema}

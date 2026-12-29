@@ -14,7 +14,9 @@ PREFIX = "本机："
 GUIDE = (
     '只按本人当轮明确要求操作电脑。调用 recall_context，topic 为 本机： 加 JSON，'
     '如 本机：{"action":"diagnostics"}。diagnostics 查日常最近回合，offset 可翻页，'
-    'UTC 时间，阶段为从进入扩展起的毫秒时刻，asr_final_ms 是此前末段识别耗时，'
+    'UTC 时间。voice_to_input_ms 和 voice_to_playback_ms 从末帧人声算到进入扩展和发出首包。'
+    'endpoint_ms、asr_wait_ms、continuation_wait_ms 是此前分段耗时，asr_final_ms 含重叠勿重复加。'
+    '模型和播放时刻从进入扩展起算。'
     'sent_audio_ms 是桥发出的音频长度，不证明听到。无记录不能猜。'
     'locations 列 Voice 日志和常用目录。list/read 使用本机绝对 path，可传 offset 续取目录项或字节，'
     'read 可加 binary=true。本机工具仅允许读取和打开，旧会话的写入权限已撤销。'
@@ -123,7 +125,8 @@ def _operate(args, live):
         raise ValueError("无效的起始位置。")
     if action == "locations":
         from voice.environment import profile_name
-        breeze = Path(os.getenv("LOCALAPPDATA", Path.home())) / "VoiceFramework" / "Breeze"
+        from .settings import data_root
+        breeze = data_root() / "Breeze"
         if profile := profile_name():
             breeze /= "Voice-" + profile
         return dict(ok=True, drives=os.listdrives(), home=str(Path.home()), breeze_log=str(breeze / "breeze_server.log"),

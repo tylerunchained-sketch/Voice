@@ -62,6 +62,10 @@ def simulate(home):
         close = abort
 
     class Engine:
+        @property
+        def startup_stage(self):
+            return "预热语言模型" if self.name == "progress-start" else ""
+
         def start(self):
             if self.kind == "asr":
                 if self.name == "failed-open":
@@ -71,7 +75,7 @@ def simulate(home):
             if self.kind == "tts":
                 with voices.open("a") as log:
                     print("open", self.name, os.getpid(), file=log)
-            if self.name == "stall-start":
+            if self.name in ("stall-start", "progress-start"):
                 (home / "opening").touch()
                 wait()
 
@@ -266,6 +270,16 @@ class WorkerIsolationTests(unittest.TestCase):
         worker.active = 42
         worker._stopped.add(42)
         response = dict(id=42, event="done", tts_unloaded=True, text="已卸载")
+        worker._terminal(42, response)
+        self.assertEqual(events, [response])
+
+    def test_esc_cannot_mask_failed_managed_tts_cleanup(self):
+        worker = Service()
+        events = []
+        worker.result.connect(events.append)
+        worker.active = 42
+        worker._stopped.add(42)
+        response = dict(id=42, event="error", tts_unloaded=True, tts_unconfirmed=True, text="卸载未确认")
         worker._terminal(42, response)
         self.assertEqual(events, [response])
 
@@ -775,6 +789,24 @@ class WorkerIsolationTests(unittest.TestCase):
         scope = next(e["scope"] for e in self.events if e["event"] == "controls")
         self.worker.bridge_control("adjust", field="asr_engine", value="stall-start", scope=scope)
         self.verify_immediate_dictation(key, lambda: self.worker.bridge_control("stop"))
+
+    def test_manual_load_joins_progress_of_matching_preload_until_ready(self):
+        prepared = []
+        self.worker.prepared.connect(prepared.append)
+        spec = {"name": "progress-start"}
+        self.worker.preload("tts", spec)
+        self.wait(lambda: bool(prepared))
+        self.assertEqual(prepared[0]["event"], "load_progress")
+        self.assertEqual(prepared[0]["stage"], "预热语言模型")
+        key = self.worker.request("load", kind="tts", manual_tts=True, tts=spec)
+        count = len(prepared)
+        self.wait(lambda: self.seen(key, "load_progress"))
+        self.assertGreaterEqual(self.events[-1]["elapsed"], 1)
+        self.assertFalse(self.seen(key, "done"))
+        (self.root / "release").touch()
+        self.wait(lambda: self.seen(key, "done"))
+        self.assertEqual(len(prepared), count)
+        self.assertIsNone(self.worker.active)
 
     def test_cancelled_preload_never_overwrites_new_status_or_disconnects_channel(self):
         channel = self.connect()

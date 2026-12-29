@@ -6,11 +6,13 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .hotkeys import Shortcuts
+from .t3_activity import T3Activity
 from .t3_replies import T3ReplyWatcher, project_key
 
 
 class Background(QObject):
     speak = Signal(str, int, object, object)
+    activity_error = Signal(object, bool)
 
     def __init__(self, panel):
         super().__init__(panel)
@@ -39,8 +41,10 @@ class Background(QObject):
         self.generation = 0
         self.available = False
         self.speak.connect(self._read)
+        self.activity_error.connect(self._activity_status)
         self._shortcuts = None
         self.projects = ()
+        self.automatic = False
         self._launcher = None
         self.configure()
 
@@ -63,30 +67,45 @@ class Background(QObject):
             self.shortcuts.start(dictation=keys[0], hold=keys[1], stop=keys[2])
             if keys[0]:
                 panel.service.start()
-        projects = tuple(name for name, enabled in panel.projects.items() if enabled) if speech else ()
-        launcher = panel.settings.value("t3/launcher", "")
+        automatic = speech and panel.settings.value("t3/reply_mode") == "auto"
+        projects = tuple(name for name, enabled in panel.projects.items() if enabled) if speech and not automatic else ()
+        launcher = panel.settings.value("t3/launcher", "") if not automatic else None
         self.narrate = panel.narration.isChecked()
         changed = self.projects != projects
         self.projects = projects
-        if self.watcher and (not projects or launcher != self._launcher):
+        if self.watcher and (automatic != self.automatic or not (projects or automatic) or launcher != self._launcher):
             self.clear()
             self.watcher.close()
             self.watcher = None
+            if self.automatic:
+                panel.reply_error.hide()
+        self.automatic = automatic
         self._launcher = launcher
-        if projects and not self.watcher:
-            self.watcher = T3ReplyWatcher(lambda: self.projects, launcher=launcher, narrate=lambda: self.narrate,
-                                          ready=lambda: self.available, speak=self._offer, include_project=True)
+        if (automatic or projects) and not self.watcher:
+            watcher = T3ReplyWatcher(lambda: self.projects, launcher=launcher, narrate=lambda: self.narrate,
+                                     ready=lambda: self.available, speak=self._offer, include_project=True,
+                                     generation=self.generation,
+                                     activity=T3Activity() if automatic else None,
+                                     report=lambda failed: self.activity_error.emit(watcher, failed))
+            self.watcher = watcher
             self.watcher.start()
         elif changed and self.watcher:
             self.watcher.refresh()
 
-    def _offer(self, text, final, project=None):
+    def _activity_status(self, watcher, failed):
+        if self.watcher is watcher:
+            self.panel.reply_error.setVisible(failed)
+
+    def _offer(self, text, final, project=None, generation=None):
         # Only acknowledge a reply when the GUI actually accepts playback. A recording
         # can start in between the watcher checking readiness and Qt handling its signal.
         with self._lock:
+            if generation is None:
+                generation = self.generation
+            elif generation != self.generation:
+                return {"status": "cleared"}
             if not self.available:
                 return {"status": "busy"}
-            generation = self.generation
         accepted = Future()
         self.speak.emit(text, generation, accepted, (project, final))
         try:
@@ -103,7 +122,8 @@ class Background(QObject):
         status = "busy"
         try:
             if (generation != self.generation or (not final and not self.narrate)
-                    or (project is not None and not any(project_key(p) == project for p in self.projects))):
+                    or (project is not None and not (self.automatic and project == "")
+                        and not any(project_key(p) == project for p in self.projects))):
                 status = "cleared"
             elif self.available:
                 status = "skipped"

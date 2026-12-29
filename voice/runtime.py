@@ -1,23 +1,30 @@
 """Warm Voice process. Only explicit requests open devices, engines or channels."""
 import asyncio
-from contextlib import asynccontextmanager, redirect_stdout
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import json
+import os
 from pathlib import Path
 import sys
 
 from . import plugins
-from .capture import Microphone, PartialTranscript, recognize, transcribe_file
 from .dictation import CAPTURE_SECONDS
 from .engines import Engines, Speech, invoke
+from .environment import configure_audio_worker
 from .output import LocalOutput
 
 
 class Runtime:
-    def __init__(self, send, *, microphone=Microphone, output=LocalOutput):
+    def __init__(self, send, *, microphone=None, output=LocalOutput):
+        # Keep PortAudio ready for the first hotkey, but never initialize it
+        # in a short-lived process that only describes a model's settings.
+        if microphone is None:
+            from .capture import Microphone
+
+            microphone = Microphone
         self.send = send
         self.microphone = microphone
         self.output_factory = output
-        self.bank = Engines()
+        self.bank = Engines(model_status=send)
         self.output = self.capture = self.task = self.live = None
         self.volume = self.speed = 1.0
         self._finished_capture = self._limited = False
@@ -38,6 +45,12 @@ class Runtime:
         self.volume = max(0, min(message.get("volume", self.volume * 100) / 100, 1.5))
         self.speed = max(0.8, min(message.get("speed", self.speed * 100) / 100, 1.6))
         if self.output:
+            self._set_output_volume()
+
+    def _set_output_volume(self):
+        if isinstance(self.output, LocalOutput):
+            self.output.set_volume(self.volume)
+        else:
             self.output.player.volume = self.volume
 
     @property
@@ -52,7 +65,7 @@ class Runtime:
 
     def _stop_reader(self):
         if self.action == "read" and self.task and not self.task.done():
-            if self.output:
+            if self.output and self.output.player is not None:
                 self.output.player.retire_desktop_speech()
             if not self.task.cancelling():
                 self.task.cancel()
@@ -109,6 +122,8 @@ class Runtime:
                 self.bridge = self.bridge_id = None
 
     async def _dictate(self, request, mic):
+        from .capture import PartialTranscript, recognize
+
         key = request["id"]
 
         def emit(event, **fields):
@@ -132,8 +147,30 @@ class Runtime:
 
     def _supersede(self, kind, replacement):
         for loading, spec, task in self._preloads.values():
-            if loading == kind and spec != replacement:
+            if loading == kind and not plugins.same_model_spec(spec, replacement):
                 self._cancel_once(task)
+
+    async def _load_model(self, message):
+        kind = message["kind"]
+        spec = message[kind]
+        if kind != "tts":
+            return await self.bank.get(kind, spec)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        def tick():
+            nonlocal timer
+            stage = self.bank.startup_stage(kind, spec)
+            if isinstance(stage, str) and stage:
+                self.send(dict(id=message["id"], event="load_progress", kind=kind,
+                               stage=stage, elapsed=int(loop.time() - started)))
+            timer = loop.call_later(1, tick)
+
+        timer = loop.call_later(1, tick)
+        try:
+            return await self.bank.get(kind, spec)
+        finally:
+            timer.cancel()
 
     def _preload(self, message):
         key, kind = message["id"], message["kind"]
@@ -152,7 +189,7 @@ class Runtime:
                 async with self._dictation_order:
                     await self.bank.get(kind, spec)
             else:
-                await self.bank.get(kind, spec)
+                await self._load_model(message)
 
         def done(finished):
             owner = self._preloads.pop(key, None)
@@ -194,6 +231,9 @@ class Runtime:
     async def receive(self, message, *, access=None):
         action = message["action"]
         key = message.get("id")
+        if action == "idle_policy":
+            self.bank.set_idle_minutes(message["kind"], message["engine"], message["minutes"])
+            return
         if action == "probe":
             self._probe(message)
             return
@@ -344,6 +384,10 @@ class Runtime:
         self.task = asyncio.create_task(self._run(message, access=access))
 
     def _model_failure_state(self, request):
+        kind = request.get("kind")
+        if (request["action"] == "load" and kind in ("asr", "tts")
+                and isinstance(spec := request.get(kind), dict) and self.bank.idle_release_failed(kind, spec.get("name"))):
+            return dict(idle_release_failed=True)
         if request.get("manual_asr"):
             if self.bank.release_pending("asr"):
                 return dict(asr_unloaded=True, asr_unconfirmed=True)
@@ -353,6 +397,12 @@ class Runtime:
             return {}
         if self._tts_unconfirmed:
             return dict(tts_unloaded=True, tts_unconfirmed=True)
+        if self.bank.pending_managed_tts():
+            # Preserve a failed close across Esc, even if the initial load
+            # never reached the point where the channel would switch voices.
+            held = (self.bridge is not None and self.bridge_id == request.get("channel_id")
+                    and not self.bridge.tts_unloaded and self.bridge.tts is not None)
+            return dict(tts_unloaded=not held, tts_unconfirmed=True)
         # A load can fail before touching the old voice, or after it has
         # retired. Only the latter should suspend desktop/background speech.
         if (request["action"] == "load" and self.bridge is not None
@@ -361,6 +411,8 @@ class Runtime:
         return {}
 
     async def _run(self, request, *, access=None):
+        from .capture import PartialTranscript
+
         try:
             manual = request.get("manual_tts") or request.get("manual_asr")
             if manual and request["action"] == "unload":
@@ -389,7 +441,9 @@ class Runtime:
         except Exception as error:
             text = str(error) or type(error).__name__
             state = self._model_failure_state(request)
-            if state.get("tts_unconfirmed"):
+            if state.get("tts_unconfirmed") and not state["tts_unloaded"]:
+                text = f"语音合成卸载未确认，频道仍在使用原引擎。{text}"
+            elif state.get("tts_unconfirmed"):
                 text = f"语音合成卸载未确认，已暂停播报。{text}"
             elif state.get("tts_unloaded"):
                 text = f"语音合成已暂停，请点击加载重试。{text}"
@@ -423,7 +477,7 @@ class Runtime:
 
         check_channel()
         self._supersede(kind, spec)
-        if session and spec != session.request.get(kind):
+        if session and not plugins.same_model_spec(spec, session.request.get(kind)):
             session.cancel_attachment(kind)
         if kind == "asr":
             if session:
@@ -464,7 +518,10 @@ class Runtime:
                 session._announce()
             return "已卸载"
 
-        engine = await self.bank.get("tts", spec)
+        if self.bank.release_pending("tts"):
+            await self.bank.retry_managed_tts()
+            check_channel()
+        engine = await self._load_model(request)
         try:
             check_channel()
             if session:
@@ -505,7 +562,7 @@ class Runtime:
                     if request.get("detached_channel"):
                         return "已清理当前进程，频道保持原状"
                     return "已卸载"
-                await self.bank.get(kind, request[kind])
+                await self._load_model(request)
                 return "引擎已就绪"
 
             if kind == "asr":
@@ -520,12 +577,15 @@ class Runtime:
                 await self.bank.unload("channel")
             return "已投递"
         if action == "transcribe":
+            from .capture import transcribe_file
+
             asr = await self.bank.get("asr", request["asr"])
-            data = await asyncio.to_thread(Path(request["path"]).read_bytes)
-            text = await transcribe_file(self.bank, asr, data, self._progress)
+            text = await transcribe_file(self.bank, asr, Path(request["path"]), self._progress)
             self.emit("transcript", text=text)
             return "转录完成"
         if action == "record":
+            from .capture import recognize
+
             if self._finished_capture:
                 raise ValueError("录音时间过短")
             mic = self.capture = self.microphone(device=request.get("input"))
@@ -537,7 +597,7 @@ class Runtime:
             return "转录完成"
         if action in ("read", "chat", "live"):
             self.output = self.output_factory(self.emit, device=request.get("output"))
-            self.output.player.volume = self.volume
+            self._set_output_volume()
             if action == "read":
                 engine = await self.bank.get("tts", request["tts"])
                 speech = Speech(self.bank, engine, lambda: self.speed, name=request["tts"].get("name", ""))
@@ -635,12 +695,28 @@ class Commands:
                 self.runtime.send(dict(id=message["id"], event="error", text=str(error) or type(error).__name__))
             finally:
                 queue.task_done()
+                del message  # Do not pin a large reading request while the next command is idle.
 
     async def close(self):
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await self.runtime.close()
+
+
+@contextmanager
+def _command_pipe():
+    # A blocking read on standard input can stall Windows DLL initialization
+    # (including NumPy and SciPy) until the *next* command. Keep the private
+    # pipe on a nonstandard descriptor and give native libraries an EOF stdin.
+    fd = sys.stdin.fileno()
+    inherited = os.get_inheritable(fd)
+    with os.fdopen(os.dup(fd), "rb") as pipe, open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), fd, inheritable=False)
+        try:
+            yield pipe
+        finally:
+            os.dup2(pipe.fileno(), fd, inheritable=inherited)
 
 
 async def serve():
@@ -652,24 +728,28 @@ async def serve():
         output.write(json.dumps(message).encode("ascii") + b"\n")
         output.flush()
 
-    with redirect_stdout(sys.stderr):
+    with _command_pipe() as pipe, redirect_stdout(sys.stderr):
         runtime = Runtime(send)
         commands = Commands(runtime)
         send({"event": "ready"})
         try:
-            while raw := await asyncio.to_thread(sys.stdin.buffer.readline):
+            while raw := await asyncio.to_thread(pipe.readline):
                 try:
                     message = json.loads(raw)
                     if message["action"] == "exit":
                         break
                     commands.submit(message)
+                    del message
                 except Exception as error:
                     runtime.emit("error", text=str(error) or type(error).__name__)
+                finally:
+                    del raw
         finally:
             await commands.close()
 
 
 if __name__ == "__main__":
+    configure_audio_worker()
     if len(sys.argv) == 4 and sys.argv[1] == "--describe":
         describe(sys.argv[2], sys.argv[3])
     else:

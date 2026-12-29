@@ -2,8 +2,6 @@
 
 import re
 
-import numpy as np
-
 from .asr_skill import ASRProtocol, DEFAULT_CHUNK_SECONDS
 
 
@@ -27,6 +25,8 @@ _LEADING_CUES = re.compile(rf"^(?:{_CUE_TAG.pattern}\s*)+")
 
 
 def _quiet_midpoints(pcm, sample_width: int, start: int, end: int):
+    import numpy as np
+
     frames = (end - start) // _FRAME
     if frames < 2:
         return []
@@ -35,7 +35,8 @@ def _quiet_midpoints(pcm, sample_width: int, start: int, end: int):
     samples = samples.astype(np.float64).reshape(frames, _FRAME)
     if sample_width == 2:
         samples /= 32768.0
-    rms = np.sqrt(np.mean(np.square(samples), axis=1))
+    np.square(samples, out=samples)
+    rms = np.sqrt(np.mean(samples, axis=1))
     quiet = rms <= max(0.005, 0.32 * float(np.median(rms)))
     return start + (np.flatnonzero(quiet[:-1] & quiet[1:]) + 1) * _FRAME
 
@@ -54,6 +55,8 @@ def pick_chunk_end_samples(pcm, *, sample_width: int, start_sample: int = 0,
 
 def quiet_midpoint_samples(pcm: bytes, *, sample_width: int, min_samples: int) -> int:
     """Split near the middle, ensuring each retry has at least min_samples."""
+    import numpy as np
+
     total = len(pcm) // sample_width
     middle = total // 2
     start = max(min_samples, middle - RATE)

@@ -240,6 +240,57 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RetirementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stopping_manual_load_preserves_timeout_until_cleanup_is_confirmed(self):
+        entered = asyncio.Event()
+        events = []
+        runtime = Runtime(events.append)
+        self.addAsyncCleanup(runtime.close)
+
+        async def start():
+            entered.set()
+            await asyncio.Event().wait()
+
+        engine = SimpleNamespace(start=start, close=Mock(side_effect=TimeoutError("still exiting")),
+                                 requires_confirmed_close=True)
+        with patch("voice.plugins.load", return_value=engine):
+            await runtime.receive(dict(id=1, action="load", manual_tts=True, kind="tts", tts={"name": "test"}))
+            await asyncio.wait_for(entered.wait(), 2)
+            await runtime.receive(dict(id=1, action="stop"))
+        self.assertTrue(runtime.bank.release_pending("tts"))
+        failure = next(e for e in events if e["event"] == "error")
+        self.assertTrue(failure["tts_unconfirmed"])
+        self.assertTrue(failure["tts_unloaded"])
+        # Esc also races the terminal receipt. Neither a retry nor selecting
+        # a different local engine should forget the unconfirmed child.
+        other = dict(action="load", manual_tts=True, kind="tts", tts={"name": "other"})
+        with patch("voice.plugins.load", return_value=SimpleNamespace()) as load:
+            await runtime.receive(dict(id=2, **other))
+            await asyncio.wait_for(runtime.task, 2)
+            self.assertTrue(events[-1]["tts_unconfirmed"])
+            load.assert_not_called()
+            engine.close.side_effect = None
+            await runtime.receive(dict(id=3, **other))
+            await asyncio.wait_for(runtime.task, 2)
+            self.assertEqual(events[-1]["event"], "done")
+            load.assert_called_once()
+        self.assertFalse(runtime.bank.release_pending("tts"))
+
+    async def test_failed_managed_close_does_not_report_the_active_channel_as_unloaded(self):
+        runtime = Runtime(lambda _: None)
+        self.addAsyncCleanup(runtime.close)
+        old = SimpleNamespace(requires_confirmed_close=True, close=Mock(side_effect=TimeoutError()))
+        with patch("voice.plugins.load", return_value=old):
+            await runtime.bank.get("tts", {"name": "old"})
+        with self.assertRaises(TimeoutError):
+            await runtime.bank.unload("tts")
+        runtime.bridge_id = 11
+        runtime.bridge = SimpleNamespace(tts_unloaded=False, tts=object())
+        state = runtime._model_failure_state(dict(action="load", kind="tts", manual_tts=True, channel_id=11))
+        self.assertEqual(state, dict(tts_unconfirmed=True, tts_unloaded=False))
+        runtime.bridge = None
+        old.close.side_effect = None
+        self.assertTrue(await runtime.bank.unload("tts", retry_failed=True))
+
     async def test_cancelled_preload_whose_cleanup_fails_cannot_acknowledge_manual_unload(self):
         entered = asyncio.Event()
         events = []

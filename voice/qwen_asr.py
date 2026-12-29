@@ -1,19 +1,41 @@
 """Local Qwen3-ASR. Run inference in the Voice worker, without a dictation client or server."""
 import asyncio
-import base64
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 import logging
 from pathlib import Path
 import re
+from threading import Thread
 
 from . import asr_terms, qwen_hybrid
 from .audio import floats, read_wav
 from .asr_chunks import format_segments, split_pcm_chunks
+from .dictation_text import warm_hotwords
 
 log = logging.getLogger(__name__)
 
 
+def _onnx_provider(value):
+    name, sep, custom = value.partition(":")
+    if sep:
+        return name.lower() + sep + custom
+    if name.lower() == "cpu":
+        # Sherpa treats an unreadable provider file as fatal. Partial or
+        # manually copied installations can still use its built-in defaults.
+        try:
+            config = Path(__file__).with_name("qwen_cpu.conf").resolve()
+            with config.open("rb"):
+                return f"cpu:{config}"
+        except OSError:
+            return "cpu"
+    return name.lower()
+
+
 class QwenRecognizer:
+    # Offline, local and independent per request. No incremental state or
+    # remote calls are committed by decoding a provisional end of speech.
+    supports_tail_preview = True
+    supports_idle_release = True
+
     def __init__(self):
         self.configure({})
 
@@ -106,6 +128,21 @@ class QwenRecognizer:
         return self.engine.close()
 
 
+def _warm_relisten(options):
+    words = options.get("relisten_words")
+    if not options.get("relisten") or not words:
+        return
+
+    def prepare():
+        # This is optional. A real recheck still retries and reports any failure.
+        with suppress(Exception):
+            warm_hotwords(words)
+
+    # Both model runtimes can load in parallel with the host's pinyin dictionary.
+    with suppress(RuntimeError, OSError):
+        Thread(target=prepare, name="Voice ASR hotwords", daemon=True).start()
+
+
 class _Native:
     def __init__(self, options):
         self.options = options
@@ -132,7 +169,9 @@ class _Native:
 
         provider = opts.get("provider") or "cpu"
         if self.gguf:
-            self.model = qwen_hybrid.load(qwen_hybrid.configuration(opts))
+            config = qwen_hybrid.configuration(opts)
+            _warm_relisten(opts)
+            self.model = qwen_hybrid.load(config)
         else:
             frontend = find("frontend", "conv_frontend.onnx", "conv_frontend.int8.onnx")
             encoder = find("encoder", "encoder.int8.onnx", "encoder.onnx")
@@ -145,7 +184,7 @@ class _Native:
 
             self.model = OfflineRecognizer.from_qwen3_asr(
                 conv_frontend=frontend, encoder=encoder, decoder=decoder, tokenizer=str(tokenizer),
-                num_threads=int(opts.get("threads", 4)), provider=provider.lower(),
+                num_threads=int(opts.get("threads", 4)), provider=_onnx_provider(provider),
                 max_total_len=1024, max_new_tokens=512, hotwords=opts.get("vocabulary", ""),
             )
 
@@ -153,15 +192,17 @@ class _Native:
         self.start()
         audio = floats(pcm)
         if self.gguf:
-            text = qwen_hybrid.recognize(self.model, audio, self.options)
-            if text and self.options.get("relisten") and self.options.get("relisten_words"):
-                try:
-                    check = asr_terms.select(text, self.options["relisten_words"])
-                    if check:
-                        second = qwen_hybrid.recognize(self.model, audio, self.options, hint=check.hint)
-                        text = check.confirmed(second)
-                except Exception as error:
-                    log.warning("Qwen 复听失败，保留首遍结果 (%s)", type(error).__name__)
+            words = self.options.get("relisten") and self.options.get("relisten_words")
+            with qwen_hybrid.relisten_audio(self.model, audio, bool(words)):
+                text = qwen_hybrid.recognize(self.model, audio, self.options)
+                if text and words:
+                    try:
+                        check = asr_terms.select(text, words)
+                        if check:
+                            second = qwen_hybrid.recognize(self.model, audio, self.options, hint=check.hint)
+                            text = check.confirmed(second)
+                    except Exception as error:
+                        log.warning("Qwen 复听失败，保留首遍结果 (%s)", type(error).__name__)
             return [("", text)] if text else []
         else:
             stream = self.model.create_stream()
@@ -193,7 +234,15 @@ class _Isolated:
         from .agents import read_message, write_message
 
         try:
-            await write_message(self.child, message)
+            # The private helper runs in another Python environment. Frame raw
+            # PCM after its JSON header instead of building a base64 JSON string.
+            if "pcm" in message:
+                pcm = message["pcm"]
+                await write_message(self.child, dict(pcm_bytes=len(pcm), relisten=message["relisten"]))
+                self.child.stdin.write(pcm)
+                await self.child.stdin.drain()
+            else:
+                await write_message(self.child, message)
             response = await read_message(self.child)
         except (OSError, RuntimeError, ValueError) as error:
             raise RuntimeError("GGUF 推理进程已退出，请检查 Python、模型和推理依赖。") from error
@@ -203,6 +252,7 @@ class _Isolated:
 
     async def start(self):
         from .agents import pipe_process
+        from .environment import audio_environment
 
         if self.child and self.child.returncode is None:
             return
@@ -214,9 +264,11 @@ class _Isolated:
         command = [str(python), "-B", "-I", "-X", "utf8", "-u", str(Path(qwen_hybrid.__file__).resolve())]
         options = {k: self.options[k] for k in ("vocabulary", "language", "temperature", "chunk_size", "memory_num")
                    if k in self.options}
+        _warm_relisten(self.options)
         try:
             async with asyncio.timeout(180):
-                self.child = await self._stack.enter_async_context(pipe_process(command, python.parent))
+                self.child = await self._stack.enter_async_context(
+                    pipe_process(command, python.parent, env=audio_environment()))
                 if (await self._request(dict(config=config, options=options))).get("ready") is not True:
                     raise RuntimeError("GGUF 推理进程初始化失败")
         except TimeoutError as error:
@@ -246,22 +298,30 @@ class _Isolated:
 
     async def transcribe_chunk(self, pcm, context):
         await self.start()
-        encoded = base64.b64encode(pcm).decode("ascii")
         clock = asyncio.get_running_loop().time
         timeout = self._timeout(pcm)
         started = clock()
-        text = await self._decode(dict(pcm=encoded), timeout)
-        if text and self.options.get("relisten") and self.options.get("relisten_words"):
+        words = self.options.get("relisten") and self.options.get("relisten_words")
+        text = await self._decode(dict(pcm=pcm, relisten=bool(words)), timeout)
+        if text and words:
             try:
                 # Pinyin belongs to Voice, not the user's standalone GGUF environment.
-                check = await asyncio.to_thread(asr_terms.select, text, self.options["relisten_words"])
+                check = await asyncio.to_thread(asr_terms.select, text, words)
                 elapsed = clock() - started
                 if check and elapsed < timeout:
                     budget = min(timeout - elapsed, max(2.0, 3 * elapsed))
-                    second = await self._decode(dict(pcm=encoded, hint=check.hint), budget)
+                    second = await self._decode(dict(hint=check.hint), budget)
                     text = check.confirmed(second)
+                else:
+                    await self._decode(dict(hint=""), 2.0)
+            except asyncio.CancelledError:
+                if self.child is not None:
+                    await self.close()
+                raise
             except Exception as error:
-                # Cancellation propagates, unlike failures of the optional second pass.
+                # Selection can also fail before satisfying the child's pending hint read.
+                if self.child is not None:
+                    await self.close()
                 log.warning("Qwen 复听失败，保留首遍结果 (%s)", type(error).__name__)
         return [("", text)] if text else []
 

@@ -6,7 +6,20 @@ import subprocess
 import sys
 import tempfile
 
-from package_plugins import build_env, manager_window
+if __package__:
+    from .package_plugins import build_env, manager_window
+else:
+    from package_plugins import build_env, manager_window
+
+
+def check_qq_setup():
+    """Render a local fixture without starting the authorization flow."""
+    for dependency in ("segno", "win32crypt", "win32file"):
+        import_module(dependency)
+    from voice.qq_setup_ui import qr_pixmap
+
+    if qr_pixmap("https://example.invalid/voice/qq-setup").isNull():
+        raise RuntimeError("QQ QR code failed to render")
 
 
 def check(module):
@@ -19,6 +32,16 @@ def check(module):
         manager = manager_window()
         manager.close()
         return
+    if module == "voice.upgrade_ui":
+        from voice.upgrade_ui import upgrade_window
+
+        if not callable(import_module("voice.upgrade").run):
+            raise RuntimeError("Upgrade unavailable")
+        window = upgrade_window(app)
+        window.show()
+        app.processEvents()
+        window.close()
+        return
 
     for dependency in ("PySide6.QtNetwork", "comtypes", "httpx", "numpy", "psutil", "scipy.signal", "sherpa_onnx",
                        "sounddevice", "websockets", "win32gui", "win32clipboard"):
@@ -30,12 +53,17 @@ def check(module):
     from voice.t3_integration import _automation
     from voice.model_ui import ModelDialog
     from voice.windows import SystemVoice
+    from voice.plugins import load
+
+    if "owner" not in load("channel", "qq").capabilities:
+        raise RuntimeError("QQ channel unavailable")
 
     runtime = Path(sys.executable).resolve().parent
     if not sys.flags.isolated or not sys.flags.no_site or Path(interpreter()) != runtime / "python.exe":
         raise RuntimeError("unexpected interpreter")
     if any(not Path(entry).resolve().is_relative_to(runtime.parent) for entry in sys.path):
         raise RuntimeError("unexpected import path")
+    check_qq_setup()
     if lazy_pinyin("语音") != ["yu", "yin"] or OpenCC("t2s").convert("語音") != "语音":
         raise RuntimeError("Chinese dictionary data failed to load")
     automation, uia = _automation()
@@ -71,8 +99,13 @@ def check(module):
         bridge = runtime.parent / "app" / "voice" / "bridge"
         subprocess.run(
             [bridge / "node.exe", "-e", (
+                "if(typeof require('./qq_setup.cjs').bind !== 'function') throw Error('QQ setup unavailable');"
                 "for(const m of ['discord.js', '@discordjs/voice', '@snazzah/davey',"
-                " 'opusscript', 'prism-media', './bridge.cjs']) require(m);"
+                " 'opusscript', 'prism-media', './bridge.cjs', './qq.cjs']) require(m);"
+                "(async()=>{const {QQBot}=await import('@tencent-connect/qqbot-nodejs');"
+                "const {encode,decode}=await import('silk-wasm');"
+                "const clip=await encode(Buffer.alloc(4800),24000);"
+                "if(!QQBot || !(await decode(clip.data,16000)).data.length) throw Error('QQ');})();"
             )],
             check=True, timeout=30, cwd=bridge, env=build_env(temp, bridge),
             creationflags=subprocess.CREATE_NO_WINDOW,

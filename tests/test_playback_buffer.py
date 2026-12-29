@@ -65,6 +65,22 @@ class FakeOutput:
         return samples[samples != 0]  # Remove only padding added by the fake device callbacks.
 
 
+class PlaybackClockTests(unittest.TestCase):
+    def test_continuous_callbacks_retain_only_unheard_audio_without_position_queries(self):
+        audio = playback._PCPlaybackBuffer(1, lambda: 1.0, lambda: True)
+        packet = np.full(240, 0.3, np.float32)
+        out = np.empty((240, 1), np.float32)
+        for index in range(2000):
+            now = 1 + index / 100
+            audio.append(packet, SR, now)
+            audio.fill(out, 240, SR, SimpleNamespace(currentTime=now, outputBufferDacTime=now + 0.025))
+        self.assertLessEqual(len(audio.scheduled), 4)
+        self.assertAlmostEqual(audio.position(now), 19965.0, places=5)
+        self.assertAlmostEqual(audio.position(now + 0.03), 19995.0, places=5)
+        self.assertAlmostEqual(audio.position(float("inf")), 20000.0, places=5)
+        self.assertFalse(audio.scheduled)
+
+
 class PlaybackBufferTests(unittest.TestCase):
     def setUp(self):
         self.now_ms = 0

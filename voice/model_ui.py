@@ -1,5 +1,4 @@
 """User-initiated local dictation setup. Never download on startup or replace a selection on failure."""
-import os
 from pathlib import Path
 import threading
 
@@ -7,6 +6,7 @@ from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QProgressBar, QVBoxLayout
 
 from . import model_source
+from .model_catalog import library
 from .widgets import _button, _caption, _label, _row
 
 
@@ -65,8 +65,7 @@ class ModelDialog(QDialog):
         layout.addWidget(_caption(
             f"可从 sherpa-onnx 的 GitHub 发布页下载约 {size} MiB，或导入同一版本的 .tar.bz2。"
             "下载和解压会暂时占用约 2 GB。加载成功后启用本地识别，保留你选择的快捷键设置。"))
-        self.location = QLineEdit(str(Path(os.environ.get("LOCALAPPDATA") or Path.home()) /
-                                      "VoiceFramework" / "Models"))
+        self.location = QLineEdit(str(library()))
         self.location.setAccessibleName("保存到")
         self.browse = _button("浏览…", self._choose_path)
         _row(layout, self.location, self.browse, expand=self.location)

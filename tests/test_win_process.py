@@ -113,6 +113,23 @@ class WindowsProcessTests(unittest.TestCase):
         self.assertIsInstance(proc.wait(3), int)
         self.assertEqual(kernel.WaitForSingleObject(child, 3000), 0)
 
+    def test_job_timeout_can_be_retried_without_affecting_other_job(self):
+        job, other = WindowsJob(), WindowsJob()
+        for owner in (job, other):
+            self.addCleanup(owner.close)
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        proc, unrelated = (owner.spawn(command, cwd=self.folder) for owner in (job, other))
+        for child in (proc, unrelated):
+            self.addCleanup(child.close)
+        with patch.object(win_process, "_wait_signaled", return_value=False):
+            with self.assertRaises(TimeoutError):
+                job.terminate_and_wait(0)
+        job.terminate_and_wait(3)
+        self.assertIsInstance(proc.poll(), int)
+        self.assertIsNone(unrelated.poll())
+        other.terminate_and_wait(3)
+        self.assertIsInstance(unrelated.poll(), int)
+
     def test_suspended_process_runs_only_after_job_adoption(self):
         marker = self.folder / "started"
         job = WindowsJob()

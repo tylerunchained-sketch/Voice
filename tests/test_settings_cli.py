@@ -96,6 +96,21 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("undo", result["undo_id"])
 
+    def test_idle_release_is_opt_in_and_reversible_per_supported_engine(self):
+        for group in ("asr.qwen3_asr", "asr.omni_30b", "asr.capswriter", "asr.transducer", "tts.breeze", "tts.vits"):
+            with self.subTest(group=group):
+                field = self.call("schema", group)["fields"]["idle_minutes"]
+                self.assertEqual((field["default"], field["min"], field["max"]), (0, 0, 1440))
+                before = revision(self.settings)
+                self.call("set", group, "idle_minutes=10", "--dry-run")
+                with self.assertRaises(ValueError):
+                    self.call("set", group, "idle_minutes=-1")
+                self.assertEqual(revision(self.settings), before)
+                receipt = self.call("set", group, "idle_minutes=10")
+                self.assertEqual(self.call("get", group, "idle_minutes")["values"]["idle_minutes"], 10)
+                self.call("undo", receipt["undo_id"])
+                self.assertEqual(self.call("get", group, "idle_minutes")["values"]["idle_minutes"], 0)
+
     def test_qwen_relisten_is_optional_and_has_selective_undo(self):
         group = "asr.qwen3_asr"
         fields = self.call("schema", group)["fields"]
@@ -222,6 +237,34 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(backup_directory(self.settings).exists())
         self.assertFalse(self.settings.allKeys())
 
+    def test_codex_window_uses_existing_args_and_retires_legacy_only_on_edit(self):
+        key = "options/extension/companion"
+        self.assertEqual(self.call("get", "cli.codex", "args")["values"], {"args": "[]"})
+        self.assertFalse(self.settings.allKeys())
+        self.settings.setValue(key, '{"daily_astra_544k":true,"reading":true}')
+        self.call("set", "agent.cli", "provider=agy", 'args=["-c","model_context_window=-1"]')
+        self.call("set", "cli.codex", 'args=["-c","other=1"]')
+        before = revision(self.settings)
+        for invalid in ("", "-1", "0", "true", "3.5", "9223372036854775808", "1 extra"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "正整数"):
+                self.call("set", "cli.codex", f'args=["-c","model_context_window={invalid}"]')
+        args = '["-c","other=1","--config","model_context_window=600000"]'
+        self.call("set", "cli.codex", "args=" + args, "--dry-run")
+        self.assertEqual(revision(self.settings), before)
+        self.assertTrue(json.loads(self.settings.value(key))["daily_astra_544k"])
+        change = self.call("set", "cli.codex", "args=" + args)
+        self.assertEqual(json.loads(self.settings.value(key)), {"reading": True})
+        self.call("undo", change["undo_id"])
+        self.assertTrue(json.loads(self.settings.value(key))["daily_astra_544k"])
+        reset = self.call("set", "cli.codex", "args=[]")
+        self.assertNotIn("daily_astra_544k", json.loads(self.settings.value(key)))
+        self.call("undo", reset["undo_id"])
+        self.call("set", "agent.cli", "provider=codex", "args=" + args)
+        self.assertEqual(self.call("get", "cli.codex", "args")["values"]["args"], args)
+        self.call("set", "cli.codex", "args=[]")
+        self.assertEqual(self.call("get", "agent.cli", "args")["values"]["args"], "[]")
+        self.assertEqual(json.loads(self.settings.value(key)), {"reading": True})
+
     def test_provider_specific_lookups_reflect_the_shared_directory(self):
         edits = {"agent.cli": dict(provider="codex", cwd="shared", model="first"),
                  "cli.agy": dict(model="different", args='["--other"]', effort="high"),
@@ -250,10 +293,25 @@ class ConfigTests(unittest.TestCase):
         entries = {"audio": {"input": dict(name="temporary", index=2)},
                    "dictation": {"hotwords": "Voice", "rules": "a = b"},
                    "reading": {"snippets": [{"label": "试音", "text": "你好"}]},
-                   "t3": {"projects": {"Fixture": False}, "launcher": "example.cmd"}}
+                   "t3": {"projects": {"Fixture": False}, "launcher": "example.cmd", "reply_mode": "manual"}}
         transact(self.settings, request(self.settings, entries))
         for key in entries:
             self.assertEqual(config.values(self.settings, key), entries[key])
+
+    def test_t3_reply_scope_is_explicit_validated_and_reversible(self):
+        self.assertEqual(self.call("schema", "t3")["fields"]["reply_mode"]["default"], "manual")
+        self.assertEqual(self.call("get", "t3", "reply_mode")["values"], {"reply_mode": "manual"})
+        for bad in ("all", "true", "AUTO"):
+            with self.assertRaises(ValueError):
+                self.call("set", "t3", "reply_mode=" + bad)
+        self.call("set", "t3", "reply_mode=auto", "--dry-run")
+        self.assertFalse(self.settings.contains("t3/reply_mode"))
+        change = self.call("set", "t3", "reply_mode=auto")
+        self.assertEqual(self.call("get", "t3", "reply_mode")["values"], {"reply_mode": "auto"})
+        self.call("set", "t3", 'projects={"Example":true}')
+        self.call("undo", change["undo_id"])
+        self.assertEqual(self.call("get", "t3", "reply_mode", "projects")["values"],
+                         {"reply_mode": "manual", "projects": {"Example": True}})
 
     def test_forged_or_stale_backup_cannot_remove_an_unrelated_key(self):
         self.settings.setValue("unrelated", "keep")
@@ -269,6 +327,55 @@ class ConfigTests(unittest.TestCase):
                 self.call("undo", backup)
         self.assertEqual(self.settings.value("unrelated"), "keep")
         self.assertEqual(config.values(self.settings, "desktop")["speed"], 1.18)
+
+    def test_qq_configuration_and_scoped_extension_access(self):
+        fields = self.call("schema", "channel.qq")["fields"]
+        self.assertEqual(fields["channel"]["default"], "c2c")
+        self.assertEqual(fields["mode"]["default"], "text")
+        self.assertFalse(self.call("get", "channel_access.qq")["values"]["extensions"])
+        self.call("set", "channel.qq", "guild=10001", "user=example", "channel=c2c")
+        self.call("set", "channel_access.qq", "extensions=true")
+        with self.assertRaises(ValueError):
+            self.call("set", "channel.qq", "mode=group")
+        result = self.call("set", "channel.qq", "mode=both", "echo=true")
+        self.assertFalse(self.call("get", "channel_access.qq")["values"]["extensions"])
+        self.call("undo", result["undo_id"])
+        self.assertTrue(self.call("get", "channel_access.qq")["values"]["extensions"])
+
+    def test_minimal_qq_binding_resolves_one_route_without_changing_stored_grant(self):
+        from voice.addons import identity
+        from voice.channel_api import extension_identity, validate_audience
+        from voice.qq import QQ
+
+        self.call("set", "engines", "channel=qq")
+        self.assertEqual(identity(self.settings)["channel"]["channel"], "")
+        self.assertEqual(config.values(self.settings, "channel.qq"), {})
+        minimal = dict(guild="123456", user="test_1234", secret_file=str(self.home / "binding.dat"))
+        self.call("set", "channel.qq", *(f"{key}={value}" for key, value in minimal.items()))
+        self.assertFalse(config.values(self.settings, "channel_access.qq")["extensions"])
+        self.call("set", "channel_access.qq", "extensions=true")
+        key = "options/channel/qq"
+        original = self.settings.value(key)
+        self.assertEqual(json.loads(original), minimal)
+        stored = config.values(self.settings, "channel.qq")
+        adapter = QQ()
+        adapter.configure(stored)
+        validate_audience(adapter, adapter.profiles, stored)
+        self.assertEqual(adapter.profiles["default"].channel_id, "c2c")
+        local = identity(self.settings)
+        self.assertEqual(local, extension_identity("qq", stored, config.profile_name()))
+        self.assertEqual(local["channel"]["channel"], "c2c")
+        self.assertNotIn("secret_file", local["channel"])
+        self.assertEqual(self.settings.value(key), original)
+        self.assertEqual(stored, minimal)
+        self.assertTrue(config.values(self.settings, "channel_access.qq")["extensions"])
+
+        # An explicit panel save is still a different raw grant, even for the same route.
+        self.settings.setValue(key, json.dumps(dict(minimal, channel="c2c")))
+        self.assertEqual(identity(self.settings), local)
+        self.assertFalse(config.values(self.settings, "channel_access.qq")["extensions"])
+        self.settings.setValue(key, original)
+        self.assertTrue(config.values(self.settings, "channel_access.qq")["extensions"])
 
     def test_channel_access_is_scoped_to_the_plugin_and_bound_to_its_options(self):
         group = "channel_access.fixture"
@@ -307,6 +414,7 @@ class ConfigTests(unittest.TestCase):
               patch("voice.configuration.fields",
                     side_effect=lambda g, describe=fake_describe: real_fields(g, describe=fake_describe))):
             schema_res = self.call("schema", "extension.companion")
+            self.assertNotIn("daily_astra_544k", schema_res["fields"])
             for key in ("game_capture_interval", "game_send_interval",
                         "screen_capture_interval", "screen_send_interval", "watch_silent"):
                 self.assertIn(key, schema_res["fields"])
@@ -355,6 +463,38 @@ class LiveConfigTests(unittest.TestCase):
         self.panel.show_page("settings")
         self.panel.show()
         self.app.processEvents()
+
+    def test_idle_controls_apply_immediately_without_cancelling_load_or_ignoring_a_channel_model(self):
+        panel = self.panel
+        self.cli("set", "engines", "asr=qwen3_asr")
+        label = panel._load_labels["asr"]
+        label.setText("加载中…")
+        with patch.object(panel.service, "set_idle_minutes") as update, \
+                patch.object(panel.service, "cancel_preload") as cancel:
+            changed = self.cli("set", "asr.qwen3_asr", "idle_minutes=5")
+            self.assertEqual(changed["applied"], "ready")
+            update.assert_called_once_with("asr", "qwen3_asr", 5)
+            self.assertEqual(label.text(), "加载中…")
+            self.cli("set", "asr.omni_30b", "idle_minutes=20")
+            update.assert_called_with("asr", "omni_30b", 20)
+            self.cli("undo", changed["undo_id"])
+            update.assert_called_with("asr", "qwen3_asr", None)
+            cancel.assert_not_called()
+        self.assertIsNone(panel.service.process)
+
+    def test_timer_only_dialog_edit_preserves_sparse_options(self):
+        panel = self.panel
+        self.cli("apply", "-", data={"engines": {"asr": "qwen3_asr"}, "asr.qwen3_asr": {"threads": 2}})
+        dialog = OptionsDialog(panel, "asr", "qwen3_asr", {"threads": 2}, schema=config.fields("asr.qwen3_asr"))
+        self.addCleanup(dialog.close)
+        self.assertIn("资源", dialog.sections)
+        dialog.fields["idle_minutes"].setValue(12)
+        with patch("voice.desktop.OptionsDialog", return_value=dialog), patch.object(dialog, "exec", return_value=1), \
+                patch.object(panel, "_change_asr_selection") as switch, patch.object(panel.service, "set_idle_minutes") as update:
+            panel._options("asr")
+            switch.assert_not_called()
+            update.assert_called_once_with("asr", "qwen3_asr", 12)
+        self.assertEqual(panel.spec("asr")["options"], {"threads": 2, "idle_minutes": 12})
 
     def test_qwen_relisten_form_keeps_words_when_disabled_and_rejects_invalid_lines(self):
         saved = {"backend": "gguf", "relisten": True, "relisten_words": "海兰|海蓝\nAlpha|阿尔法",
@@ -420,6 +560,26 @@ class LiveConfigTests(unittest.TestCase):
         self.assertNotIn("私有逐字稿", str(guide))
         self.assertFalse(self.panel.tts.currentData())
         self.assertIsNone(self.panel.service.process)
+
+    def test_t3_scope_updates_open_panel_and_retains_the_manual_list(self):
+        panel = self.panel
+        projects = {"Example": True, "Other": False}
+        self.cli("apply", "-", data={"engines": {"tts": "windows"}, "t3": {"projects": projects}})
+        self.assertTrue(panel.reply_mode.buttons["manual"].isChecked())
+        self.assertTrue(panel.manual_projects.isVisible())
+        change = self.cli("set", "t3", "reply_mode=auto")
+        self.assertTrue(panel.reply_mode.buttons["auto"].isChecked())
+        self.assertFalse(panel.manual_projects.isVisible())
+        self.assertTrue(panel.reply_hint.isVisible())
+        self.cli("undo", change["undo_id"])
+        self.assertTrue(panel.manual_projects.isVisible())
+        panel.reply_mode.buttons["auto"].click()
+        self.assertEqual(self.cli("get", "t3", "reply_mode")["values"], {"reply_mode": "auto"})
+        panel.reply_mode.buttons["manual"].click()
+        self.assertEqual({k: v.isChecked() for k, v in panel.hook_switches.items()}, projects)
+        with patch.object(panel, "_store", return_value=False):
+            panel.reply_mode.buttons["auto"].click()
+        self.assertTrue(panel.reply_mode.buttons["manual"].isChecked())
 
     def test_large_utf8_payload_round_trips_with_open_panel(self):
         sample = "语气、读音，标点。ABC\n" * 6500
@@ -728,6 +888,22 @@ class LiveConfigTests(unittest.TestCase):
             self.panel._delete_snippet(0)
         self.assertEqual(self.panel._snippets, [dict(label="keep", text="other")])
         self.assertEqual(config.values(self.prefs, "tts.breeze")["top_k"], 4)
+
+    def test_recorded_channel_rejects_realtime_switches_but_allows_asr(self):
+        from test_sessions import state
+
+        self.panel.service.bridge = 31
+        self.panel._channel_event(state(realtime=False))
+        current = self.cli("status")["sessions"]["channel"]
+        self.assertTrue(current["voice"])
+        self.assertFalse(current["realtime"])
+        with patch.object(self.panel.service, "bridge_control") as control:
+            for change in ("barge=false", "outdoor_enabled=true"):
+                result = self.cli("session", "channel", change, "--scope", current["token"], success=False)
+                self.assertFalse(result["ok"])
+            control.assert_not_called()
+            self.assertTrue(self.cli("session", "channel", "asr_engine=omni_30b")["queued"])
+            control.assert_called_once_with("adjust", scope=current["scope"], field="asr_engine", value="omni_30b")
 
     def test_live_updates_are_bound_to_the_session_seen_by_the_client(self):
         from test_sessions import state

@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from companion_fixtures import READING, SessionTest
+from companion_fixtures import DAILY, READING, TECH, SessionTest
 from tools.check_codex import environment, script
 from turn_fixtures import FakeTTS, VOICE, eventually
 from voice.agents import CommandAgent
@@ -17,6 +17,42 @@ from voice.agents import CommandAgent
 @unittest.skipUnless(os.environ.get("VOICE_TEST_CODEX"), "set VOICE_TEST_CODEX to codex.exe")
 class CodexExtension(SessionTest):
     response_timeout = 40
+
+    async def test_daily_voice_reuses_the_checked_thread_and_keeps_tools_and_history(self):
+        from test_companion_lifecycle import ScreenTests
+
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        port, requests = self.enterContext(script([
+            "海边有座灯塔。", ("recall_context", {"topic": "灯塔", "reread": True}), "我们刚才说到了灯塔。",
+            "记得那座灯塔。",
+        ]))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home), controlled=True)
+        self.transport.voice_active = True
+        engine = self.host.provider("home")
+
+        async def voice(question):
+            _, message = await ScreenTests.voice(self, question)
+            await ScreenTests.ack(self, message)
+            await eventually(lambda: not self.host.turns)
+            return message["text"]
+
+        self.assertEqual(await voice("讲讲海边的故事。"), "海边有座灯塔。")
+        thread = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+        child = engine._idle.child
+        self.assertEqual(await voice("刚才说到哪里了？"), "我们刚才说到了灯塔。")
+        self.assertIs(engine._idle.child, child)
+        self.assertIn("海边有座灯塔", json.dumps(requests[1]["input"], ensure_ascii=False))
+        self.assertTrue(any(x["type"] == "function_call_output" for x in requests[2]["input"]))
+        # A dead transport must reopen the saved conversation, once.
+        child.kill()
+        await asyncio.wait_for(child.wait(), 5)
+        self.assertEqual(await voice("还能接着说吗？"), "记得那座灯塔。")
+        self.assertIsNot(engine._idle.child, child)
+        self.assertEqual(self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"), thread)
+        self.assertEqual(len(requests), 4)
 
     async def test_final_deltas_reach_voice_while_responses_endpoint_is_blocked(self):
         executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
@@ -49,32 +85,54 @@ class CodexExtension(SessionTest):
         await eventually(lambda: len(self.bridge.tts.pieces) == 2)
         self.assertEqual(len(requests), 1)
 
-    async def test_daily_window_on_start_resume_and_revert(self):
+    async def test_shared_window_on_start_resume_override_and_revert(self):
         executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
-        port, requests = self.enterContext(script(["第一轮。", "第二轮。", "第三轮。"]))
+        port, requests = self.enterContext(script(["已回答。"] * 18))
         cwd, home, env = environment(self.home, port)
+        # Some CLI versions have no bundled entry for this model. Offline
+        # discovery cannot fetch its maximum, so they cap even the explicit
+        # override at the generic 272k default. Supply a fixed capability, not
+        # the requested window. Both enabling and reverting must still work.
+        catalog = home / "fixture-models.json"
+        model = dict(slug="gpt-6.3-astra", display_name="Voice test model", base_instructions="Local test.",
+                     supported_reasoning_levels=[], shell_type="unified_exec", visibility="list",
+                     supported_in_api=True, priority=0, support_verbosity=True,
+                     truncation_policy=dict(mode="tokens", limit=10000), experimental_supported_tools=[],
+                     input_modalities=["text", "image"], context_window=272000, max_context_window=872000,
+                     effective_context_window_percent=95)
+        catalog.write_text(json.dumps(dict(models=[model])), encoding="utf-8")
+        config = home / "config.toml"
+        config.write_text(f"model_catalog_json = {json.dumps(catalog.as_posix())}\n"
+                          + config.read_text(encoding="utf-8"), encoding="utf-8")
         self.enterContext(patch.dict(os.environ, env, clear=True))
         agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd),
                                               model="gpt-6.3-astra"))
-        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home), daily_astra_544k=True)
-        key = self.ws.binding.slot("home")
-        for n in range(3):
-            if n == 2:
-                await self.disconnect()
-                await self.connect(agent=agent, daily_astra_544k=False)
-            await self.respond(f"请讲第{n+1}段。")
-            if not n:
-                thread = self.ws.journal.get_session(key, "codex")
-            self.assertEqual(thread, self.ws.journal.get_session(key, "codex"))
-            events = [json.loads(line)["payload"] for path in home.rglob("rollout-*.jsonl")
-                      for line in path.read_text(encoding="utf-8").splitlines()
-                      if '"token_count"' in line and '"model_context_window"' in line]
-            window = events[-1]["info"]["model_context_window"]
-            if n < 2:
-                self.assertEqual(window, 516800)
-            else:
-                self.assertNotEqual(window, 516800)
-        self.assertEqual(len(requests), 3)
+        threads = {}
+        original = config.read_text(encoding="utf-8")
+        for legacy, client, args, expected in (
+            (False, "", ["--config=model_context_window=600_000"], 570000),
+            (False, "", [], 258400),
+            (True, "", [], 516800),
+            (True, "model_context_window=400000", [], 380000),
+            (True, "model_context_window=400000", ["-c", "model_context_window=800000"], 760000),
+            (False, "", [], 258400),
+        ):
+            config.write_text(client + "\n" + original, encoding="utf-8")
+            agent["options"]["args"] = json.dumps(args)
+            await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home),
+                               technical_workspace=str(cwd), technical_home=str(home), daily_astra_544k=legacy)
+            for name, channel in (("home", DAILY), ("reading", READING), ("tech", TECH)):
+                await self.respond("请讲一段。", channel)
+                thread = self.ws.journal.get_session(self.ws.binding.slot(name), "codex")
+                self.assertEqual(threads.setdefault(name, thread), thread)
+                events = [json.loads(line)["payload"] for path in home.rglob(f"rollout-*-{thread}.jsonl")
+                          for line in path.read_text(encoding="utf-8").splitlines()
+                          if '"token_count"' in line and '"model_context_window"' in line]
+                with self.subTest(name=name, legacy=legacy, expected=expected):
+                    self.assertEqual(events[-1]["info"]["model_context_window"], expected)
+            await self.disconnect()
+        self.assertEqual(len(set(threads.values())), 3)
+        self.assertEqual(len(requests), 18)
 
     def _load(self, kind, name):
         if kind == "agent":

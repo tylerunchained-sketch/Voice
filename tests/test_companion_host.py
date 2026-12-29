@@ -17,6 +17,21 @@ class HostTests(SessionTest):
         self.assertFalse(list(self.home.iterdir()))
         self.assertFalse(self.runtime.bridge)
 
+    async def test_legacy_astra_window_covers_private_turns_but_not_other_backends(self):
+        from voice.extension_host import Interaction
+
+        await self.connect(daily_astra_544k=True)
+        for profile in ("home", "reading", "tech"):
+            for purpose in ("review", "observation"):
+                ctx = Interaction(private=True, purpose=purpose)
+                self.ext._binding(profile, ctx)
+                self.assertEqual(ctx.model_window, ("gpt-6.3-astra", 544000))
+            for provider in ("claude", "agy", "chat_api", "custom"):
+                with patch.object(self.host.provider(profile), "provider", provider):
+                    ctx = Interaction()
+                    self.ext._binding(profile, ctx)
+                    self.assertIsNone(ctx.model_window)
+
     async def test_roles_delivery_reconnect_and_reset(self):
         await self.connect()
         first = await self.respond("我把它命名为纸船。", ack=False)

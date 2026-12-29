@@ -124,6 +124,26 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stages, ["compacting", "resuming"])
         self.assertNotIn("model_context_window", str(send.await_args_list))
 
+    async def test_custom_lines_rechecks_watch_before_serializing_prompt_and_attachments(self):
+        engine = CommandAgent()
+        engine.configure(dict(provider="custom", executable=sys.executable))
+        ctx = Interaction(images=["attachment", "game"])
+
+        def revoke():
+            ctx.images[:] = ["attachment"]
+            ctx.revoked_image_note = "本轮新截图", "未附陪看截图"
+            return True
+
+        ctx.check = revoke
+        child = Mock()
+        child.stdin.drain = AsyncMock()
+        with patch("voice.agents.read_message", return_value=dict(done=True, text="收到")):
+            reply = [s async for s in engine._lines(child, "home", None, "本轮新截图\n问题", ctx)]
+        self.assertEqual(reply, ["收到"])
+        body = json.loads(child.stdin.write.call_args.args[0])
+        self.assertEqual(body["images"], ["attachment"])
+        self.assertEqual(body["text"], "未附陪看截图\n问题")
+
     def connect(self, api):
         engine = ChatAPI()
         engine.configure(dict(url="http://localhost/test", model="test"))

@@ -1,16 +1,21 @@
 """Optional conversational adapters. Transcripts travel only to the user's selected provider."""
 import asyncio
 from collections import deque
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
 import uuid
 
-import httpx
-
 from .environment import CHAT_KEY, access_key, plain_environment
 from .win_process import CREATE_NO_WINDOW, CREATE_SUSPENDED, WindowsJob
+
+
+def _image_prompt(text, interaction):
+    # The controller may have rendered the prompt before a final permissions check.
+    change = getattr(interaction, "revoked_image_note", None)
+    return text.replace(*change, 1) if change else text
 
 
 class ChatAPI:
@@ -61,6 +66,8 @@ class ChatAPI:
         self.options = options
 
     async def start(self):
+        import httpx
+
         url = self.options.get("url", "").strip()
         if not url or not self.options.get("model"):
             raise ValueError("请设置完整对话接口地址和模型 ID")
@@ -97,13 +104,8 @@ class ChatAPI:
             messages.append({"role": "system", "content": "\n\n".join(system_parts)})
         for key in sorted(history):
             messages.extend(history[key])
-        content = prompt or user_input
-        if interaction:
-            interaction.validate()
-            if interaction.images:
-                content = [{"type": "text", "text": content}, *(
-                    dict(type="image_url", image_url={"url": image}) for image in interaction.images)]
-        messages.append({"role": "user", "content": content})
+        question = {"role": "user", "content": prompt or user_input}
+        messages.append(question)
         body = dict(model=options["model"], messages=messages, stream=options.get("stream", True))
         if interaction and interaction.tool and interaction.tools:
             body["tools"] = [dict(type="function", function=dict(
@@ -114,6 +116,12 @@ class ChatAPI:
         while True:
             if interaction:
                 interaction.validate()
+                # Every tool continuation resends this question. A watch may have
+                # been revoked while other attachments and tool images remain valid.
+                text = _image_prompt(prompt or user_input, interaction)
+                question["content"] = ([{"type": "text", "text": text}, *(
+                    dict(type="image_url", image_url={"url": image}) for image in interaction.images)]
+                    if interaction.images else text)
             calls = {}
             preamble = []
             async with self.client.stream("POST", options["url"].strip(), json=body) as response:
@@ -256,6 +264,10 @@ async def write_message(child, message):
     await child.stdin.drain()
 
 
+class _AgentExited(RuntimeError):
+    pass
+
+
 async def read_message(child):
     while line := await child.stdout.readline():
         try:
@@ -264,11 +276,26 @@ async def read_message(child):
             continue
         if isinstance(message, dict):
             return message
-    raise RuntimeError("Agent 已退出，请检查程序、工作目录、模型或登录状态")
+    raise _AgentExited("Agent 已退出，请检查程序、工作目录、模型或登录状态")
+
+
+class _ReconnectCodex(Exception):
+    """Only raised by the read-only check *before* turn/start."""
+
+
+@dataclass
+class _VoiceConnection:
+    scope: tuple
+    child: asyncio.subprocess.Process
+    stack: AsyncExitStack
+    thread: str | None = None
+    expiry: asyncio.TimerHandle | None = None
 
 
 class CommandAgent:
     """Selected local CLI, one provider session per profile, no shell interpolation of input."""
+
+    VOICE_IDLE_SECONDS = 180
 
     def __init__(self):
         self.options = {}
@@ -276,6 +303,9 @@ class CommandAgent:
         self.active = {}
         self.on_compacted = None
         self.lock = asyncio.Lock()
+        self._idle: _VoiceConnection | None = None
+        self._closing: set[asyncio.Task] = set()
+        self._closed = False
 
     @staticmethod
     def fields():
@@ -290,7 +320,8 @@ class CommandAgent:
             dict(key="model_aliases", type="text", label="语音切换模型（每行 称呼=模型 ID）"),
             dict(key="effort", type="choice", label="思考等级", default="",
                  choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high"), ("极高", "xhigh")]),
-            dict(key="args", label="附加参数（JSON 字符串数组）", default="[]"),
+            dict(key="args", label="附加参数（JSON 字符串数组）", default="[]",
+                 hint="Codex 的 model_context_window 由上下文长度栏编辑，各会话共用。"),
         ]
 
     def configure(self, options):
@@ -302,9 +333,8 @@ class CommandAgent:
         executable = options.get("executable") or shutil.which(self.provider + ".exe")
         if not executable or not Path(executable).is_file():
             raise FileNotFoundError("请在设置中指定本机 Agent 的可执行文件")
-        args = json.loads(options.get("args") or "[]")
-        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-            raise ValueError("附加参数应为 JSON 字符串数组")
+        from .agent_protocol import cli_arguments
+        args, self._configured_window = cli_arguments(self.provider, options.get("args"))
         self.command = [str(Path(executable).resolve()), *args]
 
     def _arguments(self, prior):
@@ -327,6 +357,39 @@ class CommandAgent:
 
     def stream_turn(self, turn, user_input, *, prompt=None):
         return self.stream_context(turn, user_input, prompt=prompt)
+
+    def _voice_scope(self, turn, interaction, command, options):
+        from .models import LIVE_SOURCES
+
+        if not (self.provider == "codex" and interaction and interaction.controlled
+                and interaction.thread and interaction.cwd and interaction.home
+                and not interaction.private and interaction.purpose == "dialogue"
+                and turn.capture_source in LIVE_SOURCES):
+            return None
+        # A different login, configuration or tool grant needs a fresh, fully
+        # checked server even when its journal still points at the same thread.
+        stamps = []
+        for path in (interaction.home / "auth.json", interaction.home / "config.toml",
+                     interaction.cwd / ".codex" / "config.toml"):
+            try:
+                stat = path.stat()
+                stamps.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                stamps.append(None)
+            except OSError:
+                return None
+        return (turn.profile_id, interaction.session_key, interaction.cwd, interaction.home,
+                tuple(command), tuple(stamps), options.get("model"), options.get("effort"),
+                interaction.model_window, interaction.search, interaction.ephemeral,
+                json.dumps(interaction.tools, sort_keys=True, ensure_ascii=False))
+
+    def _expire(self, link):
+        if self._idle is link:
+            self._idle = None
+            link.expiry.cancel()
+            closing = asyncio.create_task(link.stack.aclose())
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
 
     async def stream_context(self, turn, user_input, *, prompt=None, interaction=None):
         from .agent_protocol import controlled_arguments
@@ -352,20 +415,53 @@ class CommandAgent:
                 elif interaction.native_memories:
                     from .agent_protocol import memory_arguments
                     command[-1:-1] = memory_arguments(True)
-            async with pipe_process(command, cwd, **env) as child:
-                self.active[turn.turn_id] = child
-                try:
-                    stream = self._codex if self.provider == "codex" else self._lines
-                    async with aclosing(stream(child, profile, prior, prompt or user_input, interaction)) as deltas:
-                        async for text in deltas:
-                            yield text
-                finally:
-                    self.active.pop(turn.turn_id, None)
+            # Settings can change while retiring or starting a server. Keep the
+            # reuse key and all Codex attempts on the same turn's settings.
+            options = self.options.copy()
+            scope = self._voice_scope(turn, interaction, command, options)
+            cached, self._idle = self._idle, None
+            if cached:
+                cached.expiry.cancel()
+                if (scope != cached.scope or not prior or cached.thread != prior
+                        or cached.child.returncode is not None):
+                    await cached.stack.aclose()
+                    cached = None
+            for reuse in ([cached, None] if cached else [None]):
+                if self._closed:
+                    raise RuntimeError("对话引擎已关闭")
+                async with (reuse.stack if reuse else AsyncExitStack()) as stack:
+                    child = reuse.child if reuse else await stack.enter_async_context(pipe_process(command, cwd, **env))
+                    link = reuse or (_VoiceConnection(scope, child, stack) if scope else None)
+                    self.active[turn.turn_id] = child
+                    try:
+                        args = (child, profile, prior, prompt or user_input, interaction)
+                        if self.provider == "codex":
+                            stream = self._codex(*args, link=link, options=options)
+                        else:
+                            stream = self._lines(*args)
+                        async with aclosing(stream) as deltas:
+                            async for text in deltas:
+                                yield text
+                    except _ReconnectCodex:
+                        if self.active.get(turn.turn_id) is not child:
+                            raise asyncio.CancelledError
+                        continue
+                    finally:
+                        self.active.pop(turn.turn_id, None)
+                    # Failed, cancelled and partially consumed generators always
+                    # leave via the stack. Only a completed turn can be reused.
+                    if link and not self._closed and child.returncode is None:
+                        interaction.validate()
+                        link.stack = stack.pop_all()
+                        link.expiry = asyncio.get_running_loop().call_later(self.VOICE_IDLE_SECONDS, self._expire, link)
+                        self._idle = link
+                    return
 
-    async def _codex(self, child, profile, prior, text, interaction=None):
+    async def _codex(self, child, profile, prior, text, interaction=None, *, link=None, options=None):
         from .agent_protocol import CodexAnswer, check_workspace, tool_response
 
-        options = self.options
+        if options is None:
+            options = self.options.copy()
         queue = deque()
         cwd = interaction.cwd if interaction and interaction.cwd else self.cwd
         controlled = bool(interaction and interaction.controlled)
@@ -383,11 +479,16 @@ class CommandAgent:
         async def request(number, method, params):
             if interaction:
                 interaction.validate()
+                if method == "turn/start":
+                    params["input"][0]["text"] = _image_prompt(text, interaction)
+                    params["input"].extend(dict(type="image", url=image) for image in interaction.images)
             await write_message(child, dict(jsonrpc="2.0", id=number, method=method, params=params))
             while True:
                 event = await receive()
                 if not event.get("method") and event.get("id") == number:
                     if "error" in event:
+                        if method == "config/read" and event["error"].get("code") in (-32600, -32601, -32602):
+                            return {}  # Older app servers only support the thread override.
                         raise RuntimeError(f"Codex 请求失败（{method}），请检查模型、工作目录和登录状态。")
                     return event["result"]
                 if number == 3:
@@ -396,19 +497,32 @@ class CommandAgent:
                     await write_message(child, dict(jsonrpc="2.0", id=event["id"],
                                                      result=await tool_response(event, None, None, None, set())))
 
-        init = {"clientInfo": {"name": "voice", "version": "1.0.0"}}
-        if interaction:
-            init["capabilities"] = {"experimentalApi": True}
-        await request(1, "initialize", init)
-        await write_message(child, {"jsonrpc": "2.0", "method": "initialized"})
+        warm = bool(link and link.thread)
+        if not warm:
+            init = {"clientInfo": {"name": "voice", "version": "1.0.0"}}
+            if interaction:
+                init["capabilities"] = {"experimentalApi": True}
+            await request(1, "initialize", init)
+            await write_message(child, {"jsonrpc": "2.0", "method": "initialized"})
         params = {"threadId": prior, "excludeTurns": True} if prior else {"cwd": str(cwd)}
         if interaction and interaction.cwd and prior:
-            meta = await request(10, "thread/read", dict(threadId=prior, includeTurns=False))
+            try:
+                async with asyncio.timeout(2 if warm else None):
+                    meta = await request(10, "thread/read", dict(threadId=prior, includeTurns=False))
+            except (OSError, _AgentExited) as error:
+                if not warm:
+                    raise
+                interaction.validate()
+                raise _ReconnectCodex from error
             if meta.get("thread", {}).get("id") != prior:
                 raise ValueError("Codex 返回了其他会话")
-            previous = interaction.previous_cwd
+            previous = None if warm else interaction.previous_cwd
             stored = meta["thread"].get("cwd")
             check_workspace(meta, previous if previous and stored and Path(stored) == previous else cwd, metadata=True)
+            status = (meta["thread"].get("status") or {}).get("type")
+            if warm and status not in (None, "idle"):
+                interaction.validate()
+                raise _ReconnectCodex
         if interaction and interaction.cwd:
             params.update(cwd=str(cwd), runtimeWorkspaceRoots=[str(cwd)])
         if controlled:
@@ -422,32 +536,46 @@ class CommandAgent:
             params["dynamicTools"] = [dict(tool, type="function") for tool in interaction.tools]
         if options.get("model"):
             params["model"] = options["model"]
-            if interaction and interaction.model_window and interaction.model_window[0] == params["model"]:
-                params.setdefault("config", {})["model_context_window"] = interaction.model_window[1]
-        opened = await request(2, "thread/resume" if prior else "thread/start", params)
+            if (not warm and not self._configured_window and interaction and interaction.model_window
+                    and interaction.model_window[0] == params["model"]):
+                # An old Companion request must not override the user's CLI,
+                # profile or workspace config. Ask the same server that will
+                # open the thread so its own configuration precedence applies.
+                config = {}
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(2):
+                        config = await request(11, "config/read", dict(cwd=str(cwd), includeLayers=False))
+                effective = config.get("config") if isinstance(config, dict) else None
+                if not isinstance(effective, dict) or effective.get("model_context_window") is None:
+                    params.setdefault("config", {})["model_context_window"] = interaction.model_window[1]
+        if warm:
+            thread = link.thread
+        else:
+            opened = await request(2, "thread/resume" if prior else "thread/start", params)
+            thread = opened["thread"]["id"]
+            if not isinstance(thread, str) or not thread or prior and thread != prior:
+                raise RuntimeError("Codex 返回了其他会话")
+            if interaction and interaction.cwd:
+                check_workspace(opened, cwd)
+            if controlled:
+                sandbox = opened.get("sandbox") or {}
+                if (opened.get("approvalPolicy") != "never" or sandbox.get("type") != "readOnly"
+                        or sandbox.get("networkAccess") is not False):
+                    raise RuntimeError("Codex 未确认所选会话的只读工作环境。")
+            if link:
+                link.thread = thread
         if interaction:
             interaction.mark("thread_ready_ms")
-        thread = opened["thread"]["id"]
-        if not isinstance(thread, str) or not thread or prior and thread != prior:
-            raise RuntimeError("Codex 返回了其他会话")
-        if interaction and interaction.cwd:
-            check_workspace(opened, cwd)
-        if controlled:
-            sandbox = opened.get("sandbox") or {}
-            if (opened.get("approvalPolicy") != "never" or sandbox.get("type") != "readOnly"
-                    or sandbox.get("networkAccess") is not False):
-                raise RuntimeError("Codex 未确认所选会话的只读工作环境。")
+            if interaction.metrics is not None:
+                interaction.metrics["codex_reused"] = warm
         if interaction and interaction.thread:
             interaction.validate()
             interaction.thread(thread)
         else:
             self.sessions[profile] = thread
         params = {"threadId": thread, "input": [{"type": "text", "text": text}]}
-        if interaction:
-            interaction.validate()
-            params["input"].extend(dict(type="image", url=image) for image in interaction.images)
-            if controlled:
-                params["environments"] = []
+        if controlled:
+            params["environments"] = []
         params.update({k: options[k] for k in ("model", "effort") if options.get(k)})
         turn_id = (await request(3, "turn/start", params))["turn"]["id"]
         if interaction:
@@ -477,6 +605,8 @@ class CommandAgent:
             compaction = method == "thread/compacted" and data.get("threadId") == thread
             if data.get("turnId", turn_id if compaction else None) != turn_id:
                 continue
+            if interaction and method == "item/completed" and data["item"].get("type") == "userMessage":
+                interaction.mark("agent_input_ms")
             if compaction:
                 answer.boundary()
             if interaction and interaction.progress:
@@ -527,6 +657,9 @@ class CommandAgent:
                     yield delta
 
     async def _lines(self, child, profile, prior, text, interaction=None):
+        if interaction:
+            interaction.validate()
+            text = _image_prompt(text, interaction)
         if self.provider == "agy":
             body = {"event": "user", "message": {"content": text}}
         elif self.provider == "claude":
@@ -537,8 +670,6 @@ class CommandAgent:
                     "effort": self.options.get("effort")}
             if interaction and interaction.images:
                 body["images"] = interaction.images
-        if interaction:
-            interaction.validate()
         await write_message(child, body)
         emitted = ""
         while True:
@@ -588,7 +719,7 @@ class CommandAgent:
                 return
 
     async def interrupt_turn(self, turn_id):
-        child = self.active.get(turn_id)
+        child = self.active.pop(turn_id, None)
         if child and child.returncode is None:
             with suppress(ProcessLookupError, PermissionError):
                 child.kill()
@@ -596,8 +727,13 @@ class CommandAgent:
         return False
 
     async def close(self):
+        self._closed = True
         try:
             for key in list(self.active):
                 await self.interrupt_turn(key)
+            if self._idle:
+                self._expire(self._idle)
+            if self._closing:
+                await asyncio.gather(*self._closing)
         finally:
             self.sessions.clear()

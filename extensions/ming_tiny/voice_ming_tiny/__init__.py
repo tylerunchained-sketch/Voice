@@ -61,6 +61,8 @@ DEFAULT_OPTIONS = {
 class MingTiny:
     """Streaming TTS plugin using an isolated Python/CUDA Ming-3.0-tts-tiny server."""
 
+    supports_idle_release = True
+
     def __init__(self) -> None:
         self.options: dict = {}
         self.client = None
@@ -94,7 +96,7 @@ class MingTiny:
             dict(key="device", section="服务", type="string", label="推理设备", default="cuda:0", placeholder="cuda:0"),
             dict(key="port", type="int", label="本机 HTTP 端口", default=DEFAULT_PORT, min=1, max=65535),
             dict(key="compile_flow", type="bool", label="启用 Flow DiT CUDA Graph 编译加速", default=True),
-            dict(key="stream_chunk_steps", type="int", label="流式解码步长（每步约 80ms，0 为整句输出）",
+            dict(key="stream_chunk_steps", type="int", label="流式步长（约 80ms/步，6 先发短块，0 输出整句）",
                  default=6, min=0, max=64),
             dict(key="ref_language", section="音色", type="choice", label="参考音色语言", default="auto",
                  choices=[("自动按文本切换", "auto"), ("中文", "zh"), ("English", "en")]),
@@ -160,13 +162,10 @@ class MingTiny:
         self.options = merged
         from .client import MingServerClient
 
-        if ref_zh and ref_zh_text:
-            warmup_audio, warmup_text = ref_zh, ref_zh_text
-        elif ref_en and ref_en_text:
-            warmup_audio, warmup_text = ref_en, ref_en_text
-        else:
-            warmup_audio = ref_zh or ref_en
-            warmup_text = ref_zh_text if ref_zh else ref_en_text
+        # Use the same language routing, speaker embedding and style as a
+        # normal first request. The speaker reference can differ from the WAV
+        # used for the acoustic prompt.
+        warmup = self._build_payload("你好。")
         self.client = MingServerClient(
             python_executable=python_exe,
             model_dir=model_dir,
@@ -175,23 +174,36 @@ class MingTiny:
             device=str(merged.get("device", "cuda:0") or "cuda:0"),
             compile_flow=bool(merged.get("compile_flow", True)),
             external=external,
-            warmup_ref_audio=warmup_audio,
-            warmup_ref_text=warmup_text,
+            warmup_ref_audio=warmup["ref_audio"],
+            warmup_ref_text=warmup["ref_text"],
+            warmup_speaker_audio=warmup["speaker_ref_audio"],
+            warmup_instruction=warmup["instruction"] or "",
+            warmup_mode=warmup["mode"],
+            warmup_target_language=warmup["target_language"],
         )
 
     def is_running(self) -> bool:
         return self.client is not None and self.client.is_running()
 
+    @property
+    def startup_stage(self) -> str:
+        return self.client.startup_stage if self.client else ""
+
+    @property
+    def requires_confirmed_close(self) -> bool:
+        return self.client is not None and not self.client.external
+
     async def start(self) -> None:
-        if self.client is None:
+        client = self.client
+        if client is None:
             raise RuntimeError("请先配置 Ming-3.0-tts-tiny")
         self._cancelled.clear()
-        task = asyncio.create_task(asyncio.to_thread(self.client.start, cancelled=self._cancelled.is_set))
+        task = asyncio.create_task(asyncio.to_thread(client.start, cancelled=self._cancelled.is_set))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             self._cancelled.set()
-            self.client.abort_start()
+            client.abort_start()
             await asyncio.gather(task, return_exceptions=True)
             raise
 
@@ -314,7 +326,7 @@ class MingTiny:
                     while not stopped.is_set():
                         pending = asyncio.create_task(asyncio.to_thread(next, stream_iter, None))
                         chunk = await asyncio.shield(pending)
-                        if chunk is None:
+                        if stopped.is_set() or chunk is None:
                             break
                         if not chunk:
                             continue

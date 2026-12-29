@@ -36,7 +36,7 @@ def same_server(before, after):
         values = dict(root="", executable="", model="", external=False, cpu=False, port=DEFAULT_BREEZE_PORT)
         values.update(options)
         values["ws_port"] = values.get("ws_port") or values["port"] + 1
-        for key in ("ref_language", *REFERENCES["zh"], *REFERENCES["en"], "seed", *CHAT_SAMPLING):
+        for key in ("idle_minutes", "ref_language", *REFERENCES["zh"], *REFERENCES["en"], "seed", *CHAT_SAMPLING):
             values.pop(key, None)
         return values
 
@@ -44,6 +44,8 @@ def same_server(before, after):
 
 
 class Breeze:
+    supports_idle_release = True
+
     def __init__(self):
         self.http = self.ws = None
         self._cancelled = threading.Event()
@@ -117,6 +119,7 @@ class Breeze:
             self.http.ensure_voice(*self.reference, cancelled=self._cancelled.is_set)
 
     async def start(self):
+        self._cancelled.clear()
         task = asyncio.create_task(asyncio.to_thread(self._prepare))
         try:
             await asyncio.shield(task)
@@ -172,5 +175,6 @@ class Breeze:
             self.http.abort_active_request()
         if self.ws:
             await self.ws.close()
+            self.ws = None
         if self.http:
             await asyncio.to_thread(self.http.stop)

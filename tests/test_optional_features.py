@@ -1,8 +1,11 @@
 """A clean profile can dictate without installing, loading, or advertising optional features."""
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+from threading import Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -254,6 +257,97 @@ class OptionalFeaturesTests(unittest.TestCase):
             self.change(panel, "")
             start.assert_called_with(dictation=True, hold=False, stop=False)
             watch.return_value.close.assert_called_once()
+
+    def test_automatic_reader_needs_speech_but_no_manual_project_and_rejects_stale_offers(self):
+        self.enterContext(patch("voice.background.QSystemTrayIcon.isSystemTrayAvailable", return_value=False))
+        self.enterContext(patch("voice.background.Shortcuts.start"))
+        self.enterContext(patch("voice.background.T3ReplyWatcher.start"))
+        activity = self.enterContext(patch("voice.background.T3Activity"))
+        panel = self.panel(**{"t3/reply_mode": "auto"})
+        panel.show_page("settings")
+        panel.enable_desktop()
+        bg = panel.background
+        self.assertFalse(panel.narration_card.isVisible())
+        self.assertIsNone(bg.watcher)
+        activity.assert_not_called()
+        self.change(panel, "windows")
+        watcher = bg.watcher
+        self.assertTrue(panel.narration_card.isVisible())
+        self.assertFalse(panel.manual_projects.isVisible())
+        self.assertIs(watcher._activity, activity.return_value)
+        self.assertFalse(panel.projects)
+        with patch.object(panel, "_read", side_effect=lambda _: setattr(panel, "action", "read")) as read:
+            bg.available = True
+            from voice.t3_activity import Reply
+            activity.return_value.read.side_effect = [RuntimeError(), [Reply("t", "r", "completed", ("新回复",))]]
+            watcher._tick()
+            self.assertTrue(panel.reply_error.isVisible())
+            watcher._tick()
+            self.assertFalse(panel.reply_error.isVisible())
+            read.assert_called_once_with("新回复")
+            panel.action = None
+            panel.reply_mode.buttons["manual"].click()
+            self.assertTrue(watcher._cancel.is_set())
+            self.assertIsNone(bg.watcher)
+            self.assertTrue(panel.manual_projects.isVisible())
+            bg.available = True
+            self.assertEqual(bg._offer("过期", True, "")["status"], "cleared")
+            read.assert_called_once()
+        panel.reply_mode.buttons["auto"].click()
+        self.change(panel, "")
+        self.assertFalse(panel.narration_card.isVisible())
+        self.assertIsNone(bg.watcher)
+        self.assertEqual(panel.settings.value("t3/reply_mode"), "auto")
+
+    def test_dequeued_reply_cannot_cross_stop_or_scope_change(self):
+        from voice.t3_replies import _Run, project_key
+
+        self.enterContext(patch("voice.background.QSystemTrayIcon.isSystemTrayAvailable", return_value=False))
+        self.enterContext(patch("voice.background.Shortcuts.start"))
+        self.enterContext(patch("voice.background.T3ReplyWatcher.start"))
+        self.enterContext(patch("voice.background.T3Activity"))
+        panel = self.panel(tts="windows", **{"t3/projects": '{"example":true}'})
+        panel.enable_desktop()
+        bg = panel.background
+        self.enterContext(patch.object(panel.service, "stop"))
+        read = self.enterContext(patch.object(panel, "_read"))
+        pool = self.enterContext(ThreadPoolExecutor(1))
+        for mode, other in (("manual", "auto"), ("auto", "manual")):
+            for operation in ("stop", "switch"):
+                with self.subTest(mode=mode, operation=operation):
+                    read.reset_mock()
+                    panel.reply_mode.buttons[mode].click()
+                    bg.available = True
+                    watcher = bg.watcher
+                    key = "" if mode == "auto" else project_key("example")
+                    watcher._queue(_Run("example", key, "t", "r"), "旧回复", True)
+                    dequeued, resume = Event(), Event()
+
+                    def paused(*args, **kwargs):
+                        dequeued.set()
+                        if resume.wait(2):
+                            return bg._offer(*args, **kwargs)
+
+                    with patch.object(watcher, "_speak", paused):
+                        future = pool.submit(watcher._drain)
+                        self.assertTrue(dequeued.wait(1))
+                        if operation == "stop":
+                            panel.stop()
+                        else:
+                            panel.reply_mode.buttons[other].click()
+                            panel.reply_mode.buttons[mode].click()
+                        bg.available = True
+                        resume.set()
+                        deadline = time.monotonic() + 1
+                        while not future.done() and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.001)
+                        future.result(timeout=1)
+                        self.app.processEvents()
+                    read.assert_not_called()
+                    bg.watcher._queue(_Run("example", key, "t", "next"), "新回复", True)
+                    bg.watcher._drain()
+                    read.assert_called_once_with("新回复")
 
     def test_running_agent_disable_keeps_stop_until_idle_and_allows_release_retry(self):
         panel = self.panel(tts="windows", asr="qwen3_asr")

@@ -666,6 +666,82 @@ class BreezeWebSocketProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReuseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wakeup_prepares_the_requesting_owners_current_voice_not_a_deleted_reference(self):
+        from voice.runtime import BridgeContext, Runtime
+        from voice.conversation import ChannelSession
+
+        runtime = Runtime(mock.Mock())
+        self.addAsyncCleanup(runtime.close)
+        first = dict(root="fixture", ref_audio="old.wav", ref_text="旧", idle_minutes=1, ws_port=-1)
+        updated = dict(first, ref_audio="new.wav", ref_text="新", temperature=.65)
+        selected = dict(updated, ref_language="en", ref_audio_en="english.wav", ref_text_en="English")
+        spec = dict(name="breeze", options=first)
+        session = ChannelSession(BridgeContext(runtime, 8), dict(action="connect", tts=spec))
+        self.addAsyncCleanup(session.bank.close)
+        http = breeze_client.BreezeTTSClient
+        self.enterContext(mock.patch.object(http, "start"))
+        self.enterContext(mock.patch.object(http, "stop"))
+        self.enterContext(mock.patch.object(http, "is_running", return_value=True))
+        registrations = []
+
+        def register(audio, text, **kwargs):
+            if registrations and audio == "old.wav":
+                raise FileNotFoundError("old reference removed")
+            registrations.append((audio, text))
+
+        self.enterContext(mock.patch.object(http, "ensure_voice", side_effect=register))
+        engine = await runtime.bank.get("tts", spec)
+        self.assertIs(engine, await session.bank.get("tts", spec))
+        self.assertIs(engine, await runtime.bank.get("tts", dict(name="breeze", options=updated)))
+        session.update_breeze_reference(selected)
+        idle = runtime.bank._idle[id(engine)]
+
+        async def expire():
+            idle._expire()
+            await idle._release
+
+        await expire()
+        async with session.bank.output_lock(engine, breeze_options=session.speech.breeze_options):
+            self.assertEqual(engine.reference, ("english.wav", "English"))
+        await expire()
+        async with runtime.bank.output_lock(engine):
+            self.assertEqual(engine.reference, ("new.wav", "新"))
+            self.assertEqual(engine.http.sampling["temperature"], .65)
+        await expire()
+        self.assertIs(engine, await runtime.bank.get("tts", dict(name="breeze", options=selected)))
+        self.assertEqual(registrations, [("old.wav", "旧"), ("english.wav", "English"),
+                                         ("new.wav", "新"), ("english.wav", "English")])
+
+    async def test_idle_timeout_and_reference_are_not_server_identity(self):
+        from voice.breeze import same_server
+        from voice.conversation import ChannelSession
+        from voice.runtime import BridgeContext, Runtime
+
+        before = dict(root="fixture", ref_audio="A.wav", ref_text="A")
+        after = dict(before, idle_minutes=5, temperature=.7, ref_audio="B.wav", ref_text="B")
+        self.assertTrue(same_server(before, after))
+        self.assertFalse(same_server(before, dict(after, port=28100)))
+        runtime = Runtime(mock.Mock())
+        session = ChannelSession(BridgeContext(runtime, 8), dict(action="connect", tts=dict(name="breeze", options=before)))
+        session.update_breeze_reference(after)
+        self.assertEqual(session.speech.breeze_options["ref_audio"], "B.wav")
+
+    def test_stop_timeout_retains_process_until_a_successful_wait(self):
+        import subprocess
+
+        http = breeze_client.BreezeTTSClient(".")
+        proc = http._proc = mock.Mock()
+        http._job = mock.Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("breeze", 5), 0]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            http.stop()
+        self.assertIs(http._proc, proc)
+        proc.close.assert_not_called()
+        http.stop()
+        self.assertEqual(proc.wait.call_count, 2)
+        proc.close.assert_called_once()
+        self.assertIsNone(http._proc)
+
     async def test_connected_channel_switches_next_utterance_without_restarting_or_replacing_current_voice(self):
         from voice.breeze import Breeze, same_server
         from voice.conversation import ChannelSession

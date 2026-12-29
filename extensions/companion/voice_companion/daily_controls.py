@@ -40,6 +40,11 @@ _GAME_STATUS = re.compile(
     rf"(?:[，, ]*(?:就是|我是说|我说的是)[，, ]*(?:陪[，, ]*)?{_GAME_NAME}[?？。]?)?")
 _GLANCE = re.compile(_PREFIX + r"(?:再|只|就)?(?:看一眼|瞄一眼|看一下)[，, ]*"
                      r"(?:我(?:的)?)?(?:现在的)?(?:主屏幕?|屏幕)吧?[？?]?", re.I)
+# Only a standalone imperative can provide a frame without a model tool call.
+_SNAPSHOT = re.compile(
+    r"(?:(?:好的?|行)[，,。 ]*)?(?:现在[，, ]*)?" + _PREFIX + r"(?:现在)?(?:再|只|就)?"
+    r"(?:截(?:一张|张|个|一下)?(?:图|屏)(?:一下)?|截(?:一张|张)(?:主屏幕?|屏幕)(?:截图|图)?|"
+    r"(?:看一眼|看一下|看看|看下|瞄一眼)(?:我(?:的)?)?(?:现在的|当前的?)?(?:画面|主屏幕?|屏幕))(?:吧)?")
 _VIEW = re.compile(_PREFIX + r"(?:看一下|看一眼|看看|看下|截一下|截一张)(?:我(?:的)?)?(?:现在的)?"
                    r"(主屏幕?|屏幕|当前窗口|游戏窗口|前台窗口)(?:[，,]?(陪我玩(?:游戏)?|帮我看看怎么打))?(?:吧)?")
 _CONTEXT = r"(?:这(?:道|个|项|次)?(?:题|问题|任务|项目|工作|分析)(?:很|比较|有点|挺|太|非常)?(?:难|复杂|简单|费脑|重要)[，,]\s*)?"
@@ -122,6 +127,8 @@ def parse_direct(raw, *, screen_watch=False, discord_voice=False, aliases=(), wa
         return Command("view", "full")
     if m := _VIEW.fullmatch(text):
         return Command("view", "window" if m[1].endswith("窗口") else "full", m[2] or "")
+    if text not in ("截图", "截屏") and _SNAPSHOT.fullmatch(text):
+        return Command("view", "primary")
     if re.fullmatch(_PREFIX + r"陪我玩(?:游戏)?[，,]?(?:看一下|看看|看下)(?:当前|游戏)窗口", text):
         return Command("view", "window", "陪我玩游戏")
     if re.fullmatch(_PREFIX + r"陪我(?:一起)?玩(?:游戏)?", text):
@@ -137,7 +144,8 @@ def parse_direct(raw, *, screen_watch=False, discord_voice=False, aliases=(), wa
         return Command("follow", str(_number(m[2])), m[1] or "")
     if re.fullmatch(_PREFIX + r"(?:再看一眼|再看看)(?:刚才的|这个)游戏窗口", text):
         return Command("again")
-    if watching and re.fullmatch(r"(?:(?:好的?|行了)[，, ]*)?" + _PREFIX + r"(?:先)?不用看了(?:吧)?", text):
+    if watching and re.fullmatch(r"(?:(?:好的?|行了)[，, ]*)?" + _PREFIX +
+                                 r"(?:先)?(?:不用看了|别看了|(?:不要|别|不用|停止)(?:再)?截[图屏]了?)(?:吧)?", text):
         return Command("stop")
     if m := re.fullmatch(r"(?:(?:好的?|行了)[，, ]*)?" + _PREFIX + rf"(?:先)?(?:停止跟随|结束陪玩|别看了|停止陪玩|{_GAME_STOP}(?:屏幕)?陪看(?:模式)?|"
                          rf"(?:别|不要|停止)看(?:我的)?屏幕(?:了)?|{_GAME_STOP}{_GAME_NAME}|"

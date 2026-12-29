@@ -1,5 +1,5 @@
 """Native GGUF model calls. This module can run under a separate, user-selected Python."""
-import base64
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -68,29 +68,96 @@ def recognize(engine, samples, options, *, hint=""):
     return re.sub(r"^(?:language\s+[^<]+)?<asr_text>", "", (result.text or "").strip()).strip()
 
 
+class _UtteranceEncoder:
+    """Share only the acoustic features of the current, unchanged single chunk."""
+
+    def __init__(self, encoder, audio):
+        self._encoder = encoder
+        self._audio = audio
+        self._features = None
+
+    def __getattr__(self, key):
+        return getattr(self._encoder, key)
+
+    def encode(self, chunk):
+        import numpy as np
+
+        # The SDK slices the input and can pad or subdivide it. Those paths
+        # keep their normal per-chunk encoder, even during a second pass.
+        if (chunk.shape != self._audio.shape or chunk.strides != self._audio.strides
+                or chunk.dtype != self._audio.dtype or chunk.ctypes.data != self._audio.ctypes.data):
+            return self._encoder.encode(chunk)
+        if self._features is not None:
+            return self._features, 0.0
+        result = self._encoder.encode(chunk)
+        if (isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], np.ndarray)
+                and result[0].ndim == 2 and result[0].nbytes <= 8 * 1024 * 1024):
+            # Copy only the valid frames, not the full DirectML padding.
+            self._features = result[0].copy()
+        return result
+
+
+@contextmanager
+def relisten_audio(engine, samples, enabled):
+    """The ASR bank serializes each adapter. Never change the SDK class or another instance."""
+    encoder = getattr(engine, "encoder", None) if enabled else None
+    if (type(encoder).__module__ != "qwen_asr_gguf.inference.encoder"
+            or type(encoder).__name__ != "QwenAudioEncoder"
+            or not 0 < len(samples) <= 25 * 16000 or getattr(engine, "__dict__", {}).get("encoder") is not encoder):
+        yield
+        return
+    engine.encoder = _UtteranceEncoder(encoder, samples)
+    try:
+        yield
+    finally:
+        engine.encoder = encoder
+
+
+def _read_samples(stream, size):
+    import numpy as np
+
+    if type(size) is not int or size < 0 or size % 2:
+        raise ValueError("需要完整的 16 位音频样本")
+    raw = stream.read(size)
+    if len(raw) != size:
+        raise ValueError("音频传输不完整")
+    return np.multiply(np.frombuffer(raw, dtype="<i2"), 1 / 32768, dtype=np.float32)
+
+
+def _utterance(model, options, header, stream, send):
+    samples = _read_samples(stream, header["pcm_bytes"])
+    review = header.get("relisten", False)
+    with relisten_audio(model, samples, review):
+        text = recognize(model, samples, options)
+        send({"text": text})
+        if review and text:
+            # The host keeps the private dictionary. An empty hint finishes
+            # this utterance without a second decode or a retained audio cache.
+            hint = json.loads(stream.readline())["hint"]
+            send({"text": recognize(model, samples, options, hint=hint) if hint else ""})
+
+
 def main():
     # Keep library progress messages and native stdout out of the protocol.
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         model = None
-        try:
-            import numpy as np
 
+        def send(response):
+            output.write(json.dumps(response).encode("ascii") + b"\n")
+            output.flush()
+
+        try:
             for line in sys.stdin.buffer:
                 message = json.loads(line)
                 if model is None:
                     options = message["options"]
                     model = load(message["config"])
-                    response = {"ready": True}
+                    send({"ready": True})
                 else:
-                    raw = base64.b64decode(message["pcm"], validate=True)
-                    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
-                    response = {"text": recognize(model, samples, options, hint=message.get("hint", ""))}
-                output.write(json.dumps(response).encode("ascii") + b"\n")
-                output.flush()
+                    _utterance(model, options, message, sys.stdin.buffer, send)
         except Exception as error:
-            output.write(json.dumps({"error": str(error) or type(error).__name__}).encode("ascii") + b"\n")
-            output.flush()
+            send({"error": str(error) or type(error).__name__})
             return 1
         finally:
             if model is not None:

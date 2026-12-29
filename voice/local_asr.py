@@ -6,7 +6,6 @@ from pathlib import Path
 import time
 
 import httpx
-import numpy as np
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
@@ -71,6 +70,8 @@ ASR_PROMPT = (
 
 
 def pcm_to_wav(pcm):
+    import numpy as np
+
     return wav_bytes(pcm16(np.frombuffer(pcm, dtype="<f4")))
 
 
@@ -185,6 +186,8 @@ async def transcribe_caps(pcm, context="", language="auto", *, port=CAPS_PORT):
 
 class LocalRecognizer:
     """Keep a selected server warm and fence its results by engine and revision."""
+
+    supports_idle_release = True
 
     def __init__(self, engine="omni_30b"):
         self.engine = engine
@@ -338,10 +341,11 @@ class LocalRecognizer:
                 await client.aclose()
 
     async def transcribe_chunk(self, pcm: bytes, context: str):
-        audio = floats(pcm).astype("<f4", copy=False).tobytes()
         if self.engine == "capswriter":
-            return await self.transcribe_caps_chunk(audio)
-        return await self.transcribe_omni_chunk(audio, prev_text=context)
+            return await self.transcribe_caps_chunk(floats(pcm).astype("<f4", copy=False).tobytes())
+        token = self.asr_engine_token()
+        self._require_engine(token, "omni_30b")
+        return await self._omni_chunks(pcm, context, token, sample_width=2)
 
     async def transcribe(self, wav: bytes):
         return format_segments(await self.transcribe_chunk(read_wav(wav), ""), include_cues=False)
@@ -365,8 +369,8 @@ class LocalRecognizer:
             except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
                 raise EarUnavailable("Qwen3-Omni-30B 返回的转录无效，请重试。") from exc
 
-    async def _decode_omni_chunk(self, pcm, prev_text, token, *, depth=0):
-        wav = pcm_to_wav(pcm)
+    async def _decode_omni_chunk(self, pcm, prev_text, token, *, sample_width=4, depth=0):
+        wav = wav_bytes(pcm) if sample_width == 2 else pcm_to_wav(pcm)
         try:
             segments = await self._omni_request(wav, prev_text, token)
             # A retry without the reference leaves genuine spoken repetition alone.
@@ -382,23 +386,23 @@ class LocalRecognizer:
             return segments
         except OmniOutputTooLong:
             minimum = 4 * RATE
-            if depth >= 3 or len(pcm) // 4 < 2 * minimum:
+            if depth >= 3 or len(pcm) // sample_width < 2 * minimum:
                 raise
-            cut = quiet_midpoint_samples(pcm, sample_width=4, min_samples=minimum) * 4
-            left = await self._decode_omni_chunk(pcm[:cut], prev_text, token, depth=depth + 1)
+            cut = quiet_midpoint_samples(pcm, sample_width=sample_width, min_samples=minimum) * sample_width
+            left = await self._decode_omni_chunk(pcm[:cut], prev_text, token, sample_width=sample_width, depth=depth + 1)
             try:
                 hint = build_context_hint([("", prev_text), *left])
-                right = await self._decode_omni_chunk(pcm[cut:], hint, token, depth=depth + 1)
+                right = await self._decode_omni_chunk(pcm[cut:], hint, token, sample_width=sample_width, depth=depth + 1)
             except EarUnavailable as exc:
                 raise EarUnavailable(str(exc), partial_segments=left + exc.partial_segments) from exc
             return left + right
 
-    async def _omni_chunks(self, pcm, prev_text, token):
+    async def _omni_chunks(self, pcm, prev_text, token, *, sample_width=4):
         segments = []
-        for chunk in split_pcm_chunks(pcm):
+        for chunk in split_pcm_chunks(pcm, sample_width=sample_width):
             hint = build_context_hint([("", prev_text), *segments])
             try:
-                segments.extend(await self._decode_omni_chunk(chunk, hint, token))
+                segments.extend(await self._decode_omni_chunk(chunk, hint, token, sample_width=sample_width))
             except EarUnavailable as exc:
                 if not segments:
                     raise

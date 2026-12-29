@@ -2,12 +2,14 @@ import asyncio
 import os
 import threading
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
+
+import numpy as np
 
 from turn_fixtures import DEFAULT_PROFILES, MAX_PCM, SessionController, TurnJournal
 from voice.audio_frontend import (
     BYTES_PER_MS, CPUAudioFrontend, DEFAULT_PARAFORMER_DIR, DEFAULT_SILERO_VAD, TAIL_FLUSH_PCM,
-    ParaformerSherpaStreamingASR, SemanticEOU, SileroSherpaVAD,
+    EnergyVAD, ParaformerSherpaStreamingASR, SemanticEOU, SileroSherpaVAD, _ParaformerStream,
 )
 from voice.controller import OutdoorWindow
 from voice.models import CaptureSource, EventKind, PlaybackSink, SpeechPiece, StreamEvent, TurnEnvelope, VoiceState
@@ -146,6 +148,51 @@ class _HoldingTTS:
         self.release.set()
 
 
+class FrontendFrameTests(unittest.TestCase):
+    def test_energy_is_unchanged_at_exact_threshold_and_full_scale(self):
+        rng = np.random.default_rng(2)
+        self.assertFalse(EnergyVAD(0).accept_pcm_s16(b""))
+        for size in (1, 320, 512, 1600, 3200):
+            raw = rng.integers(-32768, 32768, size, dtype=np.int16)
+            raw[0] = -32768
+            samples = raw.astype(np.float32) / 32768.0
+            expected = float(np.sqrt(np.mean(samples * samples)))
+            pcm = raw.tobytes()
+            self.assertEqual(EnergyVAD(expected).measure(pcm), (True, expected))
+            self.assertFalse(EnergyVAD(expected + 1e-12).accept_pcm_s16(pcm))
+
+    def test_silero_uses_complete_windows_across_packet_boundaries(self):
+        vad = SileroSherpaVAD.__new__(SileroSherpaVAD)
+        vad._buf = bytearray()
+        vad._vad = Mock()
+        vad._vad.empty.return_value = True
+        vad._vad.is_speech_detected.return_value = False
+        raw = np.arange(-512, 512, dtype="<i2")
+        pcm = raw.tobytes()
+        for part in (pcm[:311], pcm[311:699], pcm[699:]):
+            self.assertFalse(vad.accept_pcm_s16(part))
+        windows = [call.args[0] for call in vad._vad.accept_waveform.call_args_list]
+        self.assertEqual([len(x) for x in windows], [512, 512])
+        np.testing.assert_array_equal(np.concatenate(windows), raw.astype(np.float32) / 32768.0)
+        self.assertFalse(vad._buf)
+
+    def test_paraformer_materializes_text_only_after_decoding_and_resets_per_stream(self):
+        recognizer = Mock()
+        recognizer.is_ready.side_effect = [False, True, True, False, False, False]
+        recognizer.get_result.return_value = "  hello  "
+        stream = _ParaformerStream(recognizer)
+        frame = _pcm_ms(32)
+        self.assertEqual(stream.accept_pcm_s16(frame), "")
+        recognizer.get_result.assert_not_called()
+        self.assertEqual(stream.accept_pcm_s16(frame), "hello")
+        self.assertEqual(recognizer.decode_stream.call_count, 2)
+        self.assertEqual(stream.accept_pcm_s16(frame), "hello")
+        self.assertEqual(stream.accept_pcm_s16(b""), "hello")
+        stream.reset()
+        self.assertEqual(stream.accept_pcm_s16(frame), "")
+        recognizer.get_result.assert_called_once()
+
+
 class SemanticEOUTests(unittest.TestCase):
     def test_complete_clause_commits_fast(self) -> None:
         eou = SemanticEOU()
@@ -163,7 +210,312 @@ class SemanticEOUTests(unittest.TestCase):
         self.assertTrue(late.should_commit)
 
 
+class TailPreviewTests(unittest.IsolatedAsyncioTestCase):
+    def start(self, decode, *, text="今天天气怎么样吗", enabled=True):
+        self.clock, self.driver, self.output = _FakeClock(), _DummyDriver(), _DummyOutput()
+        self.token = 23
+        self.ctrl = SessionController(chunk_asr=decode, preview_asr=lambda: enabled,
+                                      asr_engine_token=lambda: self.token, drivers={"casual": self.driver},
+                                      tts=_HoldingTTS(), output=self.output)
+        self.fe = CPUAudioFrontend(self.ctrl, vad=_EnergyVAD(), streaming_asr=_ScriptedASR(text),
+                                   clock=self.clock)
+        self.addAsyncCleanup(self.ctrl.close)
+
+    async def pause(self, ms):
+        self.clock.advance(ms)
+        await self.fe.poll_timers()
+        await asyncio.sleep(0)
+
+    async def test_decode_during_packet_gap_never_commits_before_the_original_grace(self):
+        decode = AsyncMock(return_value=[("", "公园在哪里？")])
+        self.start(decode)
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(219)
+        decode.assert_not_called()
+        await self.pause(1)
+        decode.assert_awaited_once()
+        await self.pause(120)
+        decode.assert_awaited_once_with(_pcm_ms(320), "", self.token)
+        self.assertEqual(self.ctrl.state, VoiceState.LISTENING)
+        self.assertFalse(self.ctrl.capture_has_chunks(self.ctrl.active_turn))
+        await self.pause(220)
+        active = self.ctrl._active
+        await active.asr_worker
+        self.assertEqual(active.pending_transcript, "公园在哪里？")
+        self.assertEqual(self.ctrl.state, VoiceState.FINALIZING_ASR)
+        self.assertEqual((self.driver.prompts, self.output.events), ([], []))
+        self.assertAlmostEqual(active.silence_ms, 560)
+        self.assertEqual(active.eou_reason, "complete_clause")
+        self.assertTrue(active.preview_used)
+        await self.fe.commit_on_mute()
+        self.assertIn("user:公园在哪里？", self.output.events)
+        decode.assert_awaited_once()
+
+    async def test_new_audio_invalidates_exact_snapshot_even_when_vad_calls_it_silence(self):
+        decode = AsyncMock(side_effect=[[("", "旧句")], [("", "新句含尾音")]])
+        self.start(decode)
+        first, last = _pcm_ms(320), _pcm_ms(20, 0)
+        await self.fe.feed_pcm(first)
+        await self.pause(250)
+        await self.fe.feed_pcm(last)
+        await self.fe.commit_on_mute()
+        await self.ctrl._active.asr_worker
+        self.assertEqual([c.args[0] for c in decode.await_args_list], [first, first + last])
+        self.assertIn("user:新句含尾音", self.output.events)
+        self.assertNotIn("user:旧句", self.output.events)
+
+    async def test_reopen_during_inflight_decode_drains_local_worker_without_losing_words(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        frames = []
+
+        async def decode(pcm, hint, token):
+            frames.append(pcm)
+            if len(frames) == 1:
+                entered.set()
+                await release.wait()
+                return [("", "不完整")]
+            return [("", "包含后半句话")]
+
+        self.start(decode)
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(240)
+        await asyncio.wait_for(entered.wait(), 1)
+        preview = self.ctrl._preview_task
+        await self.pause(330)
+        self.assertEqual(self.ctrl.state, VoiceState.FINALIZING_ASR)
+        await self.fe.feed_pcm(_pcm_ms(140, 2000))
+        self.assertEqual(self.ctrl.state, VoiceState.LISTENING)
+        release.set()
+        await preview
+        self.assertNotIn("user:不完整", self.output.events)
+        await self.fe.commit_on_mute()
+        await self.ctrl._active.asr_worker
+        self.assertEqual(frames, [_pcm_ms(320), _pcm_ms(320) + _pcm_ms(140, 2000)])
+        self.assertIn("user:包含后半句话", self.output.events)
+
+    async def test_preview_failure_retries_only_at_finalization(self):
+        decode = AsyncMock(side_effect=[OSError("test"), [("", "最终识别")]])
+        self.start(decode)
+        await self.fe.feed_pcm(_pcm_ms(350))
+        await self.pause(230)
+        await self.pause(120)
+        decode.assert_awaited_once()
+        self.assertEqual(self.output.events, [])
+        await self.fe.commit_on_mute()
+        await self.ctrl._active.asr_worker
+        self.assertEqual(decode.await_count, 2)
+        self.assertIn("user:最终识别", self.output.events)
+
+    async def test_failed_preview_cannot_retry_after_reopen_before_consumer_resumes(self):
+        failure = asyncio.Event()
+        calls = []
+
+        async def decode(pcm, *_):
+            calls.append(pcm)
+            if len(calls) == 1:
+                await failure.wait()
+                raise OSError("failed preview")
+            return [("", "完整句子")]
+
+        self.start(decode)
+        first, extra = _pcm_ms(320), _pcm_ms(140, 2000)
+        await self.fe.feed_pcm(first)
+        await self.pause(250)
+        await self.pause(310)
+        old = self.ctrl._active
+        failure.set()
+        # Resume the producer before the shielded consumer gets its next tick.
+        await asyncio.sleep(0)
+        self.assertTrue(old.preview.task.done())
+        self.assertFalse(old.asr_worker.done())
+        turn = old.envelope
+        reopened = await self.ctrl.speech_onset(turn, turn.capture_source, extra)
+        await asyncio.wait([old.asr_worker], timeout=1)
+        self.assertTrue(old.asr_worker.done())
+        self.assertEqual(calls, [first])
+        self.assertTrue(await self.ctrl.end_utterance(reopened, semantic_eou=True))
+        await self.ctrl._active.asr_worker
+        self.assertEqual(calls, [first, first + extra])
+        self.assertIn("user:完整句子", self.output.events)
+
+    async def test_stale_stalled_preview_cannot_hold_the_recognizer_indefinitely(self):
+        lock = asyncio.Lock()
+
+        async def decode(pcm, *_):
+            async with lock:
+                if pcm == _pcm_ms(320):
+                    await asyncio.Event().wait()
+                return [("", "继续说完了")]
+
+        self.start(decode)
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(240)
+        self.assertTrue(lock.locked())
+        task = self.ctrl._preview_task
+        with patch("voice.controller.ASR_DRAIN_LIMIT_S", 0.01):
+            await self.fe.feed_pcm(_pcm_ms(120))
+        await self.fe.commit_on_mute()
+        await asyncio.wait_for(self.ctrl._active.asr_worker, 1)
+        self.assertTrue(task.cancelled())
+        self.assertIn("user:继续说完了", self.output.events)
+
+    async def test_discarding_on_mute_also_drains_a_stalled_preview(self):
+        blocked = asyncio.Event()
+        self.start(lambda *_: blocked.wait(), text="you are a helpful assistant")
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(250)
+        task = self.ctrl._preview_task
+        self.assertFalse(task.done())
+        with patch("voice.controller.ASR_DRAIN_LIMIT_S", 0.01):
+            await self.fe.commit_on_mute()
+        self.assertEqual(self.ctrl.state, VoiceState.IDLE)
+        await asyncio.wait([task], timeout=0.4)
+        self.assertTrue(task.cancelled())
+        self.assertFalse(self.driver.prompts)
+
+    async def test_ordinary_final_read_also_drains_on_reopen_without_a_preview(self):
+        read = asyncio.Event()
+        self.start(lambda *_: read.wait())
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(600)
+        worker = self.ctrl._active.asr_worker
+        self.assertIsNone(self.ctrl._active.preview)
+        await self.fe.feed_pcm(_pcm_ms(125))
+        self.assertEqual(self.ctrl.state, VoiceState.LISTENING)
+        read.set()
+        await worker
+        self.assertEqual(self.output.events, [])
+
+    async def test_previous_engine_result_never_publishes_after_switch(self):
+        decode = AsyncMock(return_value=[("", "旧引擎")])
+        self.start(decode)
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(245)
+        self.token += 1
+        await self.fe.commit_on_mute()
+        await self.ctrl._active.asr_worker
+        self.assertNotIn("user:旧引擎", self.output.events)
+        self.assertTrue(any("切换" in event for event in self.output.events))
+        self.assertFalse(self.driver.prompts)
+
+    async def test_switch_during_continuation_grace_also_rejects_staged_preview(self):
+        self.start(AsyncMock(return_value=[("", "旧引擎")]))
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(250)
+        await self.pause(310)
+        await self.ctrl._active.asr_worker
+        self.assertEqual(self.ctrl._active.pending_transcript, "旧引擎")
+        self.token += 1
+        await self.fe.commit_on_mute()
+        self.assertNotIn("user:旧引擎", self.output.events)
+        self.assertTrue(any("切换" in event for event in self.output.events))
+        self.assertEqual(self.ctrl.state, VoiceState.IDLE)
+
+    async def test_stop_also_cancels_a_superseded_preview_during_drain(self):
+        self.start(lambda *_: asyncio.Event().wait())
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(250)
+        task = self.ctrl._preview_task
+        await self.fe.feed_pcm(_pcm_ms(120))
+        self.assertIsNone(self.ctrl._active.preview)
+        self.assertFalse(task.done())
+        self.assertTrue(await self.ctrl.stop())
+        await asyncio.sleep(0)
+        self.assertTrue(task.cancelled())
+        self.assertFalse(self.driver.prompts)
+
+    async def test_stop_cancels_preview_without_waiting_for_a_model_reply(self):
+        block = asyncio.Event()
+        self.start(lambda *_: block.wait())
+        await self.fe.feed_pcm(_pcm_ms(320))
+        await self.pause(250)
+        task = self.ctrl._preview_task
+        await asyncio.wait_for(self.ctrl.close(), 1)
+        self.assertTrue(task.cancelled())
+        self.assertFalse(self.driver.prompts)
+
+    async def test_no_early_inference_for_undeclared_backend_or_continuous_packets(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                decode = AsyncMock(return_value=[("", "完整")])
+                self.start(decode, enabled=enabled)
+                await self.fe.feed_pcm(_pcm_ms(320))
+                if enabled:
+                    for _ in range(22):
+                        self.clock.advance(20)
+                        await self.fe.feed_pcm(_pcm_ms(20, 0))
+                else:
+                    await self.pause(440)
+                await asyncio.sleep(0)
+                decode.assert_not_called()
+
+    async def test_incomplete_clause_remains_open_during_thinking_pause(self):
+        decode = AsyncMock(return_value=[("", "我觉得这个事情然后")])
+        self.start(decode, text="这个事情然后")
+        await self.fe.feed_pcm(_pcm_ms(950))
+        await self.pause(1100)
+        decode.assert_not_called()
+        await self.pause(300)
+        decode.assert_awaited_once()
+        self.assertEqual(self.ctrl.state, VoiceState.LISTENING)
+        self.assertEqual(self.output.events, [])
+
+
 class CPUAudioFrontendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_energy_packet_yields_to_reset_without_dispatching_a_worker(self):
+        ctrl, fe, _, _, _ = await self._candidate_fixture("", initial=False)
+        fe._vad = EnergyVAD()
+        with patch("voice.audio_frontend.asyncio.to_thread", wraps=asyncio.to_thread) as dispatch:
+            pending = asyncio.create_task(fe.feed_pcm(_pcm_ms(96)))
+            await asyncio.sleep(0)
+            async with ctrl.reset_session_context("casual", stop_active=False):
+                await pending
+            dispatch.assert_not_called()
+            self.assertEqual(ctrl.state, VoiceState.IDLE)
+            self.assertEqual(fe._preroll_bytes, 0)
+            await fe.feed_pcm(_pcm_ms(512, 0))
+            dispatch.assert_called_once()
+
+    async def test_energy_subclasses_still_run_off_loop(self):
+        class Plugin(EnergyVAD):
+            def accept_pcm_s16(self, pcm):
+                self.worker_id = threading.get_ident()
+                return False
+
+        ctrl, fe, _, _, _ = await self._candidate_fixture("", initial=False)
+        fe._vad = Plugin()
+        await fe.feed_pcm(_pcm_ms(100))
+        self.assertNotEqual(fe._vad.worker_id, threading.get_ident())
+        self.assertEqual(ctrl.state, VoiceState.IDLE)
+
+    async def test_timer_sleeps_through_silence_and_wakes_on_last_voice_packet(self):
+        ctrl, fe, stream, clock, _ = await self._candidate_fixture("结束。", initial=False)
+        fe._vad = EnergyVAD()
+        fe._tick_interval_s = 0
+        fe.poll_timers = AsyncMock(wraps=fe.poll_timers)
+        fe.start()
+        for _ in range(4):
+            await fe.feed_pcm(_pcm_ms(32, 0))
+        fe.poll_timers.assert_not_awaited()
+        await fe.feed_pcm(_pcm_ms(96))
+        clock.advance(800)
+        await asyncio.wait_for(ctrl._tts.started.wait(), 2)
+        ctrl._asr.assert_awaited_once_with(_pcm_ms(128, 0) + _pcm_ms(96))
+        self.assertEqual(stream.frames.count(TAIL_FLUSH_PCM), 1)
+
+    async def test_enabling_outdoor_while_idle_wakes_window_countdown_without_packets(self):
+        outdoor = OutdoorWindow()
+        _, fe, _, clock, _ = await self._candidate_fixture("", outdoor=outdoor, initial=False)
+        fe._tick_interval_s = 0
+        fe.start()
+        await asyncio.sleep(0)
+        outdoor.enabled = True
+        fe.refresh_outdoor()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        clock.advance(26000)
+        self.assertEqual(fe.outdoor_status()["phase"], "standby")
+
     async def test_eou_starts_asr_early_and_passes_remaining_grace_by_source_and_utterance(self):
         cases = (
             (CaptureSource.DISCORD_VOICE, "这是完整短句。", 320, 560, 140),
@@ -881,6 +1233,27 @@ class CPUAudioFrontendTests(unittest.IsolatedAsyncioTestCase):
         await fe.commit_on_mute()
         await ctrl._active.asr
         ctrl._asr.assert_awaited_once_with(_pcm_ms(100) + _pcm_ms(100, 1100))
+
+    async def test_recorded_short_answer_bypasses_live_outdoor_gate(self):
+        for duration, aux in ((100, None), (200, None), (290, None), (100, _ScriptedASR())):
+            with self.subTest(duration=duration, auxiliary=bool(aux)):
+                outdoor = OutdoorWindow(enabled=True)
+                clock, output = _FakeClock(), _DummyOutput()
+                asr = AsyncMock(return_value="好")
+                ctrl = SessionController(asr=asr, drivers={"casual": _DummyDriver()},
+                                         tts=_HoldingTTS(), output=output)
+                self.addAsyncCleanup(ctrl.close)
+                fe = CPUAudioFrontend(ctrl, vad=_EnergyVAD(), streaming_asr=aux,
+                                      source=CaptureSource.CHANNEL_VOICE, outdoor=outdoor, clock=clock)
+                self.addAsyncCleanup(fe.close)
+                await fe.poll_timers()
+                clock.advance(outdoor.window_s * 1000)
+                self.assertEqual(fe.outdoor_status()["phase"], "standby")
+                await fe.feed_recording([_pcm_ms(duration)])
+                self.assertEqual(ctrl.state, VoiceState.FINALIZING_ASR)
+                await ctrl._active.asr
+                asr.assert_awaited_once_with(_pcm_ms(duration))
+                self.assertIn("user:好", output.events)
 
     async def test_outdoor_mute_accepts_recognized_single_word_in_standby(self):
         outdoor = OutdoorWindow(enabled=True)

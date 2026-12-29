@@ -19,6 +19,7 @@ from .asr_chunks import (
 )
 from .asr_skill import ASRProtocol, ASRSessionTracker, ASRSkill, PendingASRAnnouncement
 from .barge_evidence import is_filler_only, is_hallucination
+from .model_idle import ASRRequest
 from .models import (
     LIVE_SOURCES,
     TEXT_SOURCES,
@@ -42,6 +43,7 @@ from .voice_protocol import (
 LOGGER = logging.getLogger(__name__)
 MAX_THINKING_CHARS = 4000
 THINKING_CONTEXT_TTL_S = 30.0
+ASR_DRAIN_LIMIT_S = 2.0
 REPLY_NOTICE_S = 8.0
 HOLD_WATCHDOG_S = 1.5
 _CHANNEL_SOURCES = (CaptureSource.CHANNEL_VOICE, CaptureSource.CHANNEL_TEXT)
@@ -259,16 +261,32 @@ class _ThinkingContext:
 
 
 @dataclass(slots=True)
+class _TailPreview:
+    """An append-only capture can reuse a decode only at the exact same bounds."""
+    start: int
+    end: int
+    started: float = field(default_factory=time.monotonic)
+    request: ASRRequest = field(default_factory=ASRRequest)
+    task: asyncio.Task[None] | None = None
+    segments: list[tuple[str, str]] | None = None
+    finished: float = 0.0
+
+
+@dataclass(slots=True)
 class _TurnState:
     envelope: TurnEnvelope
     cursor: PlaybackCursor
     driver: LLMDriver
     received: float = field(default_factory=time.time)
     interruption: _Interruption | None = None
+    # Only undecoded or provisional PCM is needed when speech resumes.
     audio: bytearray = field(default_factory=bytearray)
     committed_samples: int = 0
     prefix_segments: list[tuple[str, str]] = field(default_factory=list)
     asr_worker: asyncio.Task[None] | None = None
+    asr_request: ASRRequest = field(default_factory=ASRRequest)
+    preview: _TailPreview | None = None
+    preview_used: bool = False
     sealed_by_cap: bool = False
     engine_token: object | None = None
     asr_protocol: ASRProtocol | None = None
@@ -287,6 +305,10 @@ class _TurnState:
     pending_transcript: str | None = None
     asr_start: float | None = None
     asr_final_ms: int | None = None
+    silence_ms: float | None = None
+    eou_reason: str = ""
+    asr_ready: float | None = None
+    accepted_at: float | None = None
     interaction: Any = None
     releasing: str = ""
     streaming_partial: str = ""
@@ -421,6 +443,7 @@ class SessionController:
                  text_sink_for_profile: Callable[[ProfileConfig], PlaybackSink] | None = None,
                  chunk_asr: Callable[[bytes, str, object], Awaitable[list[tuple[str, str]]]] | None = None,
                  asr_engine_token: Callable[[], object] | None = None,
+                 preview_asr: Callable[[], bool] | None = None,
                  asr_protocol: Callable[[], ASRProtocol | None] | None = None,
                  asr_skill: Callable[[], ASRSkill | None] | None = None,
                  command_targets: Callable[[str], Sequence[tuple[str, dict]]] | None = None,
@@ -431,6 +454,8 @@ class SessionController:
         self._channel_label = channel_label
         self._asr = asr
         self._chunk_asr = chunk_asr
+        self._preview_asr = preview_asr
+        self._preview_task: asyncio.Task[None] | None = None
         self._get_engine_token = asr_engine_token
         self._asr_protocol = asr_protocol
         self._asr_skill = asr_skill
@@ -484,6 +509,7 @@ class SessionController:
         self._lock = asyncio.Lock()
         self._llm_events = asyncio.Lock()
         self._state = VoiceState.IDLE
+        self._state_changed = asyncio.Event()
         self._generation = 0
         self.interaction_seq = 0
         self._active: _TurnState | None = None
@@ -500,6 +526,19 @@ class SessionController:
     @property
     def state(self) -> VoiceState:
         return self._state
+
+    def _set_state(self, state: VoiceState) -> None:
+        self._state = state
+        self._state_changed.set()
+
+    async def wait_for_state_change(self, state: VoiceState) -> bool:
+        """Wait for a different state or shutdown. All changes run on this loop."""
+        # A replacement can retire and reopen a turn before any waiter runs.
+        # Recheck the state rather than treating that transient idle as completion.
+        while not self._closed and self._state == state:
+            self._state_changed.clear()
+            await self._state_changed.wait()
+        return not self._closed
 
     @property
     def active_turn(self) -> TurnEnvelope | None:
@@ -757,10 +796,11 @@ class SessionController:
         if self._extensions:
             self._extensions.done(envelope, state=delivery)
         if self._active is active:
+            self._cancel_asr_read(self._preview_task)
             if self._state in _CAPTURE_STATES or self._state == VoiceState.RECLAIMING:
                 self._queue_capture_attachments(active)
             self._active = None
-            self._state = VoiceState.IDLE
+            self._set_state(VoiceState.IDLE)
         self._clear_hold(active)
         if active.suspended is not None:
             active.suspended.set()
@@ -773,7 +813,7 @@ class SessionController:
             self._cancel_speech(active)
         active.pending_transcript = None
         for task in (active.asr, active.asr_worker, active.commit_task):
-            if task is not None and task is not asyncio.current_task():
+            if task is not None and task is not asyncio.current_task() and not task.cancelling():
                 task.cancel()
         if active.llm is not None and not active.llm.done() and active.llm is not asyncio.current_task():
             self._task(self._interrupt_llm(active, delivery))
@@ -899,7 +939,7 @@ class SessionController:
         active.asr_protocol = self.active_asr_protocol()
         active.asr_skill = self.active_asr_skill()
         self._active = active
-        self._state = VoiceState.LISTENING
+        self._set_state(VoiceState.LISTENING)
         self._append_capture(active, preroll)
         return active.envelope
 
@@ -1035,19 +1075,21 @@ class SessionController:
             message = self._deferred_texts.popleft()
             self._start_text(message, fresh=message.independent)
 
-    def _append_bounded(self, buffer: bytearray, pcm: bytes) -> None:
-        count = len(pcm) if self._max_pcm is None else min(len(pcm), self._max_pcm - len(buffer))
-        buffer.extend(pcm[:count - count % 2])
-
     def _append_capture(self, active: _TurnState, pcm: bytes) -> AppendStatus:
-        self._append_bounded(active.audio, pcm)
-        if len(active.audio) == self._max_pcm:
+        received = 2 * active.committed_samples + len(active.audio)
+        count = len(pcm) if self._max_pcm is None else min(len(pcm), self._max_pcm - received)
+        count -= count % 2
+        active.audio.extend(pcm[:count])
+        if count and active.preview:
+            self._drain_asr(active.preview.task, active.preview.request)
+            active.preview = None
+        if received + count == self._max_pcm:
             active.sealed_by_cap = True
             self.record_diag(active.envelope, "submit_asr", eou_reason="capture_limit")
             self._finalize_asr(active)
             return "sealed"
         chunk_samples = active.asr_protocol.chunk_samples() if active.asr_protocol is not None else CHUNK_SAMPLES
-        if self._chunk_asr is not None and len(active.audio) // 2 - active.committed_samples > chunk_samples:
+        if self._chunk_asr is not None and len(active.audio) // 2 > chunk_samples:
             self._start_asr_worker(active)
         return "accepted"
 
@@ -1085,9 +1127,16 @@ class SessionController:
                 if active.pending_transcript is not None and asyncio.get_running_loop().time() >= active.commit_after:
                     return None
                 active.pending_transcript = None
+                if active.preview:
+                    self._drain_asr(active.preview.task, active.preview.request)
                 for task in (active.asr, active.asr_worker, active.commit_task):
                     if task is not None:
-                        task.cancel()
+                        if (task is active.asr_worker and not task.done()
+                                and (active.asr_request.waking or self._preview_asr and self._preview_asr())
+                                and (self._preview_task is None or self._preview_task.done())):
+                            self._drain_asr(task, active.asr_request)
+                            continue
+                        self._cancel_asr_read(task)
                 reopened = self._allocate(source, turn.profile_id, prior=active)
                 reopened.interruption = active.interruption
                 reopened.audio = active.audio
@@ -1103,7 +1152,7 @@ class SessionController:
                 reopened.asr_skill = active.asr_skill
                 reopened.dropped_frames = active.dropped_frames
                 self._active = reopened
-                self._state = VoiceState.LISTENING
+                self._set_state(VoiceState.LISTENING)
                 self._append_capture(reopened, preroll)
                 return reopened.envelope
             if self._state in _HOLDABLE:
@@ -1183,21 +1232,20 @@ class SessionController:
             active.mute_commit |= mute_commit
             active.commit_after = 0.0
             if active.pending_transcript is not None:
-                transcript, active.pending_transcript = active.pending_transcript, None
-                if active.commit_task is not None:
-                    active.commit_task.cancel()
-                    active.commit_task = None
-                self._accept_transcript(active, transcript)
+                self._accept_pending(active)
             return True
 
     async def end_utterance(self, turn: TurnEnvelope, *, semantic_eou: bool, commit_delay_ms: float = 0.0,
-                            streaming_partial: str = "", mute_commit: bool = False, capture_limit: bool = False) -> bool:
+                            streaming_partial: str = "", mute_commit: bool = False, capture_limit: bool = False,
+                            silence_ms: float | None = None, eou_reason: str = "") -> bool:
         async with self._lock:
             active = self._owns(turn)
             if not semantic_eou or active is None or self._state != VoiceState.LISTENING or not active.audio:
                 return False
             active.streaming_partial = streaming_partial
             active.mute_commit = mute_commit
+            active.silence_ms = silence_ms
+            active.eou_reason = eou_reason
             if capture_limit and turn.capture_source == CaptureSource.DESKTOP_PTT:
                 active.sealed_by_cap = True
             self._finalize_asr(active, commit_delay_ms)
@@ -1216,13 +1264,17 @@ class SessionController:
             return True
 
     def _discard_capture(self, active: _TurnState, reason: str, **details) -> None:
+        if active.preview:
+            self._drain_asr(active.preview.task, active.preview.request)
+            active.preview = None
         self.record_diag(active.envelope, "discard_capture", eou_reason=reason, **details)
         prior, active.prior_reply = active.prior_reply, None
         if prior is not None:
             if not prior.finished_text:
                 del active.pending_attachments[:len(prior.pending_attachments)]
             self._queue_capture_attachments(active)
-            self._active, self._state = prior, VoiceState.THINKING
+            self._active = prior
+            self._set_state(VoiceState.THINKING)
             prior.suspended.set()
             prior.suspended = None
             self.record_diag(prior.envelope, "resume_reply", eou_reason=reason)
@@ -1246,12 +1298,64 @@ class SessionController:
             expires = asyncio.get_running_loop().time() + THINKING_CONTEXT_TTL_S
             self._pending_thinking[active.envelope.profile_id] = (expires, active.thinking)
         self._queue_capture_attachments(active)
-        self._active, self._state = None, VoiceState.IDLE
+        self._active = None
+        self._set_state(VoiceState.IDLE)
         self._start_deferred_text()
+
+    @staticmethod
+    def _cancel_asr_read(task: asyncio.Task | None) -> None:
+        # Stop can beat the drain deadline. Never cancel a second time while
+        # the adapter is waiting for native inference or closing a child.
+        if task and not task.done() and not task.cancelling():
+            task.cancel()
+
+    def _drain_asr(self, task: asyncio.Task | None, request: ASRRequest) -> None:
+        request.obsolete = True
+        if task and not task.done():
+            self._preview_task = task
+            # The next utterance needs the same weights. The bank checks
+            # obsolescence before inference, so only bound an actual read.
+            if request.waking:
+                return
+            deadline = asyncio.get_running_loop().call_later(ASR_DRAIN_LIMIT_S, self._cancel_asr_read, task)
+            task.add_done_callback(lambda _: deadline.cancel())
+
+    def can_preview_tail(self, turn: TurnEnvelope) -> bool:
+        active = self._owns(turn)
+        return bool(active and self._state == VoiceState.LISTENING and turn.capture_source in LIVE_SOURCES
+                    and active.audio and not active.asr_worker and not active.preview
+                    and (self._preview_task is None or self._preview_task.done())
+                    and self._chunk_asr is not None and self._preview_asr and self._preview_asr())
+
+    async def preview_tail(self, turn: TurnEnvelope) -> None:
+        """Overlap local inference with silence. Leave capture and all side effects alone."""
+        async with self._lock:
+            if not self.can_preview_tail(turn):
+                return
+            active = self._active
+            # The buffer begins after the released prefix. Only the snapshot
+            # bounds (and the duration cap) use absolute sample positions.
+            start = active.committed_samples
+            end = start + len(active.audio) // 2
+            preview = active.preview = _TailPreview(start, end)
+            pcm = bytes(active.audio)
+            hint = build_context_hint(active.prefix_segments, protocol=active.asr_protocol)
+
+            async def decode():
+                try:
+                    self._check_asr_engine(active)
+                    preview.segments = await preview.request.decode(self._chunk_asr, pcm, hint, active.engine_token)
+                    preview.finished = time.monotonic()
+                except Exception:
+                    # No input has been committed. Retry through the regular
+                    # final path, including its engine check and error handling.
+                    pass
+
+            self._preview_task = preview.task = self._task(decode())
 
     def _finalize_asr(self, active: _TurnState, commit_delay_ms: float = 0.0) -> None:
         active.asr_start = time.monotonic()
-        self._state = VoiceState.FINALIZING_ASR
+        self._set_state(VoiceState.FINALIZING_ASR)
         if (active.envelope.capture_source in LIVE_SOURCES and not active.sealed_by_cap
                 and isfinite(commit_delay_ms) and commit_delay_ms > 0):
             active.commit_after = asyncio.get_running_loop().time() + commit_delay_ms / 1000
@@ -1277,7 +1381,7 @@ class SessionController:
                 async with self._lock:
                     if self._owns(turn) is not active:
                         return
-                    start = active.committed_samples
+                    committed = active.committed_samples
                     total = len(active.audio) // 2
                     finalizing = self._state == VoiceState.FINALIZING_ASR
                     chunk_samples = (
@@ -1285,21 +1389,35 @@ class SessionController:
                         if active.asr_protocol is not None
                         else CHUNK_SAMPLES
                     )
-                    if not finalizing and total - start <= chunk_samples:
+                    if not finalizing and total <= chunk_samples:
                         active.asr_worker = None
                         return
                     self._check_asr_engine(active)
-                    end = pick_chunk_end_samples(
-                        active.audio, sample_width=2, start_sample=start, max_samples=chunk_samples,
-                    )
+                    end = pick_chunk_end_samples(active.audio, sample_width=2, max_samples=chunk_samples)
                     # A provisional final tail may need to be decoded again with
                     # resumed speech. Full prefix chunks alone survive reopen.
                     tail = finalizing and end == total
-                    pcm = bytes(active.audio[start * 2:end * 2])
-                    hint = build_context_hint(active.prefix_segments, protocol=active.asr_protocol)
-                segments = await self._chunk_asr(pcm, hint, active.engine_token) if pcm else []
+                    preview = active.preview if tail else None
+                    if preview and (preview.start != committed or preview.end != committed + end):
+                        preview = None
+                    pending = preview.task if preview and preview.task and not preview.task.done() else None
+                    if not pending and (not preview or preview.segments is None):
+                        pcm = bytes(memoryview(active.audio)[:end * 2])
+                        hint = build_context_hint(active.prefix_segments, protocol=active.asr_protocol)
+                if pending:
+                    # The buffer may belong to a reopened turn by the time the
+                    # preview finishes. Recheck ownership before any fallback.
+                    await asyncio.shield(pending)
+                    continue
+                if preview and preview.segments is not None:
+                    segments = preview.segments
+                    active.preview_used = True
+                    active.asr_final_ms = round((preview.finished - preview.started) * 1000)
+                else:
+                    segments = (await active.asr_request.decode(self._chunk_asr, pcm, hint, active.engine_token)
+                                if pcm else [])
                 async with self._lock:
-                    if (self._owns(turn) is not active or active.committed_samples != start
+                    if (self._owns(turn) is not active or active.committed_samples != committed
                             or self._state not in (VoiceState.LISTENING, VoiceState.FINALIZING_ASR)):
                         return
                     self._check_asr_engine(active)
@@ -1312,8 +1430,11 @@ class SessionController:
                             active.context_input = active.speech_text
                         self._stage_transcript(active, transcript)
                         return
-                    active.committed_samples = end
+                    # Reopened turns share the buffer. Only the current owner
+                    # may release a prefix, and only after a successful decode.
                     active.prefix_segments.extend(segments)
+                    del active.audio[:end * 2]
+                    active.committed_samples += end
         except Exception as exc:
             async with self._lock:
                 if self._owns(turn) is not active:
@@ -1337,10 +1458,12 @@ class SessionController:
             await self._asr_error(turn, exc)
 
     def _stage_transcript(self, active: _TurnState, transcript: str) -> None:
-        if active.asr_start is not None:
-            active.asr_final_ms = round((time.monotonic() - active.asr_start) * 1000)
         if active.pending_transcript is not None:
             return
+        active.asr_ready = time.monotonic()
+        if active.asr_start is not None and active.asr_final_ms is None:
+            active.asr_final_ms = round((active.asr_ready - active.asr_start) * 1000)
+        active.preview = None
         if active.envelope.capture_source in LIVE_SOURCES:
             plain = active.speech_text if active.speech_text is not None else transcript
             if not plain.strip():
@@ -1364,9 +1487,20 @@ class SessionController:
         async with self._lock:
             if (self._active is active and self._state == VoiceState.FINALIZING_ASR
                     and active.pending_transcript is not None):
-                transcript, active.pending_transcript = active.pending_transcript, None
-                active.commit_task = None
-                self._accept_transcript(active, transcript)
+                self._accept_pending(active)
+
+    def _accept_pending(self, active: _TurnState) -> None:
+        transcript, active.pending_transcript = active.pending_transcript, None
+        task, active.commit_task = active.commit_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        # A switch can also happen after inference, during the continuation grace.
+        try:
+            self._check_asr_engine(active)
+        except RuntimeError as exc:
+            self._turn_error(active, f"转录失败，请重试。{exc}")
+            return
+        self._accept_transcript(active, transcript)
 
     def _accept_transcript(self, active: _TurnState, transcript: str) -> None:
         if active.sealed_by_cap and active.envelope.capture_source == CaptureSource.DESKTOP_PTT:
@@ -1381,6 +1515,7 @@ class SessionController:
             self._discard_capture(active, "filler_only")
             return
         self._drop_prior(active, accepted=True)
+        active.accepted_at = time.monotonic()
         self.interaction_seq += 1
         active.transcript = transcript
         active.audio.clear()
@@ -1426,7 +1561,7 @@ class SessionController:
         if (chain is not None and chain.core_pieces and chain.reclaim_attempts == 0
                 and active.envelope.playback_sink != PlaybackSink.NONE and self._speech_available()):
             chain.reclaim_attempts = 1
-            self._state = VoiceState.RECLAIMING
+            self._set_state(VoiceState.RECLAIMING)
             active.speech = asyncio.Queue(maxsize=len(chain.core_pieces) + 1)
             for piece in chain.core_pieces:
                 piece = active.cursor.register(replace(piece, index=-1, start_byte=None, end_byte=None))
@@ -1447,7 +1582,7 @@ class SessionController:
 
     def _speak_local(self, active: _TurnState, piece: SpeechPiece) -> None:
         active.finished_text = True
-        self._state = VoiceState.SPEAKING
+        self._set_state(VoiceState.SPEAKING)
         active.speech.put_nowait(active.cursor.register(piece))
         active.speech.put_nowait(None)
         active.tts = self._task(self._synthesize(active))
@@ -1470,7 +1605,7 @@ class SessionController:
             return active.envelope
 
     def _launch_reply(self, active: _TurnState, *, voice_command: VoiceCommand | None = None) -> None:
-        self._state = VoiceState.THINKING
+        self._set_state(VoiceState.THINKING)
         active.dialogue_request = voice_command is None
         if (active.dialogue_request and active.envelope.capture_source in _CHANNEL_SOURCES
                 and hasattr(self._output, "publish_progress")):
@@ -1659,6 +1794,8 @@ class SessionController:
                         else turn.capture_source == CaptureSource.CHANNEL_VOICE and self.can_control(turn)),
                 )
                 extension = await self._extensions.before(turn, incoming)
+                if extension.metrics is not None and active.asr_start is not None:
+                    self._record_input_timing(active, extension)
                 await active.wait_for_input()
                 if self._active is not active:
                     return
@@ -1770,6 +1907,23 @@ class SessionController:
             await active.wait_for_input()
             message = str(error)
             await self.handle_event(StreamEvent.for_turn(turn, EventKind.ERROR, text=message))
+
+    def _record_input_timing(self, active: _TurnState, interaction) -> None:
+        """Record durations only. Do not add overlapping model time to the silence window."""
+        metrics = interaction.metrics
+        if active.asr_protocol:
+            metrics["asr_engine"] = active.asr_protocol.engine
+        if active.envelope.playback_sink != PlaybackSink.NONE:
+            metrics["tts_engine"] = self.active_tts_protocol().engine
+        if active.asr_ready is None or active.accepted_at is None:
+            return
+        metrics["asr_wait_ms"] = round((active.asr_ready - active.asr_start) * 1000)
+        metrics["asr_preview_used"] = active.preview_used
+        metrics["continuation_wait_ms"] = round((active.accepted_at - active.asr_ready) * 1000)
+        if active.silence_ms is not None:
+            metrics["eou_reason"] = active.eou_reason
+            metrics["endpoint_ms"] = round(active.silence_ms)
+            metrics["voice_to_input_ms"] = round(active.silence_ms + (interaction.started - active.asr_start) * 1000)
 
     async def _release_delta(self, active: _TurnState, delta: str) -> None:
         # Until parser/cursor registration under the lock, a barge-in snapshot
@@ -1941,7 +2095,7 @@ class SessionController:
         elif active.finished_text:
             self._complete(active)
         else:
-            self._state = VoiceState.THINKING
+            self._set_state(VoiceState.THINKING)
         return True
 
     async def handle_event(self, event: StreamEvent) -> bool:
@@ -1960,11 +2114,7 @@ class SessionController:
                 self._start_deferred_text()
                 return True
             if kind == EventKind.ERROR:
-                if active.prior_reply is not None:
-                    self._output.error(turn, event.text)
-                    self._discard_capture(active, "asr_error")
-                    return True
-                self._fail(active, event.text)
+                self._turn_error(active, event.text)
                 return True
             if kind == EventKind.ASR_RESULT and self._state == VoiceState.FINALIZING_ASR:
                 self._stage_transcript(active, event.text)
@@ -1991,6 +2141,8 @@ class SessionController:
                     metrics["sent_audio_ms"] = round(event.position_ms)
                     if event.playback_started:
                         active.interaction.mark("playback_start_ms")
+                        if "voice_to_input_ms" in metrics:
+                            metrics["voice_to_playback_ms"] = metrics["voice_to_input_ms"] + metrics["playback_start_ms"]
                     if event.underruns is not None:
                         metrics["buffer_underruns"] = event.underruns
                     if event.gap_ms is not None:
@@ -2049,7 +2201,7 @@ class SessionController:
                 if active.paused:
                     continue
                 if self._state == VoiceState.THINKING:
-                    self._state = VoiceState.SPEAKING
+                    self._set_state(VoiceState.SPEAKING)
                     active.started_speaking = True
                     active.thinking = _ThinkingContext()
                 self._output.write_pcm(active.envelope, event.pcm,
@@ -2091,11 +2243,19 @@ class SessionController:
             self._extensions.done(active.envelope, spoken=spoken, spoken_text=spoken_text)
         self.record_diag(active.envelope, "delivered")
         self._set_delivery(active.envelope, "delivered")
-        self._active, self._state = None, VoiceState.IDLE
+        self._active = None
+        self._set_state(VoiceState.IDLE)
 
     def _complete(self, active: _TurnState) -> None:
         self._finish(active)
         self._start_deferred_text()
+
+    def _turn_error(self, active: _TurnState, message: str) -> None:
+        if active.prior_reply is not None:
+            self._output.error(active.envelope, message)
+            self._discard_capture(active, "asr_error")
+        else:
+            self._fail(active, message)
 
     def _fail(self, active: _TurnState, message: str) -> None:
         self._output.error(active.envelope, message)
@@ -2105,6 +2265,8 @@ class SessionController:
     async def stop(self, *, turn_id: str | None = None, gen_id: int | None = None) -> bool:
         async with self._lock:
             if self._active is None:
+                if turn_id is None and gen_id is None:
+                    self._cancel_asr_read(self._preview_task)
                 return False
             turn = self._active.envelope
             if (turn_id is not None and turn_id != turn.turn_id
@@ -2119,8 +2281,10 @@ class SessionController:
             if self._closed:
                 return
             self._closed = True
+            self._state_changed.set()
             if self._active:
                 self._retire(self._active)
+            self._cancel_asr_read(self._preview_task)
             self._deferred_texts.clear()
             self._pending_thinking.clear()
         await asyncio.gather(*self._tasks, return_exceptions=True)

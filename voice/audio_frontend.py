@@ -22,9 +22,12 @@ BYTES_PER_SAMPLE = 2  # 16 kHz mono signed 16-bit LE
 BYTES_PER_MS = SAMPLE_RATE * BYTES_PER_SAMPLE // 1000  # 32 bytes/ms
 VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz
 VAD_WINDOW_BYTES = VAD_WINDOW_SAMPLES * BYTES_PER_SAMPLE  # 1024 bytes
+INLINE_ENERGY_BYTES = 100 * BYTES_PER_MS
 POST_CAP_QUIET_MS = 600.0
 TAIL_FLUSH_SILENCE_MS = 150.0
 TAIL_FLUSH_PCM = bytes(900 * BYTES_PER_MS)
+TAIL_PREVIEW_MS = 220.0
+PACKET_GAP_MS = 100.0
 LOW_EVIDENCE_SPEECH_MS = 1200.0
 SOFT_PAUSE_MAX_MS = 960
 CAND_MAX_MS = 6000
@@ -85,17 +88,26 @@ async def _accept_pcm(engine, pcm_s16: bytes):
         raise
 
 
+def _rms(pcm_s16: bytes) -> float:
+    # Float32 squaring avoids int16 overflow. Normalize once after the reduction.
+    samples = np.frombuffer(pcm_s16, dtype="<i2")
+    return float(np.sqrt(np.square(samples, dtype=np.float32).mean())) / 32768.0
+
+
 class EnergyVAD:
     """Lightweight microphone fallback when no CPU model was selected."""
 
     def __init__(self, threshold: float = 0.018):
         self.threshold = threshold
 
-    def accept_pcm_s16(self, pcm_s16: bytes) -> bool:
+    def measure(self, pcm_s16: bytes) -> tuple[bool, float]:
         if not pcm_s16:
-            return False
-        x = np.frombuffer(pcm_s16, dtype="<i2").astype(np.float32) / 32768.0
-        return float(np.sqrt(np.mean(x * x))) >= self.threshold
+            return False, 0.0
+        rms = _rms(pcm_s16)
+        return rms >= self.threshold, rms
+
+    def accept_pcm_s16(self, pcm_s16: bytes) -> bool:
+        return self.measure(pcm_s16)[0]
 
     def reset(self) -> None:
         pass
@@ -121,7 +133,9 @@ class SileroSherpaVAD:
         cfg.sample_rate = SAMPLE_RATE
         cfg.num_threads = int(num_threads)
         cfg.provider = "cpu"
-        self._vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=60.0)
+        # Sherpa grows the ring without dropping samples. Most turns end
+        # before the default 20 s threshold adjustment, even with pre-roll.
+        self._vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30.0)
         self._buf = bytearray()
 
     def accept_pcm_s16(self, pcm_s16: bytes) -> bool:
@@ -130,9 +144,9 @@ class SileroSherpaVAD:
         self._buf.extend(pcm_s16)
         detected = False
         while len(self._buf) >= VAD_WINDOW_BYTES:
-            window = bytes(self._buf[:VAD_WINDOW_BYTES])
+            samples = np.frombuffer(self._buf, dtype="<i2", count=VAD_WINDOW_SAMPLES).astype(np.float32)
             del self._buf[:VAD_WINDOW_BYTES]
-            samples = np.frombuffer(window, dtype="<i2").astype(np.float32) / 32768.0
+            samples *= 1.0 / 32768.0
             self._vad.accept_waveform(samples)
             if self._vad.is_speech_detected():
                 detected = True
@@ -152,14 +166,22 @@ class _ParaformerStream:
 
     def accept_pcm_s16(self, pcm_s16: bytes) -> str:
         if pcm_s16:
-            samples = np.frombuffer(pcm_s16, dtype="<i2").astype(np.float32) / 32768.0
+            samples = np.frombuffer(pcm_s16, dtype="<i2").astype(np.float32)
+            samples *= 1.0 / 32768.0
             self._stream.accept_waveform(SAMPLE_RATE, samples)
+            decoded = False
             while self._recognizer.is_ready(self._stream):
                 self._recognizer.decode_stream(self._stream)
-        return self._recognizer.get_result(self._stream).strip()
+                decoded = True
+            if decoded:
+                # Paraformer only changes tokens in decode_stream. Rebuilding
+                # and normalizing the same prefix on every packet is expensive.
+                self._text = self._recognizer.get_result(self._stream).strip()
+        return self._text
 
     def reset(self) -> None:
         self._stream = self._recognizer.create_stream()
+        self._text = ""
 
 
 class ParaformerSherpaStreamingASR(_ParaformerStream):
@@ -337,7 +359,9 @@ class CPUAudioFrontend:
         self._preroll_bytes = 0
         self._lock = asyncio.Lock()
         self._ticker: asyncio.Task[None] | None = None
+        self._timer_wake = asyncio.Event()
         self._closed = False
+        self._recorded = False
 
         # Tracking state
         self._consec_speech_ms: float = 0.0
@@ -395,7 +419,7 @@ class CPUAudioFrontend:
             self._outdoor_phase()
 
     def _clear_input(self):
-        self._take_preroll()
+        self._clear_preroll()
         self._await_quiet_after_cap = False
         self._cap_quiet_ms = self._repause_after = 0.0
         self._last_rtp_at = None
@@ -421,11 +445,14 @@ class CPUAudioFrontend:
                 self._preroll.appendleft(dropped[overflow:])
             self._preroll_bytes -= min(overflow, len(dropped))
 
-    def _take_preroll(self, *, onset_pcm: bytes = b"") -> bytes:
-        data = b"".join(self._preroll)
+    def _clear_preroll(self) -> None:
         self._preroll.clear()
         self._preroll_bytes = 0
-        return onset_pcm if len(onset_pcm) > self._preroll_max_bytes else data
+
+    def _take_preroll(self, *, onset_pcm: bytes) -> bytes:
+        data = onset_pcm if len(onset_pcm) > self._preroll_max_bytes else b"".join(self._preroll)
+        self._clear_preroll()
+        return data
 
     def _reset_utterance(self, *, reset_vad: bool = False) -> None:
         self._consec_speech_ms = 0.0
@@ -443,6 +470,11 @@ class CPUAudioFrontend:
 
     async def _tick_loop(self) -> None:
         while not self._closed:
+            # Waiting for the next packet needs no timer. A live capture or
+            # candidate must still time out when the sender stops sending RTP.
+            if not (self._candidate or self._capturing_turn or self._await_quiet_after_cap or self._outdoor.enabled):
+                self._timer_wake.clear()
+                await self._timer_wake.wait()
             await asyncio.sleep(self._tick_interval_s)
             try:
                 await self.poll_timers()
@@ -450,7 +482,7 @@ class CPUAudioFrontend:
                 LOGGER.exception("Channel audio frontend timer failed")
 
     def _latch_after_cap(self) -> None:
-        self._take_preroll()
+        self._clear_preroll()
         self._reset_utterance()
         self._await_quiet_after_cap = True
         self._cap_quiet_ms = 0.0
@@ -462,6 +494,11 @@ class CPUAudioFrontend:
 
     def outdoor_status(self):
         return self._outdoor.status(self._controller, self._clock(), candidate=self._candidate is not None)
+
+    def refresh_outdoor(self) -> None:
+        self._outdoor.refresh()
+        if self._outdoor.enabled:
+            self._timer_wake.set()
 
     def _outdoor_phase(self) -> str:
         return self._outdoor.update(self._controller, self._clock(), candidate=self._candidate is not None)
@@ -543,10 +580,10 @@ class CPUAudioFrontend:
         turn = await self._controller.commit_barge_in(old, self._source, bytes(cand.audio))
         if turn is None:
             await self._discard_candidate(cand, self._clock(), "admission_refused")
-            self._take_preroll()
+            self._clear_preroll()
             return False
         self._candidate = None
-        self._take_preroll()
+        self._clear_preroll()
         self._consec_speech_ms = 0.0
         self._capture_asr = cand.asr
         self._capturing_turn = turn
@@ -602,6 +639,18 @@ class CPUAudioFrontend:
         elif elapsed_ms >= SOFT_PAUSE_MAX_MS:
             await self._release_candidate_hold(cand, now)
 
+    async def feed_recording(self, frames: list[bytes]) -> None:
+        """Run VAD and partial ASR with a message boundary instead of RTP silence."""
+        self._recorded = True
+        try:
+            async with self._lock:
+                self._clear_input()
+            for frame in frames:
+                await self.feed_pcm(frame)
+            await self.commit_on_mute()
+        finally:
+            self._recorded = False
+
     async def feed_pcm(self, pcm_s16: bytes) -> None:
         """Feed a chunk of 16 kHz mono s16le PCM into VAD and the owning capture stream."""
         if not pcm_s16 or self._closed:
@@ -617,7 +666,14 @@ class CPUAudioFrontend:
             chunk_ms = len(pcm_s16) / float(BYTES_PER_MS)
             if self._epoch[2]:
                 return
-            speech = await _accept_pcm(self._vad, pcm_s16)
+            rms = None
+            if type(self._vad) is EnergyVAD and len(pcm_s16) <= INLINE_ENERGY_BYTES:
+                # Only the bounded, built-in energy reduction is cheaper than
+                # dispatching a worker. Still yield to stop/reset and queued clips.
+                speech, rms = self._vad.measure(pcm_s16)
+                await asyncio.sleep(0)
+            else:
+                speech = await _accept_pcm(self._vad, pcm_s16)
             if self._closed or self._controller.capture_epoch() != self._epoch:
                 await self._same_session()
                 return
@@ -633,9 +689,9 @@ class CPUAudioFrontend:
             if self._capturing_turn is not None and self._capturing_turn != active:
                 self._reset_utterance()
             if speech:
+                self._timer_wake.set()
                 self._consec_speech_ms += chunk_ms
-                samples = np.frombuffer(pcm_s16, dtype="<i2").astype(np.float32) / 32768.0
-                self._speech_rms = float(np.sqrt(np.mean(samples * samples)))
+                self._speech_rms = rms if rms is not None else _rms(pcm_s16)
             else:
                 self._consec_speech_ms = 0.0
 
@@ -694,17 +750,17 @@ class CPUAudioFrontend:
 
             if (active is not None and active.capture_source == CaptureSource.DESKTOP_PTT
                     and state not in _HOLDABLE):
-                self._take_preroll()
+                self._clear_preroll()
                 self._consec_speech_ms = 0.0
                 return
 
             self._push_preroll(pcm_s16)
             if state in _HOLDABLE and active is not None:
                 threshold = self._reclaim_onset_ms if state == VoiceState.RECLAIMING else self._barge_onset_ms
-                if self.allow_barge_in and speech and self._consec_speech_ms >= threshold:
+                if not self._recorded and self.allow_barge_in and speech and self._consec_speech_ms >= threshold:
                     await self._open_candidate(active, pcm_s16, now)
             elif state == VoiceState.IDLE and speech and self._consec_speech_ms >= self._idle_onset_ms:
-                if self._source in LIVE_SOURCES and self._outdoor_phase() == "standby":
+                if not self._recorded and self._source in LIVE_SOURCES and self._outdoor_phase() == "standby":
                     await self._open_candidate(None, pcm_s16, now)
                 else:
                     preroll = self._take_preroll(onset_pcm=pcm_s16)
@@ -742,8 +798,11 @@ class CPUAudioFrontend:
     async def _end_on_mute(self, turn: TurnEnvelope) -> None:
         if self._closed:
             return
+        silence = None
+        if not self._recorded and self._last_speech_at is not None:
+            silence = max(0.0, (self._clock() - self._last_speech_at) * 1000)
         if await self._controller.end_utterance(turn, semantic_eou=True, streaming_partial=self._partial_text,
-                                                mute_commit=True):
+                                                mute_commit=True, silence_ms=silence, eou_reason="mute_commit"):
             self._controller.record_diag(turn, "submit_asr", eou_reason="mute_commit", **self._capture_metrics())
             self._last_speech_at = None
 
@@ -759,7 +818,7 @@ class CPUAudioFrontend:
         reason = ""
         if is_hallucination(self._partial_text, streaming_partial=self._partial_text):
             reason = "hallucination"
-        elif (self._capture_asr is not None and not normalize(self._partial_text)
+        elif (not self._recorded and self._capture_asr is not None and not normalize(self._partial_text)
               and self._utterance_speech_ms < LOW_EVIDENCE_SPEECH_MS):
             reason = "no_partial_after_flush"
         if not reason or not await self._discard_capture_locked(reason):
@@ -781,13 +840,13 @@ class CPUAudioFrontend:
                     await self._commit_listening_on_mute(turn)
                 elif self._controller.state == VoiceState.FINALIZING_ASR:
                     await self._controller.expedite_commit(turn, mute_commit=True)
-            self._take_preroll()
+            self._clear_preroll()
             self._consec_speech_ms = 0.0
             self._outdoor_phase()
 
     async def _check_eou_locked(self, now: float) -> None:
         turn = self._capturing_turn
-        if self._closed or turn is None:
+        if self._closed or self._recorded or turn is None:
             return
         if self._controller.state != VoiceState.LISTENING or self._controller.active_turn != turn:
             if self._controller.state == VoiceState.IDLE:
@@ -802,12 +861,27 @@ class CPUAudioFrontend:
             self._partial_text = await _accept_pcm(self._capture_asr, TAIL_FLUSH_PCM)
         if self._closed or self._controller.active_turn != turn:
             return
+        # A packet gap can allow local inference before any rule can commit.
+        # Continuous microphone frames invalidate the snapshot on every append.
+        may_preview = (now >= self._last_speech_at + TAIL_PREVIEW_MS / 1000
+                       and self._last_rtp_at is not None and now >= self._last_rtp_at + PACKET_GAP_MS / 1000
+                       and self._controller.can_preview_tail(turn)
+                       and (self._utterance_speech_ms >= LOW_EVIDENCE_SPEECH_MS or bool(self._partial_text.strip())))
+        if not may_preview and type(self._eou) is SemanticEOU and silence_ms < min(
+            self._eou.complete_silence_ms, self._eou.neutral_silence_ms,
+            self._eou.incomplete_silence_ms, self._eou.max_silence_ms,
+        ):
+            # No rule can fire yet. Keep the independent ASR tail flush above.
+            return
         decision = self._eou.evaluate(
             self._partial_text,
             silence_ms=silence_ms,
             speech_ms=self._utterance_speech_ms,
         )
         if silence_ms < decision.required_silence_ms:
+            if (may_preview and now >= self._last_speech_at + (decision.required_silence_ms - 600) / 1000
+                    and decision.reason not in ("too_short", "short_backchannel")):
+                await self._controller.preview_tail(turn)
             return
         if not self._controller.capture_has_chunks(turn):
             if decision.reason == "too_short" and await self._discard_capture_locked("too_short"):
@@ -818,14 +892,16 @@ class CPUAudioFrontend:
                 return
         if not (decision.should_commit or decision.reason == "too_short"):
             return
+        silence_ms = max(0.0, (self._clock() - self._last_speech_at) * 1000)
         commit_delay_ms = 0.0
         if self._source in LIVE_SOURCES:
             commit_delay_ms = self._eou.commit_delay_ms(
-                decision, silence_ms=(self._clock() - self._last_speech_at) * 1000.0,
+                decision, silence_ms=silence_ms,
                 speech_ms=self._utterance_speech_ms,
             )
         if await self._controller.end_utterance(turn, semantic_eou=True, commit_delay_ms=commit_delay_ms,
-                                                streaming_partial=self._partial_text):
+                                                streaming_partial=self._partial_text, silence_ms=silence_ms,
+                                                eou_reason=decision.reason):
             self._controller.record_diag(turn, "submit_asr", eou_reason=decision.reason, **self._capture_metrics())
             self._consec_speech_ms = 0.0
             self._last_speech_at = None
@@ -841,6 +917,6 @@ class CPUAudioFrontend:
         turn = self._capturing_turn
         if turn is None or not await self._controller.discard_capture(turn, reason, **self._capture_metrics()):
             return False
-        self._take_preroll()
+        self._clear_preroll()
         self._reset_utterance()
         return True

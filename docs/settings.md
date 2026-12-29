@@ -2,6 +2,16 @@
 
 在 Windows 便携包里，从 `Voice.exe` 同级目录运行 `VoiceCtl.exe`。它和桌面面板使用同一份本机配置，面板开着时也能读写。首次接入可以先读[给 Agent 的快速指引](agent-quickstart.md)。
 
+## 独立安装目录
+
+需要让两份便携包各自保存数据时，为每份包准备一个单独、可写的安装根目录，把程序放在它的 `app` 子目录里。完全退出 Voice 后，在 `Voice.exe` 旁创建 UTF-8 纯文本文件 `Voice.home`，只写 `parent-v1`。可以带 BOM 和一个末尾换行。此文件不接受自定义路径，内容无效时会报错，避免打开旧配置。
+
+例如程序位于 `D:\语音 助手\app\Voice.exe`，配置就保存在 `D:\语音 助手\Profiles\Voice.ini`。如果 `Voice.exe` 旁的 `Voice.profile` 写着 `trial`，则用 `Profiles\Voice-trial.ini`。默认下载的模型、Breeze 音色和日志、Ming 日志、陪伴资料分别放在安装根目录的 `Models`、`Breeze`、`MingTiny`、`Companion` 下。自己指定的模型、资料和凭据路径保持原样。
+
+独立安装中的 Ming 会把 Torch 和 Triton 编译缓存写入 `MingTiny/Cache`。如果手动指定了编译缓存位置，仍按指定位置保存。
+
+切换模式不会自动复制或删除原有数据。没有 `Voice.home` 的便携包和开发环境沿用原来的设置与数据位置。多份安装仍共用全局热键，切换前请先从托盘退出正在运行的那份。
+
 ## 最短路径
 
 在「设置」点「复制给 Agent」，把命令粘贴给能操作本机的 Agent，补充「帮我装 Qwen3-ASR，暂时只听写」。已经知道程序位置的 Agent 也可直接调用 `VoiceCtl.exe`。无需在 Voice 中指定同一个对话引擎。
@@ -26,6 +36,19 @@
 ```
 
 `setup` 先确定模型和参数，再执行实际推理，成功后才更新配置。只做一次选择或修改设置可以用 `set`。两者分别适用于「帮我接入并试一下」和「将已验证的选项切到这里」。
+
+## 单独调整模型空闲时间
+
+打开引擎的「配置 → 资源」，或用 VoiceCtl 查找 `idle_minutes`。只改这个字段会保留其余配置。默认 0 保持加载，1 到 1440 表示最后一次调用结束后等待的分钟数。下一次使用自动恢复，首次响应会慢一些。[适用引擎与操作说明](engines.md#空闲释放)。
+
+```powershell
+.\VoiceCtl.exe schema asr.qwen3_asr
+.\VoiceCtl.exe set asr.qwen3_asr idle_minutes=10 --dry-run
+.\VoiceCtl.exe set asr.qwen3_asr idle_minutes=10
+.\VoiceCtl.exe get asr.qwen3_asr idle_minutes
+```
+
+改回 0 会停止计时，已释放的模型可在下次使用或点「加载」时恢复。也可以用 `VoiceCtl.exe undo` 和设置回执中的 `undo_id` 撤销。合成模型可独立设置，如 `tts.breeze` 或安装新版插件后的 `tts.ming-tiny`。请先用 `schema` 确认对应版本支持该字段。
 
 ## 让不同的 Agent 读取同一份接入计划
 
@@ -103,17 +126,31 @@ Voice 中使用该引擎的对话从下一轮回复生效，已在生成的回�
 | `engines` | 当前 ASR、TTS、Agent 和渠道 |
 | `audio` | 输入输出设备、称呼别名、VAD、辅助断句、户外模式 |
 | `dictation` | 热词、读音替换、简繁、标点、粘贴方式及应用例外 |
-| `t3`、`reading` | 启动器、项目朗读选择和常用朗读文本 |
+| `t3`、`reading` | 启动器、回复朗读范围（`reply_mode`）、手动项目开关（`projects`）和常用朗读文本 |
 | `asr.名称`、`tts.名称` | 模型与运行时文件、设备和推理参数 |
 | `agent.名称`、`cli.后端` | 对话后端和分开保留的命令行选项 |
 | `channel.discord` | 频道、模型共用、思考等级、快捷档位、语音转录、附件和凭据文件位置 |
+| `channel.qq` | [QQ 私聊](qq.md)的文字或语音条模式、转录开关和会话名称。机器人和本人身份通过[扫码绑定](qq-setup.md)填写 |
 | `channel.名称` | 第三方渠道插件声明的连接参数 |
-| `channel_access.名称` | 第三方渠道的启动自动连接（`auto_connect`）和扩展授权（`extensions`），默认均关闭 |
+| `channel_access.名称` | QQ 及第三方渠道的启动自动连接（`auto_connect`）和扩展授权（`extensions`），默认均关闭 |
 | `extension.名称` | 已安装扩展声明的设置，包括 `extension.companion` 的角色和留存选项 |
 
 以实际安装的 `list` 输出为准。`schema 组名` 包含字段名、标签、类型、范围、选项和默认值。`get 组名 字段…` 可以只读必要的参数。文件名、项目、参考逐字稿和人格资料可能包含本人信息，请勿直接粘贴到公开日志或工单。
 
-选择第三方渠道后，在「设置 → 渠道」可单独开启自动连接。每次启动只连接当时选中的渠道。Discord 仍沿用原开关。插件支持时，连接后可从「对话」页手动发送到默认文字频道。
+[T3 回复自动朗读](agents.md#t3-回复自动朗读)默认为 `manual`，沿用原有名单。仅在用户希望朗读本机所有项目的新回复时改为 `auto`。以下操作不查询项目路径，也不修改手动名单。选用语音合成引擎后才开始监听。
+
+```powershell
+.\VoiceCtl.exe schema t3
+.\VoiceCtl.exe get t3 reply_mode
+.\VoiceCtl.exe set t3 reply_mode=auto --dry-run
+$scope = .\VoiceCtl.exe set t3 reply_mode=auto | ConvertFrom-Json
+.\VoiceCtl.exe get t3 reply_mode
+if ($scope.undo_id) { .\VoiceCtl.exe undo $scope.undo_id --dry-run }
+```
+
+需要撤销时去掉最后一行的 `--dry-run`，或用 `set t3 reply_mode=manual` 切回手动。过程播报仍由 `desktop narrate` 控制。
+
+选择 QQ 或第三方渠道后，在「设置 → 渠道」可单独开启自动连接。每次启动只连接当时选中的渠道。Discord 仍沿用原开关。插件支持时，连接后可从「对话」页手动发送到默认文字频道。
 
 「允许此渠道使用扩展」会让已启用的扩展使用该渠道，包括按扩展设置主动发送消息。请先核对收件人和频道，再授权并连接。也可通过 `VoiceCtl.exe set channel_access.名称 extensions=true` 授权。该开关只适用于当前插件和已保存的渠道配置。修改渠道配置后请重新授权并连接。连接中关闭授权会暂停扩展。渠道插件仍须自身支持扩展协议。第三方渠道远程面板的模型选择只在本次连接中生效。
 
@@ -158,6 +195,8 @@ if ($change.undo_id) { .\VoiceCtl.exe undo $change.undo_id --dry-run }
 
 ### 当前会话
 
+「设置 → 对话引擎」用同一组控件切换调整范围。「频道会话」和「桌面实时」分别对应 `session channel` 和 `session desktop`。「默认值」对应已保存的 `engines`、`agent.名称` 和 `cli.后端` 等设置。即使面板正在显示另一个范围，仍可用 `status` 查询两个会话。关于哪些改动会保留到下次连接，见[在通话中直接调整](agents.md#在通话中直接调整)。
+
 `status` 会返回正在运行的面板、会话、模型、可选项和本次显示的 `token`。这是实例、会话编号和控件版本构成的短期标识。每次操作前重新获取，可以防止把刚才选的模型用到另一个会话。
 
 ```powershell
@@ -170,6 +209,8 @@ if ($room -and -not $room.pending) {
 ```
 
 会话可以选 `desktop` 或 `channel`。可调整 `profile_id`、`provider`、`model`、`effort`、`asr_engine`、`barge`、`outdoor_enabled`，具体取决于当前后端和连接。`queued` 只说明面板已收到请求。等 `pending` 为假后对照当前值，遇到切换失败时检查面板提示。更改默认配置不会重定向已经连接的渠道。听写期间更改热键和投递方式会在本次听写结束后应用。
+
+QQ 开启语音条时，`status` 中该会话的 `voice` 为真、`realtime` 为假。仍可选择 `asr_engine`，不接受实时通话专用的 `barge` 和 `outdoor_enabled`。
 
 ### 插件
 

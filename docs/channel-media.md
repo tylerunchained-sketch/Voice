@@ -51,6 +51,10 @@ class RecordedChannel:
 
 实时通话仍按[渠道协议](plugins.md#渠道)直接发送音频并报告实际播放进度。无需经过这个助手。
 
+仅有语音条的渠道可像 [QQ](qq.md) 一样声明 `realtime = False`，保持 `voice_active = False`，就绪后单独声明 `voice_messages_active = True`，断开时清除。这样可使用识别、合成，同时避免把语音条连接当成扩展所需的实时通话。设置 `realtime = False` 会禁用该会话的户外模式和插话打断。旧插件不声明时沿用原行为。
+
+要让连续录音逐条识别和回复，给同一条录音的每个 `audio` 帧和末尾的 `commit` 都加上 `recorded=True` 和相同的消息 `id`。先在插件中限制时长并解码完整录音，再连续交付这些帧，不要交错传入多条录音。Voice 按提交顺序排队，等待上一轮结束后开始下一条，`!stop` 会清除等待中的录音。
+
 ## 从已核验的消息读取附件
 
 在 `text` 事件中附上 `attachments`，例如

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voice-ming-tiny"
-version = "0.2.5"
+version = "0.3.0"
 description = "Ming-3.0-tts-tiny (Q8GB / BF16) streaming TTS plugin for Voice Framework"
 readme = "README.md"
 license = "MIT"

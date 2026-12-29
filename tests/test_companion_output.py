@@ -15,6 +15,67 @@ def render(*deltas, protocol=BREEZE_PROTOCOL):
 
 
 class ReceiptAutonomy(unittest.TestCase):
+    def test_first_plain_clause_can_start_speech_before_the_next_words(self):
+        for phrase in ("今天阳光很好", "我们先去看海吧", "风从桥下吹过来了", "我们一起去看日落吧"):
+            for separator in ("，", "；", ", ", "; "):
+                with self.subTest(phrase=phrase, separator=separator):
+                    dialogue, parser = Dialogue(spoken=True), VoiceProtocolParser()
+                    pieces, visible = [], []
+
+                    def feed(text):
+                        if delta := dialogue.feed(text):
+                            chunk = parser.feed(delta, reviewed=True, stream_target=30, clause_end=dialogue.clause_end)
+                            visible.append(chunk.visible)
+                            pieces.extend(p.text for p in chunk.pieces)
+
+                    for c in phrase + separator:
+                        feed(c)
+                    self.assertEqual(pieces, [phrase + separator[0]])
+                    self.assertEqual("".join(visible), phrase)
+                    self.assertFalse(parser.pending_pieces(dialogue.pending()))
+                    feed("我们走慢一点，")
+                    self.assertEqual(len(pieces), 1)
+                    feed("看看风景。然后")
+                    last = parser.feed(dialogue.finish(), reviewed=True, stream_target=30)
+                    end = parser.finish()
+                    expected = phrase + separator + "我们走慢一点，看看风景。然后"
+                    self.assertEqual("".join(visible) + last.visible + end.visible, expected)
+                    speech = "".join(pieces) + "".join(p.text for p in last.pieces + end.pieces)
+                    self.assertEqual(speech, expected.replace(" ", ""))
+
+    def test_first_clause_preserves_controls_tones_and_short_replies(self):
+        for phrase, tail in (("我已经替你关了，", "游戏模式。"), ("我刚刚帮你订了，", "闹钟。"),
+                             ("我已经帮你保，", "存了。"), ("有关游戏模式，", "已经关闭了。"),
+                             ("嗯嗯嗯嗯嗯嗯，", "我已保存。")):
+            with self.subTest(phrase=phrase):
+                dialogue = Dialogue(spoken=True)
+                self.assertFalse(dialogue.feed(phrase))
+                self.assertNotIn(phrase[:-1], dialogue.feed(tail) + dialogue.finish())
+        for raw in ("刚好下雨了，", "去看看 Python，", "“今天阳光很好，", "今天天气很好",
+                    "<!-- tone: 自然 2 -->今天阳光很好，", "D:\\fiction\\今天天气很好，"):
+            with self.subTest(raw=raw):
+                dialogue = Dialogue(spoken=True, protocol=BREEZE_PROTOCOL)
+                parser = VoiceProtocolParser(protocol=BREEZE_PROTOCOL)
+                part = dialogue.feed(raw)
+                self.assertFalse(parser.feed(part, stream_target=30, reviewed=True,
+                                             clause_end=dialogue.clause_end).pieces)
+        sentence = "今天阳光很好，我们出门走走吧。"
+        dialogue = Dialogue(spoken=True)
+        parser = VoiceProtocolParser()
+        self.assertFalse(dialogue.feed(sentence))
+        full = parser.feed(dialogue.feed("再来"), stream_target=30, reviewed=True)
+        self.assertEqual([p.text for p in full.pieces], [sentence])
+
+    def test_first_clause_leaves_punctuation_revisable_for_late_rejection(self):
+        dialogue, parser = Dialogue(spoken=True), VoiceProtocolParser()
+        lead = dialogue.feed("今天阳光很好，")
+        first = parser.feed(lead, stream_target=30, reviewed=True, clause_end=dialogue.clause_end)
+        rest = parser.feed(dialogue.feed("我已保存。船快到了。") + dialogue.finish(),
+                           stream_target=30, reviewed=True)
+        end = parser.finish()
+        self.assertEqual(first.visible + rest.visible + end.visible, "今天阳光很好。船快到了。")
+        self.assertEqual([p.text for p in first.pieces + rest.pieces + end.pieces], ["今天阳光很好，", "船快到了。"])
+
     def test_inverted_control_keeps_sentence_break_and_never_speaks_action(self):
         prefix = "我们沿着河堤一路走到桥下"
         for action, target in (("然后我已经帮你关闭了", "游戏模式"),

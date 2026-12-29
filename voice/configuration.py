@@ -2,14 +2,13 @@
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
 
 from . import dictation_text, plugins
-from .environment import profile_name
-from .preferences import CLI_FIELDS, cli_presets, option_key, read_json, save_cli, specification
+from .environment import data_root, managed_root, profile_name
+from .preferences import CLI_FIELDS, cli_presets, option_key, read_json, save_cli, save_presets, specification
 
 
 PROVIDERS = ("codex", "agy", "claude", "custom")
@@ -26,9 +25,15 @@ BASIC = ("desktop", "engines", "audio", "dictation", "t3", "reading")
 
 def user_settings():
     name = profile_name()
-    if name:
-        directory = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceFramework" / "Profiles"
-        settings = QSettings(str(directory / f"Voice-{name}.ini"), QSettings.Format.IniFormat)
+    root = data_root() if name else managed_root()
+    return settings_for(name, root)
+
+
+def settings_for(name, root):
+    """Resolve the same INI for the running desktop and an offline upgrade."""
+    if root is not None:
+        filename = f"Voice-{name}.ini" if name else "Voice.ini"
+        settings = QSettings(str(root / "Profiles" / filename), QSettings.Format.IniFormat)
     else:
         settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "VoiceFramework", "Voice")
     settings.setFallbacksEnabled(False)
@@ -82,7 +87,9 @@ def fields(group, describe=plugins.describe):
         return dictation_fields()
     if group == "t3":
         return [dict(key="launcher", type="file", label="T3 CLI 路径（留空自动定位）"),
-                dict(key="projects", type="projects", label="项目路径到自动朗读开关的映射", default={})]
+                dict(key="reply_mode", type="choice", label="T3 回复自动朗读", default="manual",
+                     choices=[("手动选项目", "manual"), ("自动跟随全部项目", "auto")]),
+                dict(key="projects", type="projects", label="手动模式的项目路径与朗读开关", default={})]
     if group == "reading":
         return [dict(key="snippets", type="snippets", label="常用文本列表，每项含 label 和 text", default=[])]
     kind, _, name = group.partition(".")
@@ -136,7 +143,9 @@ def values(settings, group):
     if group in ("audio", "dictation"):
         return read_json(settings, group, {})
     if group == "t3":
-        return dict(launcher=settings.value("t3/launcher", "", type=str), projects=read_json(settings, "t3/projects", {}))
+        return dict(launcher=settings.value("t3/launcher", "", type=str),
+                    reply_mode="auto" if settings.value("t3/reply_mode") == "auto" else "manual",
+                    projects=read_json(settings, "t3/projects", {}))
     if group == "reading":
         return dict(snippets=read_json(settings, "snippets", []))
     kind, _, name = group.partition(".")
@@ -255,6 +264,10 @@ def validate_group(group, options):
         validate_words(options.get("relisten_words", ""))
     elif group == "dictation":
         dictation_text.validate(options)
+    elif group == "channel.qq":
+        from .channel_api import channel_profiles
+        # The options dialog stages the owner separately until the user confirms.
+        channel_profiles(dict(options, channel="c2c"))
     elif group == "channel.discord" and options.get("mode") != "voice":
         from .discord_settings import PanelSettings, pairs
         from .models import ProfileConfig
@@ -267,12 +280,9 @@ def validate_group(group, options):
             profiles[other] = ProfileConfig(other, channel)
         PanelSettings(profiles, options)
     elif (group == "agent.cli" or group.startswith("cli.")) and "args" in options:
-        try:
-            args = json.loads(options["args"] or "[]")
-            if not isinstance(args, list) or not all(isinstance(v, str) for v in args):
-                raise ValueError
-        except ValueError as error:
-            raise ValueError("附加参数必须是 JSON 字符串数组") from error
+        from .agent_protocol import cli_arguments
+        provider = (options.get("provider") or "codex") if group == "agent.cli" else group.partition(".")[2]
+        cli_arguments(provider, options["args"])
 
 
 def _merge(draft, group, edits):
@@ -284,8 +294,8 @@ def _merge(draft, group, edits):
             draft.setValue(key, round(value * 100) if key == "speed" else value)
     elif group in ("t3", "reading"):
         for key, value in edits.items():
-            if key == "launcher":
-                draft.setValue("t3/launcher", value)
+            if key in ("launcher", "reply_mode"):
+                draft.setValue("t3/" + key, value)
             else:
                 draft.save("t3/projects" if key == "projects" else "snippets", value)
     elif group in ("audio", "dictation"):
@@ -317,11 +327,16 @@ def _merge(draft, group, edits):
             else:
                 profiles = cli_presets(draft)
                 profiles[name] = current
-                draft.save("cli/presets", profiles)
+                save_presets(draft, profiles)
         else:
             current.update(edits)
             draft.save(option_key(kind, name), current)
         validate_group(group, current)
+        if "args" in edits and (group == "cli.codex" or group == "agent.cli"
+                                 and (current.get("provider") or "codex") == "codex"):
+            if not json.loads(edits["args"] or "[]"):
+                from .preferences import retire_legacy_window
+                retire_legacy_window(draft)
 
 
 def plan(settings, patch, describe=plugins.describe):

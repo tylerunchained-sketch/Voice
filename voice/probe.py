@@ -111,7 +111,7 @@ async def run(request, *, shared=None):
 
             wav = request.get("wav")
             if wav:
-                audio = await asyncio.to_thread(Path(wav).read_bytes)
+                audio = Path(wav)
             else:
                 try:
                     audio = await asyncio.to_thread(_sample_audio, language)
@@ -170,4 +170,7 @@ def main():
 
 
 if __name__ == "__main__":
+    from .environment import configure_audio_worker
+
+    configure_audio_worker()
     main()

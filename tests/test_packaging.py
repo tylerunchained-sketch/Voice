@@ -67,6 +67,9 @@ class PackagingTests(unittest.TestCase):
     def test_agent_links_work_in_both_the_manual_and_the_portable_root(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package.stage_application(root)
+        roadmap = (root / "docs/roadmap.md").read_text(encoding="utf-8")
+        self.assertIn("](../addons/ming-tiny/README.md#streaming-latency)", roadmap)
+        self.assertNotIn("](../extensions/ming_tiny/README.md", roadmap)
         for base, file in ((root, "AGENTS.md"), (root / "docs", "agent-quickstart.md")):
             text = (base / file).read_text(encoding="utf-8")
             for name in ("tts-plugin.md", "settings.md#表达规则tts-skill"):
@@ -88,6 +91,7 @@ class PackagingTests(unittest.TestCase):
     def test_release_manifest_covers_every_production_module_and_bridge(self):
         source = package.PROJECT / "voice"
         self.assertSetEqual(set(package_lock.APPLICATION), {p.stem for p in source.glob("*.py")})
+        self.assertSetEqual(set(package_lock.ENGINE_CONFIGS), {p.name for p in source.glob("*.conf")})
         self.assertSetEqual(set(package_lock.BRIDGE),
                             {p.name for p in (source / "bridge").glob("*.cjs")} | {"package.json", "package-lock.json"})
         self.assertSetEqual(

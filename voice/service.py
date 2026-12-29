@@ -8,7 +8,7 @@ import sys
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from .environment import KEYS, requested_keys
-from .plugins import BUILTINS
+from .plugins import BUILTINS, same_model_spec
 
 MODEL_LABELS = {"asr": "语音识别", "tts": "语音合成"}
 
@@ -58,6 +58,7 @@ class Service(QObject):
     channel = Signal(dict)
     ready = Signal()
     prepared = Signal(dict)
+    model_status = Signal(dict)
     invalidated = Signal()
 
     def __init__(self, parent=None):
@@ -154,14 +155,14 @@ class Service(QObject):
                 self._switch_model(message)
             return
         cleanup = message["action"] == "unload" and message.get("kind") == "tts"
-        reuse = message["action"] == "read" and self._channel_voice == message.get("tts")
+        reuse = message["action"] == "read" and same_model_spec(self._channel_voice, message.get("tts"))
         channel_worker = self._owners.get(self.bridge)
         # An internal picker cleanup must not queue behind the plugin preload
         # that just forced a detach. A manual switch still releases both banks.
         if cleanup and self.process not in self._tts_workers:
             reuse = not any(self._owners.get(k) is channel_worker for k in self._stopped & self._preloads.keys())
         reuse_asr = (message["action"] in ("dictate", "record", "transcribe") and self._channel_asr
-                     and self._channel_asr == message.get("asr")
+                     and same_model_spec(self._channel_asr, message.get("asr"))
                      and not any(self._owners.get(k) is channel_worker for k in self._plugin_inputs & self._stopped))
         if (channel_worker is not None and self.bridge not in self._stopped
                 and ((self._channel_voice and reuse) or reuse_asr)):
@@ -295,6 +296,10 @@ class Service(QObject):
                 if child is self.process:
                     self.ready.emit()
                 continue
+            if event["event"] == "model_status":
+                if child is self.process or child is self._owners.get(self.bridge):
+                    self.model_status.emit(event)
+                continue
             key = event.get("id")
             if not isinstance(key, (str, int)) or self._owners.get(key) is not child:
                 continue
@@ -309,7 +314,10 @@ class Service(QObject):
                 self._terminal(key, event)
                 self._collect(child)
             elif key not in self._stopped:
-                if key == self.bridge:
+                if event["event"] == "load_progress" and key in self._preloads:
+                    if self._preloads[key] and child is self.process:
+                        self.prepared.emit(dict(event, kind=self._preloads[key]))
+                elif key == self.bridge:
                     # Only this connection's worker can confirm attachment.
                     # A muted connection may first acquire TTS on unmute.
                     if event["event"] == "controls":
@@ -338,7 +346,7 @@ class Service(QObject):
         if key in self._stopped:
             self._stopped.discard(key)
             # The user may press Esc after a shared switch has committed.
-            if "tts_unloaded" not in event and "asr_unloaded" not in event:
+            if "tts_unloaded" not in event and "asr_unloaded" not in event and not event.get("idle_release_failed"):
                 event = dict(id=key, event="stopped", text="已停止")
         self._release(key, event)
 
@@ -412,6 +420,13 @@ class Service(QObject):
             written = child.write(json.dumps(message).encode("ascii") + b"\n")
             if written == -1 and (manual or message.get("cleanup_tts") or message.get("cleanup_asr")):
                 self._terminal(message["id"], dict(id=message["id"], event="error", text="语音进程未接收请求。"))
+
+    def set_idle_minutes(self, kind, name, minutes):
+        # Do not launch a worker just to update a timer. A new worker gets
+        # the saved preference with its model specification.
+        message = dict(id=0, action="idle_policy", kind=kind, engine=name, minutes=minutes or 0)
+        for child in {self.process, self._owners.get(self.bridge)} - {None}:
+            child.write(json.dumps(message).encode("ascii") + b"\n")
 
     def probe(self, check, callback):
         # Never create or replace a worker for a check. Only a previously

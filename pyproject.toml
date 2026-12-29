@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voice-desktop-framework"
-version = "1.2.0"
+version = "1.3.0"
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Modular desktop speech tools for Windows"
@@ -14,6 +14,7 @@ dependencies = [
     "pypinyin==0.56.0",
     "opencc-python-reimplemented==0.1.7",
     "scipy>=1.12",
+    "segno==1.6.6",
     "sherpa-onnx>=2.0.4",
     "comtypes>=1.4.8",
     "psutil>=5.9",
@@ -34,4 +35,4 @@ voice-panel = "voice.desktop:main"
 packages = ["voice"]
 
 [tool.setuptools.package-data]
-voice = ["bridge/*.json", "bridge/*.cjs", "skills/*/*.md"]
+voice = ["bridge/*.json", "bridge/*.cjs", "bridge/NOTICE-SILK.txt", "skills/*/*.md", "qwen_cpu.conf"]

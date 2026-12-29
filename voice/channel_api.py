@@ -1,6 +1,25 @@
 """Optional features of a v1 channel. Basic events/deliver plugins need no declarations."""
+import asyncio
+
 from .channel_settings import pairs
 from .models import ProfileConfig, valid_channel_id
+
+
+class ChannelReady(asyncio.Event):
+    """Retain Event.wait() for senders and also wake status readers on disconnect."""
+
+    def __init__(self):
+        super().__init__()
+        self.disconnected = asyncio.Event()
+        self.disconnected.set()
+
+    def set(self):
+        self.disconnected.clear()
+        super().set()
+
+    def clear(self):
+        super().clear()
+        self.disconnected.set()
 
 
 def capabilities(channel, name):
@@ -20,8 +39,19 @@ def capabilities(channel, name):
     return flags
 
 
+def _audience_options(name, options, adapter=None):
+    # Resolve built-in defaults only at the audience boundary. Settings and
+    # their extension-grant fingerprint must retain exactly the saved fields.
+    if "channel" not in options and name in (None, "qq"):
+        from .qq import QQ, bound_options
+        if name == "qq" or type(adapter) is QQ:
+            return bound_options(options) or options
+    return options
+
+
 def extension_identity(name, options, profile):
     """The same allowlist for local management and live sessions. Never pass full options."""
+    options = _audience_options(name, options)
     audience = {k: options.get(k, "") for k in
                 ("guild", "user", "channel", "profiles", "default_profile", "mode", "voice")}
     if name == "discord":
@@ -50,8 +80,9 @@ def channel_profiles(options):
     return {key: ProfileConfig(key, address, voice) for key, address in routes.items()}
 
 
-def validate_audience(channel, profiles, options):
+def validate_audience(channel, profiles, options, *, name=None):
     """An extension grant cannot be redirected by different live route bindings."""
+    options = _audience_options(name, options, channel)
     expected = channel_profiles(options)
     if not isinstance(getattr(channel, "voice_active", None), bool):
         raise ValueError("支持扩展的渠道需要提供 voice_active，纯文字渠道请设为 False")

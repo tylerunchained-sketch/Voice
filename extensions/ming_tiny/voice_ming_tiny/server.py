@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from contextlib import nullcontext
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -16,6 +18,37 @@ from typing import Any
 import wave
 
 import numpy as np
+
+if __package__:
+    from .tuning import warmup_choices
+else:
+    # Embedded Python's ._pth need not include the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from tuning import warmup_choices
+    finally:
+        sys.path.pop(0)
+
+
+# StreamingLinearUpsample holds one block for the following block's
+# lookahead. With the default six-step blocks that costs twelve steps
+# before any samples can leave the decoder. Prime it with 4 + 2 instead
+# (about 290 ms of PCM after ISTFT). Grow refills gradually so a single
+# six-step inference cannot immediately empty the initial playback buffer.
+_OPENING_BLOCKS = (4, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5)
+_STEP_SECONDS = 0.080
+
+
+def _speech_decoder(lm):
+    """Only the reference Ming backbone without MTP exposes the exact final TTS state."""
+    if getattr(lm, "num_nextn_predict_layers", None) == 0 and callable(getattr(lm, "get_decoder", None)):
+        try:
+            from ming_tiny.modeling_bailing_moe_v3 import BailingMoeV3ForCausalLM
+        except ImportError:
+            return None
+        if type(lm) is BailingMoeV3ForCausalLM:
+            return lm.get_decoder()
+    return None
 
 
 def _error_code(error: Exception) -> str:
@@ -32,7 +65,10 @@ def _pcm16_bytes(samples: np.ndarray) -> bytes:
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     if not arr.size:
         return b""
-    return np.clip(np.rint(arr * 32768.0), -32768, 32767).astype("<i2").tobytes()
+    scaled = arr * 32768.0
+    np.rint(scaled, out=scaled)
+    np.clip(scaled, -32768, 32767, out=scaled)
+    return scaled.astype("<i2").tobytes()
 
 
 def _wav_bytes(pcm: bytes, sample_rate: int) -> bytes:
@@ -56,6 +92,10 @@ class MingRunner:
         optimize: bool = True,
         warmup_ref_audio: str = "",
         warmup_ref_text: str = "",
+        warmup_speaker_audio: str = "",
+        warmup_instruction: str = "",
+        warmup_mode: str = "",
+        warmup_target_language: str = "Chinese",
     ) -> None:
         self.model_dir = str(Path(model_dir).expanduser().resolve())
         self.upstream_dir = str(Path(upstream_dir).expanduser().resolve())
@@ -64,25 +104,68 @@ class MingRunner:
         self.optimize = bool(optimize)
         self.warmup_ref_audio = str(warmup_ref_audio or "").strip()
         self.warmup_ref_text = str(warmup_ref_text or "").strip()
+        self.warmup_speaker_audio = str(warmup_speaker_audio or "").strip()
+        self.warmup_instruction = str(warmup_instruction or "").strip()
+        self.warmup_mode = warmup_mode
+        self.warmup_target_language = warmup_target_language
         self.sample_rate = 44_100
         self.ready = False
         self.load_error: str | None = None
+        self.stage = "starting"
+        self._started = self._changed = time.perf_counter()
 
         self._gpu_lock = threading.Lock()
         self._cancel_lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_request_id: str | None = None
 
-        self._spk_cache: dict[tuple[str, int], Any] = {}
-        self._wav_cache: dict[tuple[str, int], Any] = {}
-        self._latent_cache: dict[tuple[str, int], tuple[Any, Any]] = {}
+        self._spk_cache: OrderedDict[str, tuple[int, Any]] = OrderedDict()
+        self._latent_cache: OrderedDict[str, tuple[int, Any]] = OrderedDict()
 
         self.tts = None
         self.engine = None
         self.model = None
         self._torch = None
 
+    def _stage(self, name):
+        now = time.perf_counter()
+        print(f"[ming-tiny] stage={self.stage} duration={now - self._changed:.2f}s "
+              f"elapsed={now - self._started:.2f}s next={name}", file=sys.stderr, flush=True)
+        self._changed = now
+        self.stage = name
+
+    def _load_quantized(self, loader):
+        def load():
+            return loader(
+                self.model_dir,
+                device=self.device,
+                text_normalization=False,
+                optimize=self.optimize,
+                compile_flow=self.compile_flow,
+            )
+
+        try:
+            return load()
+        except Exception as err:
+            if not self.compile_flow or _error_code(err) in {
+                "FileNotFoundError", "PermissionError", "MemoryError"
+            }:
+                raise
+            print(
+                f"[ming-tiny] compile_flow=True failed ({_error_code(err)}); falling back to compile_flow=False",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.compile_flow = False
+            self._stage("retry")
+        # Leave the exception scope first. Its traceback can keep the failed
+        # model (including CUDA graphs and their weights) live through a retry.
+        gc.collect()
+        self._torch.cuda.empty_cache()
+        return load()
+
     def load(self) -> None:
+        self._stage("imports")
         os.environ["MING_TINY_UPSTREAM_DIR"] = self.upstream_dir
         os.environ.setdefault("BAILING_KDA_FUSED_RECURRENT", "0")
         os.environ.setdefault("BAILING_MLA_ATTN", "sdpa")
@@ -101,34 +184,12 @@ class MingRunner:
         if manifest.is_file():
             from quant_runtime import load_quantized_ming_tiny
 
-            try:
-                self.tts = load_quantized_ming_tiny(
-                    self.model_dir,
-                    device=self.device,
-                    text_normalization=False,
-                    optimize=self.optimize,
-                    compile_flow=self.compile_flow,
-                )
-            except Exception as err:
-                if not self.compile_flow:
-                    raise
-                print(
-                    f"[ming-tiny] compile_flow=True failed ({_error_code(err)}); falling back to compile_flow=False",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                self.compile_flow = False
-                torch.cuda.empty_cache()
-                self.tts = load_quantized_ming_tiny(
-                    self.model_dir,
-                    device=self.device,
-                    text_normalization=False,
-                    optimize=self.optimize,
-                    compile_flow=False,
-                )
+            self._stage("weights")
+            self.tts = self._load_quantized(load_quantized_ming_tiny)
         else:
             from ming_tiny.api import MingTinyTTS
 
+            self._stage("weights")
             self.tts = MingTinyTTS.from_pretrained(
                 self.model_dir,
                 device=self.device,
@@ -141,25 +202,37 @@ class MingRunner:
 
         # Warmup CUDA graphs / Triton kernels once at startup if CUDA is active.
         if self.device.startswith("cuda") and torch.cuda.is_available():
-            try:
-                self._warmup()
-            except Exception as err:
-                print(f"[ming-tiny] warmup warning: {_error_code(err)}", file=sys.stderr, flush=True)
+            self._stage("warmup")
+            restored = warmup_choices(torch, self.device)
+            if not self._warmup():
+                raise RuntimeError("Ming warmup produced no audio")
+            saved = warmup_choices(torch, self.device, save=True)
+            print(f"[ming-tiny] tuning restored={restored} saved={saved}", file=sys.stderr, flush=True)
 
+        self._stage("ready")
         self.ready = True
 
-    def _warmup(self) -> None:
+    def _warmup(self) -> bool:
         torch = self._torch
         t0 = time.perf_counter()
         cancel_ev = threading.Event()
         has_ref = bool(self.warmup_ref_audio and Path(self.warmup_ref_audio).is_file())
+        speaker = self.warmup_speaker_audio
+        # Standalone launches have no explicit mode. A managed clone must
+        # exercise its actual route even if the WAV vanished during loading.
+        if self.warmup_mode in ("hybrid", "paralinguistic") and not has_ref:
+            raise FileNotFoundError("Missing clone reference")
+        mode = (self.warmup_mode or "hybrid") if has_ref and self.warmup_ref_text else "freeform"
         payload = {
-            "text": "你好。",
-            "mode": "hybrid" if (has_ref and self.warmup_ref_text) else "freeform",
+            "text": "Hello." if self.warmup_target_language == "English" else "你好。",
+            "mode": mode,
             "ref_audio": self.warmup_ref_audio if has_ref else "",
             "ref_text": self.warmup_ref_text if has_ref else "",
-            "target_language": "Chinese",
-            "instruction": "Speaking instruction: Speak in this style: natural conversational voice.",
+            "speaker_ref_audio": speaker if speaker and Path(speaker).is_file() else "",
+            "target_language": self.warmup_target_language,
+            "instruction": self.warmup_instruction or (
+                "Speaking instruction: Speak in this style: natural conversational voice."
+            ),
             "seed": 1234,
             "cfg_scale": 2.0,
             "flow_steps": 12,
@@ -169,11 +242,13 @@ class MingRunner:
             "min_decode_steps": 13,
             "stream_chunk_steps": 6,
         }
-        for _ in self.stream_pcm44k(payload, cancel_ev):
-            pass
+        produced = False
+        for block in self.stream_pcm44k(payload, cancel_ev):
+            produced |= bool(block)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         print(f"[ming-tiny] warmup finished in {time.perf_counter() - t0:.2f}s", file=sys.stderr, flush=True)
+        return produced
 
     def _ref_key(self, ref_audio: str) -> tuple[str, int]:
         path = Path(ref_audio).expanduser().resolve()
@@ -181,23 +256,25 @@ class MingRunner:
             raise FileNotFoundError("参考音频文件不存在")
         return str(path), path.stat().st_mtime_ns
 
-    def _get_speaker_embedding(self, ref_audio: str):
-        key = self._ref_key(ref_audio)
-        emb = self._spk_cache.get(key)
-        if emb is None:
-            emb = self.engine.extract_speaker_embedding(key[0])
-            self._spk_cache[key] = emb
-        return emb
+    def _reference(self, cache, ref_audio, prepare):
+        # Serialized by _gpu_lock. Replacing a file supersedes its previous
+        # entry, and alternating voices must not evict the entire working set.
+        path, modified = self._ref_key(ref_audio)
+        cached = cache.get(path)
+        if cached is None or cached[0] != modified:
+            value = prepare(path)
+            if value is None:
+                return None
+            cached = cache[path] = (modified, value)
+        cache.move_to_end(path)
+        if len(cache) > 8:
+            cache.popitem(last=False)
+        return cached[1]
 
-    def _get_prompt_latent(self, ref_audio: str):
-        key = self._ref_key(ref_audio)
-        cached = self._latent_cache.get(key)
-        if cached is not None:
-            return cached
-        wav = self._wav_cache.get(key)
-        if wav is None:
-            wav = self.engine.extract_prompt_waveform(key[0])
-            self._wav_cache[key] = wav
+    def _encode_prompt(self, path):
+        # The encoded latent is all that future requests need. In particular,
+        # a failed encode must not leave a full waveform cached.
+        wav = self.engine.extract_prompt_waveform(path)
         torch = self._torch
         audio_dev = next(self.model.parameters()).device
         waveform_len = torch.tensor([wav.shape[-1]], device=audio_dev, dtype=torch.long)
@@ -207,12 +284,7 @@ class MingRunner:
         latent, _ = self.model.audio.encode_latent(wav, waveform_len, generator=gen)
         if not torch.isfinite(latent).all():
             raise FloatingPointError("AudioVAE prompt latent contains NaN or Inf")
-        # Keep a bounded cache (max 8 references).
-        if len(self._latent_cache) >= 8:
-            self._latent_cache.clear()
-            self._wav_cache.clear()
-        self._latent_cache[key] = (latent, latent.shape[1])
-        return self._latent_cache[key]
+        return latent, latent.shape[1]
 
     def register_cancel(self, request_id: str) -> threading.Event:
         ev = threading.Event()
@@ -324,14 +396,17 @@ class MingRunner:
                 else nullcontext
             )
 
-            spk_emb = self._get_speaker_embedding(speaker_ref_audio) if use_speaker else None
+            if self.stage == "warmup" and (use_speaker or use_prompt_latent):
+                self._stage("reference")
+            spk_emb = (self._reference(self._spk_cache, speaker_ref_audio, self.engine.extract_speaker_embedding)
+                       if use_speaker else None)
             prompt_latent = None
             prompt_latent_steps = 0
             prompt_latent_tokens = 0
             prompt_hidden = None
 
             if use_prompt_latent:
-                prompt_latent, prompt_latent_steps = self._get_prompt_latent(ref_audio)
+                prompt_latent, prompt_latent_steps = self._reference(self._latent_cache, ref_audio, self._encode_prompt)
                 prompt_latent_tokens = prompt_latent_steps // patch_size
                 grouped = prompt_latent.reshape(-1, patch_size, latent_dim)
                 with autocast_ctx():
@@ -350,20 +425,21 @@ class MingRunner:
                 include_target_language=include_lang,
             )
             input_ids = input_ids.to(device)
-            inputs_embeds = model.get_input_embeddings()(input_ids)
+            current_embeds = model.get_input_embeddings()(input_ids)
 
             if prompt_hidden is not None:
                 prompt_start = input_ids.shape[1] - prompt_latent_tokens
-                inputs_embeds[:, prompt_start:, :] = prompt_hidden.to(dtype=inputs_embeds.dtype)
+                current_embeds[:, prompt_start:, :] = prompt_hidden.to(dtype=current_embeds.dtype)
+                del prompt_hidden
 
             if speaker_position is not None:
                 if spk_emb is None:
-                    inputs_embeds[:, speaker_position, :].zero_()
+                    current_embeds[:, speaker_position, :].zero_()
                 else:
                     se = spk_emb.to(device=device, dtype=dtype)
                     if se.ndim == 1:
                         se = se.unsqueeze(0)
-                    inputs_embeds[:, speaker_position, :] = model.spk_head(se)
+                    current_embeds[:, speaker_position, :] = model.spk_head(se)
 
             latent_history = torch.zeros(
                 1,
@@ -386,31 +462,39 @@ class MingRunner:
 
             past_key_values = None
             offset = 0
-            generated: list[Any] = []
+            generated_steps = 0
             pending_stream: list[Any] = []
+            quick_start = stream_chunk_steps == 6 and device.type == "cuda"
+            opening = iter(_OPENING_BLOCKS if quick_start else ())
+            block_steps = next(opening, stream_chunk_steps)
+            initial_pcm = b""
+            started_at = time.perf_counter()
             vae_kv = None
             vae_state = (None, None, None)
 
+            # Ming consumes the final normalized hidden state, not vocabulary
+            # logits. Keep the full forward for unknown loaders and MTP models.
+            decoder = _speech_decoder(model.model)
+            if self.stage in ("warmup", "reference"):
+                self._stage("prefill")
+            forward = model.model if decoder is None else decoder
             if is_base_protocol:
                 attention_mask = torch.ones(input_ids.shape, device=device)
                 position_ids = (attention_mask.cumsum(-1) - 1).masked_fill_(attention_mask == 0, 1)
 
             with autocast_ctx():
-                current_embeds = inputs_embeds
-                decode_iterations = max_decode_steps if old_shift_decode else max_decode_steps + 1
-
-                for _ in range(decode_iterations):
+                for _ in range(max_decode_steps):
                     if cancel_event.is_set():
                         return
                     current_length = current_embeds.shape[1]
                     if is_base_protocol:
-                        outputs = model.model(
+                        outputs = forward(
                             attention_mask=attention_mask,
                             position_ids=position_ids,
                             inputs_embeds=current_embeds,
                             past_key_values=past_key_values,
                             use_cache=True,
-                            output_hidden_states=True,
+                            output_hidden_states=decoder is None,
                             return_dict=True,
                         )
                     else:
@@ -418,25 +502,27 @@ class MingRunner:
                             offset, offset + current_length, device=device, dtype=torch.long
                         )
                         position_ids = cache_position.unsqueeze(0)
-                        outputs = model.model(
+                        outputs = forward(
                             inputs_embeds=current_embeds,
                             position_ids=position_ids,
                             cache_position=cache_position,
                             past_key_values=past_key_values,
                             use_cache=True,
-                            output_hidden_states=True,
+                            output_hidden_states=decoder is None,
                             return_dict=True,
                         )
-                    hidden = outputs.hidden_states[-1][:, -1:, :]
-                    generated_steps = len(generated)
-                    stop_p = 0.0
-                    if not old_shift_decode:
+                    hidden = (outputs.hidden_states[-1] if decoder is None else outputs.last_hidden_state)[:, -1:, :]
+                    past_key_values = outputs.past_key_values
+                    del outputs
+                    # Reading a CUDA scalar synchronizes the CPU. Before the
+                    # minimum duration this probability cannot affect output.
+                    if not old_shift_decode and generated_steps >= min_decode_steps:
                         stop_p = model.stop_head(hidden).softmax(dim=-1)[0, 0, 1].float().item()
-                        if generated_steps >= min_decode_steps and stop_p > stop_threshold:
+                        if stop_p > stop_threshold:
                             break
-                    if generated_steps >= max_decode_steps:
-                        break
 
+                    if generated_steps == 0 and self.stage == "prefill":
+                        self._stage("flow")
                     sampled = model.flowloss.sample(
                         hidden,
                         latent_history,
@@ -451,10 +537,11 @@ class MingRunner:
                     )
                     if isinstance(sampled, tuple):
                         sampled = sampled[0]
-                    generated.append(sampled)
+                    generated_steps += 1
+                    if generated_steps == 1 and self.stage == "flow":
+                        self._stage("decode")
                     pending_stream.append(sampled)
 
-                    past_key_values = outputs.past_key_values
                     offset += current_length
                     current_embeds = model.linear_proj_audio(sampled)
                     if history_size == patch_size:
@@ -463,55 +550,69 @@ class MingRunner:
                         latent_history[:, :-patch_size, :] = latent_history[:, patch_size:, :].clone()
                         latent_history[:, -patch_size:, :] = sampled
 
-                    generated_steps = len(generated)
                     if is_base_protocol:
                         position_ids = (position_ids[0][-1] + 1).view(1, -1)
                         attention_mask = torch.ones(current_embeds.shape[0], 1, device=current_embeds.device)
 
-                    should_stop = False
-                    if old_shift_decode:
+                    if old_shift_decode and generated_steps >= min_decode_steps:
                         stop_p = model.stop_head(hidden).softmax(dim=-1)[0, 0, 1].float().item()
-                        if generated_steps >= min_decode_steps and stop_p > stop_threshold:
-                            should_stop = True
+                        if stop_p > stop_threshold:
+                            break
 
-                    if should_stop:
-                        break
-
-                    # Keep at least 1 step buffered until generation finishes so the final
-                    # chunk always invokes decode(..., last_chunk=True) to flush ISTFT tail.
-                    if stream_chunk_steps > 0 and len(pending_stream) > stream_chunk_steps:
-                        chunk_latents = torch.cat(pending_stream[:stream_chunk_steps], dim=1)
-                        pending_stream = pending_stream[stream_chunk_steps:]
+                    # Always leave material for last_chunk=True to flush the
+                    # ISTFT tail. Old-shift has already tested the stop head.
+                    # Unshifted can stop before the next sample once minimum
+                    # length is reached, so only then hold one extra step.
+                    may_end = generated_steps >= max_decode_steps or (
+                        not old_shift_decode and generated_steps >= min_decode_steps
+                    )
+                    available = len(pending_stream) - int(may_end)
+                    if block_steps and available >= block_steps:
+                        chunk_latents = torch.cat(pending_stream[:block_steps], dim=1)
+                        del pending_stream[:block_steps]
+                        block_steps = next(opening, stream_chunk_steps)
                         wav_np, vae_state, vae_kv = self._decode_vae_chunk(
                             chunk_latents, kv=vae_kv, state=vae_state, last_chunk=False, autocast_ctx=autocast_ctx
                         )
+                        del chunk_latents
                         if cancel_event.is_set():
                             return
                         pcm = _pcm16_bytes(wav_np)
                         if pcm:
-                            yield pcm
+                            if quick_start:
+                                quick_start = False
+                                if time.perf_counter() - started_at > generated_steps * _STEP_SECONDS:
+                                    # Even before playback speed-up, generation is
+                                    # falling behind real time. Restore the normal
+                                    # six-step reserve and avoid extra decoder calls.
+                                    initial_pcm = pcm
+                                    opening = iter(())
+                                    block_steps = stream_chunk_steps
+                                    continue
+                            yield initial_pcm + pcm
+                            initial_pcm = b""
 
             if cancel_event.is_set():
                 return
-            if not generated:
+            if not generated_steps:
                 raise RuntimeError("Ming-3.0-tts-tiny 未生成任何音频帧")
 
+            # The speech backbone is done. Do not keep its KV cache allocated
+            # while the VAE decodes a potentially long final waveform.
+            del past_key_values, current_embeds, hidden
+            tail_latents = torch.cat(pending_stream, dim=1)
+            pending_stream.clear()
             if stream_chunk_steps > 0:
-                if pending_stream:
-                    tail_latents = torch.cat(pending_stream, dim=1)
-                    wav_np, vae_state, vae_kv = self._decode_vae_chunk(
-                        tail_latents, kv=vae_kv, state=vae_state, last_chunk=True, autocast_ctx=autocast_ctx
-                    )
-                    pcm = _pcm16_bytes(wav_np)
-                    if pcm:
-                        yield pcm
+                wav_np, vae_state, vae_kv = self._decode_vae_chunk(
+                    tail_latents, kv=vae_kv, state=vae_state, last_chunk=True, autocast_ctx=autocast_ctx
+                )
+                pcm = initial_pcm + _pcm16_bytes(wav_np)
             else:
-                all_latents = torch.cat(generated, dim=1)
                 with autocast_ctx():
-                    wav_t = model.audio.infer_from_latent(all_latents).float()
+                    wav_t = model.audio.infer_from_latent(tail_latents).float()
                 pcm = _pcm16_bytes(wav_t.detach().cpu().squeeze().numpy())
-                if pcm:
-                    yield pcm
+            if pcm and not cancel_event.is_set():
+                yield pcm
 
 
 def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instance: str = "", token: str = ""):
@@ -565,14 +666,17 @@ def make_handler(runner: MingRunner, shutdown_event: threading.Event, *, instanc
 
         def do_GET(self) -> None:
             if self.path == "/health":
+                stage = getattr(runner, "stage", "")
                 if runner.load_error:
-                    self._send_json(500, {"ok": False, "ready": False, "error": runner.load_error})
+                    self._send_json(500, {"ok": False, "ready": False, "error": runner.load_error,
+                                          "stage": stage})
                 else:
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "ready": runner.ready,
+                            "stage": stage,
                             "sample_rate": runner.sample_rate,
                             "compile_flow": runner.compile_flow,
                             **({"instance": instance} if instance else {}),
@@ -707,6 +811,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     instance = token = ""
+    startup = {}
     if args.managed:
         startup = json.load(sys.stdin.buffer)
         instance, token = startup.get("instance"), startup.get("token")
@@ -724,6 +829,10 @@ def main(argv: list[str] | None = None) -> int:
         optimize=not args.no_optimize,
         warmup_ref_audio=args.warmup_ref_audio,
         warmup_ref_text=args.warmup_ref_text,
+        warmup_speaker_audio=startup.get("speaker_ref_audio", ""),
+        warmup_instruction=startup.get("instruction", ""),
+        warmup_mode=startup.get("mode", ""),
+        warmup_target_language=startup.get("target_language", "Chinese"),
     )
     shutdown_event = threading.Event()
     handler = make_handler(runner, shutdown_event, instance=instance, token=token)
@@ -736,7 +845,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ming-tiny] ready on http://{args.host}:{args.port}", file=sys.stderr, flush=True)
         except Exception as err:
             runner.load_error = _error_code(err)
-            print(f"[ming-tiny] load failed: {runner.load_error}", file=sys.stderr, flush=True)
+            print(f"[ming-tiny] load failed: {runner.load_error} stage={runner.stage} "
+                  f"elapsed={time.perf_counter() - runner._started:.2f}s", file=sys.stderr, flush=True)
 
     threading.Thread(target=_loader, daemon=True).start()
     try:

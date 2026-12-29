@@ -2,18 +2,21 @@
 import asyncio
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
+import json
 import re
 
 from . import plugins
 from .asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_for
 from .attachments import prepare as prepare_attachments
-from .audio_frontend import CPUAudioFrontend, EnergyVAD, ParaformerSherpaStreamingASR, SileroSherpaVAD
 from .controller import OutdoorWindow, SessionController
-from .channel_api import capabilities, validate_audience
+from .channel_api import ChannelReady, capabilities, validate_audience
 from .channel_settings import EFFORTS, PROVIDERS, asr_command_targets, asr_name, provider_name
 from .engines import Driver, Engines, Speech
 from .models import CaptureSource, PlaybackSink, ProfileConfig, TurnEnvelope, VoiceState
 from .voice_protocol import VoiceControlResult
+
+REALTIME_ONLY = "插话打断和户外模式仅适用于实时通话，此渠道不支持。"
+REALTIME_SWITCHES = {"barge", "outdoor_enabled"}
 
 STATUS = {
     VoiceState.IDLE: "等待说话",
@@ -25,7 +28,16 @@ STATUS = {
 }
 
 
+def _channel_audio(channel):
+    # Recorded clips support ASR/TTS without signalling live call presence to extensions.
+    return getattr(channel, "voice_active", True) or getattr(channel, "voice_messages_active", False)
+
+
 def frontend_models(audio):
+    # Keep NumPy and the optional recognizers out of text sessions. This
+    # factory runs on a worker before the first live packet can arrive.
+    from .audio_frontend import EnergyVAD, ParaformerSherpaStreamingASR, SileroSherpaVAD
+
     vad = (SileroSherpaVAD(audio["vad"]) if audio.get("vad") else
            EnergyVAD(float(audio.get("threshold", 0.018))))
     aux = ParaformerSherpaStreamingASR(audio["partial_asr"]) if audio.get("partial_asr") else None
@@ -41,6 +53,7 @@ class _TranscriptOnly:
 
 class Conversation:
     external = False
+    realtime = True
 
     def __init__(self, runtime, request, *, access=None):
         self.runtime = runtime
@@ -95,23 +108,26 @@ class Conversation:
     def _initial_agent(self, key):
         spec = self.request["agent"]
         panel = self.channel_panel
-        if not panel or spec.get("name") not in ("cli", "chat_api"):
+        if not self.external or spec.get("name") not in ("cli", "chat_api"):
             return spec
         options = spec.get("options", {})
         provider = options.get("provider") or "codex" if spec["name"] == "cli" else ""
         if spec["name"] == "cli":
-            saved = self.request.get("cli_presets", {}) if panel.use_presets else {}
+            saved = self.request.get("cli_presets", {}) if panel and panel.use_presets else {}
+            window = self.request.get("codex_window")
             for name in PROVIDERS:
                 settings = {k: v for k, v in saved.get(name, {}).items()
                             if k in ("executable", "model", "models", "model_aliases", "effort")}
-                scoped = panel.scoped(key, name, settings)
+                if name == "codex" and type(window) is int and 0 < window < 2**63:
+                    settings["args"] = json.dumps(["-c", f"model_context_window={window}"])
+                scoped = panel.scoped(key, name, settings) if panel else settings
                 if scoped:
                     self._presets[key, name] = scoped
-            if panel.provider and panel.provider != provider and provider != "custom":
+            if panel and panel.provider and panel.provider != provider and provider != "custom":
                 self._presets[key, provider] = panel.scoped(key, provider, options)
                 provider = panel.provider
                 options = dict(self._presets.get((key, provider), {}), provider=provider, cwd=options.get("cwd", ""))
-        return dict(spec, options=panel.scoped(key, provider, options))
+        return dict(spec, options=panel.scoped(key, provider, options)) if panel else spec
 
     def update_breeze_reference(self, options):
         """Change the next utterance without replacing the shared server."""
@@ -148,12 +164,13 @@ class Conversation:
         aliases = tuple(s.strip() for s in re.split("[,，、]", self.audio.get("aliases", "")) if s.strip())
         self.controller = SessionController(
             chunk_asr=self._decode, asr_engine_token=lambda: id(self.asr),
+            preview_asr=lambda: getattr(self.asr, "supports_tail_preview", False) is True,
             asr_protocol=self._asr_protocol, asr_skill=self._asr_skill,
             profiles=self.profiles,
             drivers=self.drivers, driver_for_profile=self.drivers.__getitem__,
             tts=self.speech, output=self.output, sample_cursor=self.output.position,
             speech_available=lambda: bool(self.tts and not self.muted and (
-                (getattr(self.channel, "voice_active", True) and getattr(self.channel, "can_speak", True))
+                (_channel_audio(self.channel) and getattr(self.channel, "can_speak", True))
                 if self.external else not self.runtime.dictating)), aliases=aliases,
             command_targets=self._targets, extensions=self.extensions,
             channel_label=plugins.label("channel", self.request["channel"]["name"]) if self.external else "桌面",
@@ -172,10 +189,12 @@ class Conversation:
 
     async def _start_frontend(self):
         vad, aux = await asyncio.to_thread(frontend_models, self.audio)
+        from .audio_frontend import CPUAudioFrontend
+
         source = CaptureSource.CHANNEL_VOICE if self.external else CaptureSource.MICROPHONE
         frontend = CPUAudioFrontend(
             self.controller, vad=vad, streaming_asr=aux, outdoor=self.outdoor, source=source,
-            allow_barge_in=self.request.get("barge", True),
+            allow_barge_in=self.realtime and self.request.get("barge", True),
         )
         frontend.start()
         self.frontend = frontend
@@ -258,8 +277,9 @@ class Conversation:
                   asr_engine="" if self.asr_unloaded else self.request.get("asr", {}).get("name", ""),
                   asr_choices=list(self.request.get("asr_choices", {})),
                   voice=bool(not self.external or getattr(self.channel, "voice_enabled", False)),
+                  realtime=self.realtime,
                   listening=bool(self.frontend), tts=bool(self.tts and not self.muted),
-                  outdoor_enabled=self.outdoor.enabled, barge=self.request.get("barge", True),
+                  outdoor_enabled=self.outdoor.enabled, barge=self.realtime and self.request.get("barge", True),
                   applied=applied)
 
     async def adjust(self, scope, field, value):
@@ -323,6 +343,9 @@ class Conversation:
     async def _command(self, turn, command):
         async with self._changes:
             try:
+                if not self.realtime and command.settings_patch and command.settings_patch.keys() <= REALTIME_SWITCHES:
+                    self.emit("notice", text=REALTIME_ONLY)
+                    return VoiceControlResult(REALTIME_ONLY)
                 result = await self._apply_command(turn, command.settings_patch)
                 self._announce()
                 return result
@@ -490,7 +513,10 @@ class Conversation:
                     self.output.enqueue(dict(type="barge", enabled=enabled))
         if "outdoor_enabled" in patch:
             self.outdoor.enabled = patch["outdoor_enabled"]
-            self.outdoor.refresh()
+            if self.frontend:
+                self.frontend.refresh_outdoor()
+            else:
+                self.outdoor.refresh()
             self.audio["outdoor"] = self.outdoor.enabled
             changed["audio"] = self.audio
         if "asr" in changed:
@@ -550,7 +576,7 @@ class Conversation:
         async with self._tts_change:
             if self._closing:
                 raise RuntimeError("频道连接已变化，请重试语音合成操作。")
-            if (spec is not None and not self.tts_unloaded and self.request.get("tts") == spec
+            if (spec is not None and not self.tts_unloaded and plugins.same_model_spec(self.request.get("tts"), spec)
                     and self.tts is not None and (engine is None or self.tts is engine)):
                 self.speech.set_skill(spec["name"], skill)
                 return  # Loading the current selection must not cut off a reply.
@@ -607,6 +633,17 @@ class Conversation:
         if self.controller:
             await self.controller.stop()
 
+    async def _wait_channel_status(self, ready, connected):
+        change = asyncio.create_task(self.controller.wait_for_state_change(VoiceState.IDLE))
+        connection = asyncio.create_task((ready.disconnected if connected else ready).wait())
+        try:
+            done, _ = await asyncio.wait((change, connection), return_when=asyncio.FIRST_COMPLETED)
+            return change not in done or change.result()
+        finally:
+            change.cancel()
+            connection.cancel()
+            await asyncio.gather(change, connection, return_exceptions=True)
+
     async def _status(self):
         previous = None
         while True:
@@ -614,19 +651,29 @@ class Conversation:
             label = STATUS[state]
             if self.external and state == VoiceState.IDLE:
                 ready = getattr(self.channel, "ready", None)
-                label = "渠道连接中" if isinstance(ready, asyncio.Event) and not ready.is_set() else "渠道已连接"
+                connected = not isinstance(ready, asyncio.Event) or ready.is_set()
+                label = "渠道已连接" if connected else "渠道连接中"
             if self.frontend and self.frontend.partial_text and state == VoiceState.LISTENING:
                 label += " · " + self.frontend.partial_text[-36:]
             if label != previous:
                 self.emit("state", text=label)
                 previous = label
             await asyncio.sleep(0.08)
+            # Partial text and third-party channel readiness can change within
+            # one state. Other labels need no polling after the rate limit.
+            if self.external and state == VoiceState.IDLE:
+                if isinstance(ready, ChannelReady) and not await self._wait_channel_status(ready, connected):
+                    return
+            elif state != VoiceState.LISTENING:
+                if not await self.controller.wait_for_state_change(state):
+                    return
 
     async def interact(self):
         if not self.needs_voice:
             await self.controller.submit_desktop(self.request["text"])
             while self.controller.active_turn:
-                await asyncio.sleep(0.015)
+                if not await self.controller.wait_for_state_change(self.controller.state):
+                    break
             if self.output.failure:
                 raise RuntimeError(self.output.failure)
             return "回复完成"
@@ -672,6 +719,8 @@ class ChannelSession(Conversation):
                 self._announce()
 
     async def _apply_command(self, turn, patch):
+        if not self.realtime and REALTIME_SWITCHES.intersection(patch):
+            raise ValueError(REALTIME_ONLY)
         if "asr_engine" not in patch:
             return await super()._apply_command(turn, patch)
         # adjust(), voice commands and !asr already hold _changes. Use the
@@ -744,6 +793,7 @@ class ChannelSession(Conversation):
     def __init__(self, runtime, request, *, access=None):
         super().__init__(runtime, request, access=access)
         self.texts = asyncio.Queue()
+        self._recordings = 0
         self._resolving = None
         self._epoch = 0
         self._posts = {}
@@ -763,11 +813,15 @@ class ChannelSession(Conversation):
                 raise ValueError("此渠道只提供发送功能。请在输入框写好文字后点击发送到渠道。")
             spec = self.request["channel"]
             self.features = capabilities(channel, spec["name"])
+            self.realtime = getattr(channel, "realtime", True) is not False
+            if not self.realtime:
+                self.outdoor.enabled = False
+                self.outdoor.refresh()
             self._needs_ready = bool(self.features & {"ready", "post", "extensions"})
             self._receive_only = not self.request["agent"].get("name")
             if hasattr(channel, "receive_only"):
                 channel.receive_only = self._receive_only
-            if hasattr(channel, "barge"):
+            if self.realtime and hasattr(channel, "barge"):
                 channel.barge = self.request.get("barge", True)
             self.profiles = getattr(channel, "profiles", None) or {"channel": ProfileConfig("channel", "channel")}
             self._routes = {p.channel_id for p in self.profiles.values()}
@@ -782,7 +836,7 @@ class ChannelSession(Conversation):
                 if "extensions" not in self.features:
                     raise ValueError("该渠道未提供扩展所需的用户验证和投递回执")
                 if not self._builtin_discord:
-                    validate_audience(channel, self.profiles, spec.get("options", {}))
+                    validate_audience(channel, self.profiles, spec.get("options", {}), name=spec["name"])
                 self.request.setdefault("extensions", {})
                 from .extension_host import ExtensionHost
                 self.output.extensions = self.extensions = ExtensionHost(self)
@@ -865,14 +919,52 @@ class ChannelSession(Conversation):
 
     async def interrupt(self):
         self._epoch += 1
+        channel = getattr(self, "channel", None)
+        if getattr(channel, "reply_anchors", False) and hasattr(channel, "cancel_replies"):
+            channel.cancel_replies()
         if self._resolving:
             self._resolving.cancel()
         await super().interrupt()
+
+    async def _recording(self, event):
+        # Keep the listener free for playback feedback, receipts and !stop.
+        # Live RTP can reopen a turn in FINALIZING_ASR, a new recording cannot.
+        while self.controller.notice_idle_key is None:
+            state = self.controller.state
+            if state == VoiceState.IDLE:
+                # Reset and deferred text can temporarily fence an idle session.
+                await asyncio.sleep(.02)
+            elif not await self.controller.wait_for_state_change(state):
+                return
+        async with self._changes:
+            if not self.frontend:
+                self.emit("notice", text="未启用语音识别，无法处理收到的语音条。请先选择并加载识别引擎。")
+                return
+            await self.frontend.feed_recording(event["frames"])
+            turn = self.controller.active_turn
+            if turn and turn.capture_source == CaptureSource.CHANNEL_VOICE:
+                self.output.bind_input(turn, event["id"])
+
+    async def _resolve_input(self, operation):
+        self._resolving = asyncio.create_task(operation)
+        try:
+            return await self._resolving
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return None
+        finally:
+            self._resolving = None
 
     async def _text_events(self):
         # File transfers preserve text order but never stall voice packets, feedback or !stop.
         while True:
             epoch, channel, event = await self.texts.get()
+            if event["type"] == "recording":
+                self._recordings -= 1
+                if epoch == self._epoch:
+                    await self._resolve_input(self._recording(event))
+                continue
             if epoch != self._epoch:
                 continue
             if not self.request["agent"].get("name"):
@@ -883,21 +975,14 @@ class ChannelSession(Conversation):
             if not event.get("attachments"):
                 body = (event.get("text") or "").strip()
                 if not body or (not event.get("forwarded") and await self._channel_command(
-                        channel, body, event.get("scope"))):
+                        channel, body, event.get("scope"), reply_to=event.get("id"))):
                     continue
-            self._resolving = asyncio.create_task(prepare_attachments(
+            result = await self._resolve_input(prepare_attachments(
                 event, getattr(self.channel, "attachment_mode", "summary"),
                 getattr(self.channel, "attachment_folder", ""), self._attachment_source))
-            try:
-                text, paths, warnings = await self._resolving
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
+            if result is None or epoch != self._epoch:
                 continue
-            finally:
-                self._resolving = None
-            if epoch != self._epoch:
-                continue
+            text, paths, warnings = result
             for warning in warnings:
                 self.emit("notice", text=warning)
             # A panel reset runs on the control pipe, concurrently with this inbox.
@@ -907,12 +992,13 @@ class ChannelSession(Conversation):
                 if epoch != self._epoch:
                     continue
                 self.emit("transcript", text=text)
-                await self.controller.submit_text(channel, text, has_attachments=bool(event.get("attachments")),
+                turn = await self.controller.submit_text(channel, text, has_attachments=bool(event.get("attachments")),
                                                   attachment_paths=paths, message_id=event.get("id"),
                                                   quoted_reply_id=event.get("reply_id"),
                                                   authored=event.get("text") or "", forwarded=bool(event.get("forwarded")),
                                                   owner_direct="owner" in self.features
                                                   and not event.get("scope") and not event.get("forwarded"))
+                self.output.bind_input(turn, event.get("id"))
 
     def _post_result(self, key, delivered=False, text="渠道未确认送达，请核对原频道后再决定是否重发。"):
         timer = self._posts.pop(key, None)
@@ -936,6 +1022,7 @@ class ChannelSession(Conversation):
         self.output.enqueue(dict(type="text", channel=self._default_channel, text=text, id=key))
 
     async def _listen(self):
+        frames = []
         async with aclosing(self.channel.events()) as events:
             async for event in events:
                 kind = event["type"]
@@ -991,13 +1078,30 @@ class ChannelSession(Conversation):
                                 await self.controller.stop(turn_id=turn.turn_id, gen_id=turn.playback_gen_id)
                     elif self.frontend:
                         self.frontend.start()
-                        self.outdoor.refresh()
+                        self.frontend.refresh_outdoor()
                     if event.get("message"):
                         self.emit("notice", text=event["message"])
-                elif kind == "audio" and self.frontend and getattr(self.channel, "voice_active", True):
-                    await self.frontend.feed_pcm(event["pcm"])
-                elif kind == "commit":
-                    await self.commit()
+                elif kind in ("audio", "commit") and event.get("recorded"):
+                    if kind == "audio":
+                        frames.append(event["pcm"])
+                        continue
+                    if not self.frontend:
+                        self.emit("notice", text="未启用语音识别，无法处理收到的语音条。请先选择并加载识别引擎。")
+                    elif self._recordings >= 32:
+                        self.emit("notice", text="语音条排队已满，请稍后重发。")
+                    elif frames:
+                        self._recordings += 1
+                        self.texts.put_nowait((self._epoch, channel, dict(type="recording", frames=frames, id=event["id"])))
+                    frames = []
+                elif kind in ("audio", "commit"):
+                    if kind == "commit":
+                        await self.commit()
+                    elif self.frontend and _channel_audio(self.channel):
+                        await self.frontend.feed_pcm(event["pcm"])
+                    if event.get("id") and getattr(self.channel, "reply_anchors", False):
+                        turn = self.controller.active_turn
+                        if turn and turn.capture_source == CaptureSource.CHANNEL_VOICE:
+                            self.output.bind_input(turn, event["id"])
                 elif kind == "interrupt":
                     await self.interrupt()
                 elif kind == "reaction":
@@ -1005,7 +1109,7 @@ class ChannelSession(Conversation):
                 else:
                     await self.output.feedback(event)
 
-    def _panel(self, channel):
+    def _panel(self, channel, *, reply_to=None):
         # Components operate on the selection displayed in the card. Text
         # commands continue to address the channel the user typed them in.
         scope = self._selection()
@@ -1036,12 +1140,13 @@ class ChannelSession(Conversation):
         from .plugins import label
         state = dict(agent=spec["name"], shared=bool(self.channel_panel and self.channel_panel.shared),
                      voice=bool(getattr(self.channel, "voice_enabled", False)),
+                     realtime=self.realtime,
                      listening=self.frontend is not None, muted=self.muted or self.tts_unloaded, origin=other,
                      asrLabel=label("asr", active) if active else "",
                      synthesizer=label("tts", self.request["tts"]["name"]) if self.tts else "",
                      outdoor=self.frontend.outdoor_status() if self.frontend else None)
         if "panel" not in self.features:
-            self.output.enqueue(dict(type="text", channel=channel, text=summary))
+            self.output.enqueue(dict(type="text", channel=channel, text=summary), reply_to=reply_to)
             return
         self.output.enqueue(dict(type="panel", channel=channel, text=summary, scope=scope, state=state,
                                  profiles=list(self.profiles), labels=labels, models=models, providers=providers,
@@ -1050,7 +1155,7 @@ class ChannelSession(Conversation):
                                  presets=list(presets), presetLabels=presets,
                                  selected=dict(profiles=selected, providers=scope["provider"], asr=active,
                                                models=options.get("model", ""), efforts=options.get("effort", "")),
-                                 outdoor=self.outdoor.enabled, barge=self.request.get("barge", True)))
+                                 outdoor=self.outdoor.enabled, barge=self.realtime and self.request.get("barge", True)))
 
     def _setting(self, name, value):
         command = name.casefold()
@@ -1089,7 +1194,7 @@ class ChannelSession(Conversation):
             return {}
         return None
 
-    async def _channel_command(self, channel, text, scope=None):
+    async def _channel_command(self, channel, text, scope=None, *, reply_to=None):
         if not text.startswith(("!", "！")) or "commands" not in self.features:
             return False
         parts = text[1:].split(maxsplit=1)
@@ -1101,13 +1206,17 @@ class ChannelSession(Conversation):
             return True
         async with self._changes:
             if name.casefold() in ("panel", "status") or (scope is not None and scope != self._selection()):
-                self._panel(channel)
+                self._panel(channel, reply_to=reply_to)
+                return True
+            if not self.realtime and name.casefold() in ("bargein", "outdoor"):
+                self.output.enqueue(dict(type="text", channel=channel, text=REALTIME_ONLY), reply_to=reply_to)
                 return True
             patch = self._setting(name, value)
             if patch is None and scope is None:
                 return False
             if not patch:
-                self.output.enqueue(dict(type="text", channel=channel, text="未识别该选项，请使用 !panel 查看可用设置。"))
+                self.output.enqueue(dict(type="text", channel=channel, text="未识别该选项，请使用 !panel 查看可用设置。"),
+                                    reply_to=reply_to)
                 return True
             target = self.profiles[scope["profile"]] if scope is not None else origin
             turn = TurnEnvelope("control", 0, CaptureSource.CHANNEL_TEXT, target.profile_id,
@@ -1122,7 +1231,8 @@ class ChannelSession(Conversation):
                 self._announce()
             except Exception as error:
                 self.emit("notice", text=str(error))
-                self.output.enqueue(dict(type="text", channel=channel, text="设置未完成，请检查 Voice 面板。"))
+                self.output.enqueue(dict(type="text", channel=channel, text="设置未完成，请检查 Voice 面板。"),
+                                    reply_to=reply_to)
                 return True
-            self._panel(channel)
+            self._panel(channel, reply_to=reply_to)
         return True

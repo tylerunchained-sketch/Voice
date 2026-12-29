@@ -158,6 +158,8 @@ def _validate_saved(key, value):
             validate(schema("reading")["snippets"], json.loads(value))
         elif key == "t3/projects":
             validate(schema("t3")["projects"], json.loads(value))
+        elif key == "t3/reply_mode":
+            validate(schema("t3")["reply_mode"], value)
         elif key in ("audio", "dictation"):
             _validate_options(key, _object(value))
         elif key == "cli/presets":
@@ -180,7 +182,7 @@ def _read_backup(settings, name):
         raise ValueError("请提供上次修改返回的 undo_id。")
     data = json.loads((backup_directory(settings) / (name + ".json")).read_bytes())
     allowed = set(SWITCHES) | {"agent", "channel", "tts", "asr", "volume", "speed", "t3/launcher",
-                               "t3/projects", "audio", "dictation", "cli/presets", "snippets"}
+                               "t3/projects", "t3/reply_mode", "audio", "dictation", "cli/presets", "snippets"}
     before, after = data["before"], data["after"]
     if (not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys()
             or any(key not in allowed and not re.fullmatch(r"options/(?:tts|asr|agent|channel|channel_access|extension)/[^/\\]+", key)

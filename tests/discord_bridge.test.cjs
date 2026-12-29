@@ -8,7 +8,7 @@ const { createRequire } = require("node:module");
 const entry = require.resolve("../voice/bridge/bridge.cjs");
 const { VoiceReceiver, VoiceConnectionStatus, EndBehaviorType } = createRequire(entry)("@discordjs/voice");
 const { Bridge } = require(entry);
-const { FRAME_BYTES } = require("../voice/bridge/audio.cjs");
+const { codec, FRAME_BYTES } = require("../voice/bridge/audio.cjs");
 const { MUTE_MS, SETUP_TIMEOUT_MS } = require("../voice/bridge/media.cjs");
 const { Clock } = require("./discord_helpers.cjs");
 
@@ -339,6 +339,52 @@ test("selected voice follows the user, binds only their receiver, and commits on
   assert.equal(s.events.at(-1).active, false);
   assert.equal(conn.state.status, VoiceConnectionStatus.Destroyed);
   assert.equal(s.clock.jobs.size, 0);
+});
+
+test("fragmented speech preserves 48 kHz treble and every Opus packet through SDK dispatch", async t => {
+  const s = await fixture(t, { voice: "4" }, { inside: true });
+  const pcm = Buffer.alloc(20 * FRAME_BYTES + 4 * 137);
+  for (let i = 0; i < pcm.length / 4; i++) {
+    const phase = 2 * Math.PI * i / 48000;
+    const sample = Math.round(9000 * Math.sin(400 * phase) + 4000 * Math.sin(9000 * phase));
+    pcm.writeInt16LE(sample, i * 4);
+    pcm.writeInt16LE(sample, i * 4 + 2);
+  }
+  // Leave the 24 kHz interpolator's 16-sample lookahead for the final flush.
+  let start = 0;
+  for (const end of [5 * FRAME_BYTES - 128, 13 * FRAME_BYTES + 12, pcm.length - 128, pcm.length]) {
+    s.bridge.receive({ type: "pcm", gen: 1, pcm: pcm.subarray(start, end).toString("base64") });
+    start = end;
+    s.clock.advance(20);
+  }
+  s.bridge.receive({ type: "end", gen: 1 });
+  s.clock.advance(600);
+  const packets = s.connections[0].played;
+  const count = Math.ceil(pcm.length / FRAME_BYTES);
+  assert.equal(packets.length, count + 5);
+  assert.equal(s.events.at(-1).ms, pcm.length / 192);
+
+  const encoder = codec(), decoder = codec();
+  try {
+    let re = 0, im = 0;
+    for (let i = 0; i < count; i++) {
+      const frame = Buffer.alloc(FRAME_BYTES);
+      pcm.copy(frame, 0, i * FRAME_BYTES, (i + 1) * FRAME_BYTES);
+      assert.deepEqual(packets[i], encoder.encode(frame, 960));
+      const decoded = decoder.decode(packets[i]);
+      if (i === 0 || i === count - 1) continue; // Skip codec startup and final padding.
+      for (let j = 0; j < 960; j++) {
+        const phase = 2 * Math.PI * 9000 * j / 48000;
+        re += decoded.readInt16LE(j * 4) * Math.cos(phase);
+        im += decoded.readInt16LE(j * 4) * Math.sin(phase);
+      }
+    }
+    const amplitude = 2 * Math.hypot(re, im) / ((count - 2) * 960);
+    assert.ok(amplitude > 2000, `9 kHz amplitude dropped to ${amplitude}`);
+  } finally {
+    encoder.delete();
+    decoder.delete();
+  }
 });
 
 test("offline SDK receiver accepts real Opus from bridge playback, obeys barge setting and ignores old links", async t => {

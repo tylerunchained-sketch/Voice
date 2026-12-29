@@ -5,7 +5,7 @@ import unicodedata
 from datetime import datetime
 
 from voice.tts_skill import PLAIN_PROTOCOL, TTSProtocol
-from voice.voice_protocol import VoiceProtocolParser, _ABBREVIATION
+from voice.voice_protocol import VoiceProtocolParser, _ABBREVIATION, _OPENING_CLAUSE
 
 
 DAILY_GUIDANCE = (
@@ -294,6 +294,7 @@ _INLINE = re.compile(
     r"\([^()\n<>]*\)|（[^（）\n<>]*）", re.I)
 _SPECIAL = re.compile(rf"{_LOCAL.pattern}|[<>\[\]*_\x60~()（）“”「」『』]", re.I)
 _END = re.compile(r"[。！？!?\n]|\.(?=\s|$|[\u3400-\u9fff])")
+_FILLERS = "嗯好啊哦啦呀"
 
 
 def _mask(text, *, streaming=False, protocol: TTSProtocol | None = None):
@@ -366,7 +367,7 @@ def _keep_answer(sentence, mask, *, view_claims=(), protocol: TTSProtocol | None
         rest = rest[:-1] + (sentence[end-1:] if end and sentence[end-1] in "。！？.!?\n" else "")
     if _has_fragment(rest, protocol=protocol):
         return ""
-    return rest if rest.strip("嗯好啊哦啦呀，,。！？.!? ") else ""
+    return rest if rest.strip(_FILLERS + "，,。！？.!? ") else ""
 
 
 def _salvage(raw, *, view_claims=(), protocol: TTSProtocol | None = None):
@@ -516,7 +517,7 @@ def _pending_control(view):
     )
 
 
-def _spoken_prefix(raw, *, protocol: TTSProtocol | None = None):
+def _spoken_prefix(raw, *, protocol: TTSProtocol | None = None, opening=False):
     """Find a stable cut outside markup. Review all three renderings before release."""
     mask = _mask(raw, streaming=True, protocol=protocol)
     stops = list(_stops(mask))
@@ -531,8 +532,14 @@ def _spoken_prefix(raw, *, protocol: TTSProtocol | None = None):
             # unsupported receipt is removed. It isn't a useful cut anyway.
             start = max((stop for stop in stops if stop < end), default=0)
             clause = part[start:]
-            if (sum(1 if c.isascii() else 3 for c in clause) < 30
-                    or any(_pending_control(v) for v in _views(clause, protocol=protocol))):
+            if opening and _OPENING_CLAUSE.fullmatch(part.strip()):
+                # Keep a full sentence together through punctuation lookahead.
+                # A filler alone would be discarded if the next clause is rejected.
+                if stops or not part.strip()[:-1].strip(_FILLERS):
+                    continue
+            elif sum(1 if c.isascii() else 3 for c in clause) < 30:
+                continue
+            if any(_pending_control(v) for v in _views(clause, protocol=protocol)):
                 continue
         if (raw[end-1:end+1] == "![" or end == len(raw) and part.endswith((".", "!"))
                 or "![" in part or re.search(r"\]\((?!https?://)", part, re.I)
@@ -567,7 +574,7 @@ class Dialogue:
                 return ""
             raw = "".join(self.parts)
             self._lookahead = bool(re.search(r"[。！？.!?,;]\s*$", raw))
-            part = _spoken_prefix(raw, protocol=self.protocol)
+            part = _spoken_prefix(raw, protocol=self.protocol, opening=not self.opening)
             if not part or _unsafe(self.opening + part, view_claims=self.view_claims, protocol=self.protocol):
                 return ""
             # A late rejected clause can turn the preceding comma into a

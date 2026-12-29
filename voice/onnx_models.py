@@ -115,6 +115,7 @@ def _common():
 
 
 class _Model:
+    supports_idle_release = True
     model = None
 
     def configure(self, options):

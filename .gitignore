@@ -8,6 +8,7 @@ __pycache__/
 *.log
 *.log.*
 Voice.profile
+Voice.home
 .env*
 config.json
 /models/

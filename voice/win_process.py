@@ -2,12 +2,16 @@
 
 import ctypes as C
 from ctypes import wintypes as W
+import hashlib
 import math
 import msvcrt
 import os
 from pathlib import Path
 import subprocess
 import threading
+import time
+
+from .environment import managed_root
 
 MUTEX_NAME = r"Local\VoiceFrameworkDesktopMutex_v1"
 RAISE_EVENT_NAME = r"Local\VoiceFrameworkPanelRaise_v1"
@@ -17,6 +21,7 @@ WAIT_TIMEOUT = 258
 INFINITE = 0xFFFFFFFF
 DUPLICATE_SAME_ACCESS = 0x2
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002
 PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2000D
@@ -85,6 +90,9 @@ _duplicate_handle = _bind("DuplicateHandle", W.BOOL, W.HANDLE, W.HANDLE, W.HANDL
                           C.POINTER(W.HANDLE), W.DWORD, W.BOOL, W.DWORD)
 _create_job = _bind("CreateJobObjectW", W.HANDLE, C.c_void_p, W.LPCWSTR)
 _set_job_info = _bind("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
+_query_job_info = _bind("QueryInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.c_void_p)
+_terminate_job = _bind("TerminateJobObject", W.BOOL, W.HANDLE, W.UINT)
+_in_job = _bind("IsProcessInJob", W.BOOL, W.HANDLE, W.HANDLE, C.POINTER(W.BOOL))
 _init_attrs = _bind("InitializeProcThreadAttributeList", W.BOOL, C.c_void_p, W.DWORD, W.DWORD,
                     C.POINTER(C.c_size_t))
 _update_attrs = _bind("UpdateProcThreadAttribute", W.BOOL, C.c_void_p, W.DWORD, C.c_size_t, C.c_void_p,
@@ -129,7 +137,13 @@ class SingleInstance:
     def for_profile(cls, name):
         # Keep one global hotkey owner. Only an identical profile can raise
         # that owner's window. The unnamed profile remains compatible with v1.
-        suffix = "_" + name.casefold() if name else ""
+        if root := managed_root():
+            # Keep the event name short and distinct even for two installs
+            # with the same profile. A legacy suffix never starts with a dot.
+            key = os.path.normcase(root) + "\0" + name.casefold()
+            suffix = "." + hashlib.sha256(os.fsencode(key)).hexdigest()
+        else:
+            suffix = "_" + name.casefold() if name else ""
         return cls(MUTEX_NAME, RAISE_EVENT_NAME + suffix)
 
     def __init__(self, mutex_name=MUTEX_NAME, event_name=RAISE_EVENT_NAME):
@@ -153,6 +167,11 @@ class SingleInstance:
 
     def request_raise(self):
         return bool(self._event and _set_event(self._event))
+
+    @property
+    def raise_handle(self):
+        """Borrow the auto-reset event until the instance is closed."""
+        return self._event
 
     def take_raise_request(self):
         return bool(self._event and _wait_signaled(self._event, 0))
@@ -231,6 +250,7 @@ class WindowsJob:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._exiting = []
         self._handle = _check(_create_job(None, None))
         try:
             limits = JobLimits()
@@ -273,6 +293,50 @@ class WindowsJob:
             finally:
                 _close_handle(handle)
 
+    def terminate_and_wait(self, timeout: float):
+        """Stop only this job and confirm that even launcher descendants exited."""
+        with self._lock:
+            if not self._handle:
+                return
+            deadline = time.monotonic() + timeout
+            if not self._exiting:
+                # Job accounting drops terminating processes before their
+                # sockets close. Pin the actual processes before termination.
+                for pid in self._pids():
+                    handle = _open_process(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+                    if not handle:
+                        if C.get_last_error() == 87:  # already exited
+                            continue
+                        raise C.WinError(C.get_last_error())
+                    try:
+                        member = W.BOOL()
+                        _check(_in_job(handle, self._handle, C.byref(member)))
+                        if member.value:
+                            self._exiting.append(handle)
+                            handle = None
+                    finally:
+                        if handle:
+                            _close_handle(handle)
+            _check(_terminate_job(self._handle, 1))
+            while self._exiting:
+                milliseconds = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+                if not _wait_signaled(self._exiting[-1], milliseconds):
+                    raise TimeoutError("子进程尚未完全退出，请重试卸载。")
+                _close_handle(self._exiting.pop())
+
+    def _pids(self):
+        # JOBOBJECT_BASIC_PROCESS_ID_LIST has two DWORD counts followed by ULONG_PTRs.
+        capacity = 16
+        while True:
+            buffer = C.create_string_buffer(8 + capacity * C.sizeof(C.c_size_t))
+            if _query_job_info(self._handle, JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                               buffer, C.sizeof(buffer), None):
+                count = W.DWORD.from_buffer(buffer, 4).value
+                return (C.c_size_t * count).from_buffer(buffer, 8)
+            if C.get_last_error() != 234:  # ERROR_MORE_DATA
+                raise C.WinError(C.get_last_error())
+            capacity *= 2
+
     def _create(self, command, cwd, handles, log_offset, *, priority_class: int = 0):
         inherited = (W.HANDLE * len(handles))(*handles)
         jobs = (W.HANDLE * 1)(self._handle)
@@ -304,6 +368,8 @@ class WindowsJob:
 
     def close(self):
         with self._lock:
+            while self._exiting:
+                _close_handle(self._exiting.pop())
             if self._handle:
                 _close_handle(self._handle)
                 self._handle = None

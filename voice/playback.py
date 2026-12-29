@@ -92,13 +92,16 @@ class _PCPlaybackBuffer:
     def position(self, now):
         # Only count samples which have reached the DAC. Padding does not advance speech.
         with self.lock:
-            while self.scheduled:
-                start, duration = self.scheduled[0]
-                if now < start + duration:
-                    return self.rendered_ms + 1000 * max(0, now - start)
-                self.rendered_ms += 1000 * duration
-                self.scheduled.popleft()
-            return self.rendered_ms
+            return self._position_locked(now)
+
+    def _position_locked(self, now):
+        while self.scheduled:
+            start, duration = self.scheduled[0]
+            if now < start + duration:
+                return self.rendered_ms + 1000 * max(0, now - start)
+            self.rendered_ms += 1000 * duration
+            self.scheduled.popleft()
+        return self.rendered_ms
 
     def append(self, audio, sr, arrived):
         if not len(audio):
@@ -141,11 +144,12 @@ class _PCPlaybackBuffer:
 
     def fill(self, outdata, frames, sr, times=None):
         out = outdata[:, 0]
-        out.fill(0)
         with self.lock:
             if not self.is_current():
+                out.fill(0)
                 raise sd.CallbackAbort
             if self.paused:
+                out.fill(0)
                 return
             if self.seconds >= self.INITIAL_SECONDS - 1e-9:
                 self.missing_frames = 0
@@ -166,6 +170,12 @@ class _PCPlaybackBuffer:
             if written:
                 start = getattr(times, "outputBufferDacTime", 0)
                 if start > 0:
+                    # Reading a long passage may never query the cursor. Fold
+                    # played callbacks into the clock instead of retaining a
+                    # tuple for every device buffer until the stream closes.
+                    now = getattr(times, "currentTime", 0)
+                    if now > 0:
+                        self._position_locked(now)
                     self.scheduled.append((start, written / sr))
                 else:
                     self.rendered_ms += 1000 * written / sr
@@ -178,10 +188,14 @@ class _PCPlaybackBuffer:
                     self.target = min(self.MAX_REBUFFER_SECONDS, max(self.REBUFFER_SECONDS, self.target * 1.5))
                     drain = True
 
+        if written < frames:
+            out[written:].fill(0)
         if written:
             vol = max(0.0, min(1.5, float(self.volume())))
-            out[:written] *= vol
-            np.clip(out[:written], -1, 1, out=out[:written])
+            speech = out[:written]
+            if vol != 1.0:
+                speech *= vol
+            speech.clip(-1, 1, out=speech)
         if drain:
             # PortAudio plays this callback's data and any device backlog
             # before reporting the stream finished to the worker.

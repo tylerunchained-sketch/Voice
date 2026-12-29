@@ -32,6 +32,9 @@ _ADDRESS_PREFIXES = ("https://", "http://", "file://", "www.", "\\\\", "./", "..
 _MAX_ADDRESS_PREFIX = max(map(len, _ADDRESS_PREFIXES))
 _LINE_MARKER = re.compile(r"[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")  # nested items keep their text
 _CJK = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\U00020000-\U000323af]")
+# Only plain Han text can use a shorter first clause. Quotes, directions,
+# links and markup cannot count towards the six-character minimum.
+_OPENING_CLAUSE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{6,9}[，；,;]")
 _STRONG = "。！？；!?;\n"
 _CLAUSE = "，、：,:—"
 _ABBREVIATION = re.compile(r"(?:\b(?:mr|mrs|ms|dr|prof|st|vs|etc)|\b[a-z])\.$", re.I)
@@ -149,11 +152,16 @@ class VoiceProtocolParser:
              reviewed: bool = False, clause_end: str = "") -> ParsedDelta:
         if self._finished:
             raise RuntimeError("Voice Protocol stream is already finished")
-        self._stream_target = stream_target
         self._pending += delta
         # Companion can defer a display comma while already knowing the word
         # is complete. Keep normal address lookahead for arbitrary deltas.
         boundary = reviewed and clause_end in ("，", "；", ",", ";")
+        # Companion already reviewed this prefix and held its comma for display.
+        # Lower only this chunk's threshold, leaving later sentences intact.
+        if (boundary and self._first and stream_target == 30
+                and _OPENING_CLAUSE.fullmatch(self._pending.strip() + clause_end)):
+            stream_target = 18  # Six Han characters at three units each.
+        self._stream_target = stream_target
         parsed = self._parse(final=False, reviewed=reviewed, clause_boundary=boundary)
         if stream_target and not self._pending and not self._tone_left:
             pieces = list(parsed.pieces)

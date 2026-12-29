@@ -1,0 +1,14 @@
+#!/bin/sh
+# Installed locally by the integrator. Keep feature branches and detached tests free.
+if test "$(git symbolic-ref --quiet HEAD)" = refs/heads/main; then
+    if test "$(git config --bool --get voice.integrate)" != true; then
+        echo "Voice: main is reserved for integration. Use a separate branch and worktree. See AGENTS.md." >&2
+        exit 1
+    fi
+    heads=$(git rev-parse --git-path MERGE_HEAD) || exit 1
+    if ! test -f "$heads" || test "$(wc -l < "$heads")" -ne 1; then
+        echo "Voice: accept one reviewed branch at a time with git merge --no-ff --no-commit." >&2
+        exit 1
+    fi
+fi
+exit 0

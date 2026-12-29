@@ -1,12 +1,13 @@
 """Native text/instruction formatting, language routing and continuous resampling for Ming-3.0-tts-tiny."""
 from __future__ import annotations
 
+from functools import lru_cache
 from math import gcd
 import re
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
-import numpy as np
-from scipy.signal import firwin, upfirdn
+if TYPE_CHECKING:
+    import numpy as np
 
 from . import MING_NATIVE_CUES
 
@@ -111,12 +112,46 @@ def format_instruction(
     return f"Speaking instruction: Speak in this style: {style}"
 
 
+def _filter(up: int, down: int, half_len: int):
+    from scipy.signal import firwin
+
+    taps = firwin(2 * half_len + 1, 1.0 / max(up, down), window=("kaiser", 5.0)) * up
+    taps.flags.writeable = False
+    return taps
+
+
+@lru_cache(maxsize=1)
+def _ming_filter(up: int, down: int, half_len: int):
+    """One cycle of the 44.1 → 24 kHz FIR, without a cold scipy.signal import."""
+    import numpy as np
+
+    # Same unit-gain sinc as firwin(..., 1/147, window=("kaiser", 5.0)).
+    cutoff = 1.0 / down
+    taps = cutoff * np.sinc(np.arange(-half_len, half_len + 1) * cutoff)
+    taps *= np.kaiser(taps.size, 5.0)
+    taps = taps / taps.sum() * up
+
+    # Each 147 input samples advance exactly 80 output samples. For output
+    # i, input j contributes tap i*down - j*up. Include the preceding 36
+    # samples so each cycle is a single small matrix product.
+    inputs = np.arange(-(2 * half_len // up), down)
+    indices = np.arange(up)[:, None] * down - inputs * up
+    valid = (indices >= 0) & (indices < taps.size)
+    weights = np.zeros(indices.shape)
+    weights[valid] = taps[indices[valid]]
+    weights.flags.writeable = False
+    return weights
+
+
 class ContinuousResampler:
-    """Stateful overlap-save polyphase FIR resampler (exact match to scipy.signal.resample_poly)."""
+    """Stateful overlap-save polyphase FIR resampler aligned with scipy.signal.resample_poly."""
 
     def __init__(self, src_rate: int = MING_SAMPLE_RATE, dst_rate: int = VOICE_PLAY_RATE):
+        import numpy as np
+
         self.src_rate = int(src_rate)
         self.dst_rate = int(dst_rate)
+        self._standard = (self.src_rate, self.dst_rate) == (MING_SAMPLE_RATE, VOICE_PLAY_RATE)
         if self.src_rate == self.dst_rate:
             self._up = self._down = 1
             self._h = None
@@ -126,14 +161,13 @@ class ContinuousResampler:
             g = gcd(self.src_rate, self.dst_rate)
             self._up = self.dst_rate // g
             self._down = self.src_rate // g
-            # Make half_len a multiple of both _up and _down? Actually resample_poly uses
-            # half_len = 10 * max(_up, _down). Ensuring half_len is a multiple of _down
-            # guarantees exact integer group delay in output samples.
+            # Round the group delay to an integer number of output samples.
             half_len = 10 * max(self._up, self._down)
             if half_len % self._down:
                 half_len = ((half_len // self._down) + 1) * self._down
-            h = firwin(2 * half_len + 1, 1.0 / max(self._up, self._down), window=("kaiser", 5.0))
-            self._h = (h * self._up).astype(np.float64)
+            # A dense cycle is small only for our known rate pair. Keep
+            # external rates on SciPy's sparse algorithm, without caching.
+            self._h = (_ming_filter if self._standard else _filter)(self._up, self._down, half_len)
             self._delay_up = half_len
             self._pad_out = half_len // self._down
         self._ring = np.zeros(0, dtype=np.float64)
@@ -142,6 +176,8 @@ class ContinuousResampler:
         self._total_pushed = 0
 
     def process(self, samples: np.ndarray, *, final: bool = False) -> np.ndarray:
+        import numpy as np
+
         x = np.asarray(samples, dtype=np.float64).reshape(-1)
         if self._h is None:
             return x.astype(np.float32)
@@ -161,11 +197,25 @@ class ContinuousResampler:
         if target_out <= self._next_out:
             return np.zeros(0, dtype=np.float32)
 
-        y = upfirdn(self._h, self._ring, up=self._up, down=self._down)
         start_idx = (self._next_out - base_out) + self._pad_out
         end_idx = (target_out - base_out) + self._pad_out
-        if end_idx > y.size:
-            y = np.pad(y, (0, end_idx - y.size))
+        if self._standard:
+            # Round up only the computation. Never emit padding or wait for
+            # a full cycle when part of a short HTTP packet is already usable.
+            cycles = (end_idx + self._up - 1) // self._up
+            width = self._h.shape[1]
+            right = max(0, cycles * self._down - self._ring.size)
+            padded = np.pad(self._ring, (width - self._down, right))
+            windows = np.lib.stride_tricks.sliding_window_view(padded, width)[::self._down]
+            # Direct contraction avoids a persistent BLAS workspace for
+            # these small blocks in workers that have not needed it yet.
+            y = np.einsum("ij,kj->ik", windows, self._h, optimize=False).reshape(-1)
+        else:
+            from scipy.signal import upfirdn
+
+            y = upfirdn(self._h, self._ring, up=self._up, down=self._down)
+            if end_idx > y.size:
+                y = np.pad(y, (0, end_idx - y.size))
         chunk = y[start_idx:end_idx]
         self._next_out = target_out
 
@@ -174,7 +224,8 @@ class ContinuousResampler:
             new_origin = (min_in_needed // self._down) * self._down
             drop = new_origin - self._ring_origin
             if drop > 0:
-                self._ring = self._ring[drop:]
+                # A small view would pin the entire received audio block.
+                self._ring = self._ring[drop:].copy()
                 self._ring_origin = new_origin
 
         return chunk.astype(np.float32)

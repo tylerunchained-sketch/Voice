@@ -197,6 +197,34 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.assertEqual(p._load_labels["asr"].text(), "已就绪")
             self.assertFalse(p._asr_unloaded)
 
+    def test_tts_progress_cannot_overwrite_unload_failure_or_confirm_readiness(self):
+        p = self.panel
+        label = p._load_labels["tts"]
+        progress = dict(id=2, event="load_progress", kind="tts", stage="预热语音生成", elapsed=42)
+        p._prepared(progress)
+        self.assertEqual(label.text(), "预热语音生成 · 42 秒")
+        with patch.object(p.service, "request"), patch.object(p.service, "stop"):
+            _, load, unload = p._picker_widgets["tts"]
+            load.click()
+            p._event(progress)
+            self.assertEqual(label.text(), "预热语音生成 · 42 秒")
+            self.assertTrue(unload.isEnabled())
+            unload.click()
+            p._event(progress)
+            self.assertEqual(label.text(), "卸载中…")
+            p._event(dict(id=2, event="stopped"))
+            p._event(dict(id=3, event="done", text="已卸载", tts_unloaded=True))
+            p._event(progress)
+            self.assertEqual(label.text(), "已卸载")
+            load.click()
+            p._event(dict(id=4, event="error", text="加载出错"))
+            self.assertEqual(label.text(), "加载失败")
+            self.assertEqual(label.toolTip(), "加载出错")
+            load.click()
+            p._event(dict(id=5, event="done", tts_unloaded=False))
+            self.assertEqual(label.text(), "已就绪")
+            self.assertEqual(label.toolTip(), "")
+
     def test_unload_button_can_cancel_a_manual_model_start_and_then_confirm_release(self):
         p = self.panel
         p.service.bridge = 41
@@ -721,6 +749,41 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.wait_for(lambda: p.action is None)
         self.assertEqual(p.spec("tts")["options"], old)
         self.assertIn("音色未安装", p.notice.text())
+
+    def test_model_idle_status_cannot_be_overwritten_by_unrelated_receipts(self):
+        p = self.panel
+        label = p._load_labels["asr"]
+        event = dict(event="model_status", kind="asr", engine="qwen3_asr", state="sleeping")
+        p.service.model_status.emit(event)
+        self.assertEqual(label.text(), "空闲已释放")
+        p.service.model_status.emit(dict(event, engine="transducer", state="ready"))
+        with patch.object(p.channel_controls, "render"):
+            p._channel_event(dict(event="controls", asr_engine="qwen3_asr", listening=True))
+        self.assertEqual(label.text(), "空闲已释放")
+        p.service.model_status.emit(dict(event, state="waking"))
+        self.assertIn("加载", label.text())
+        p.service.model_status.emit(dict(event, state="release_failed"))
+        p.action = "transcribe"
+        with patch.object(p.service, "_asr_workers", {object()}):
+            p._event(dict(id=1, event="error", text="无法识别"))
+        self.assertIn("未确认", label.text())
+        p.service.model_status.emit(dict(event, state="ready"))
+        self.assertEqual(label.text(), "已就绪")
+
+    def test_manual_load_cannot_erase_an_unconfirmed_idle_release(self):
+        p = self.panel
+        for kind in ("asr", "tts"):
+            label = p._load_labels[kind]
+            p.service.model_status.emit(dict(event="model_status", kind=kind,
+                                             engine=getattr(p, kind).currentData(), state="release_failed"))
+            with patch.object(p.service, "request"):
+                p._model_button("load", kind)
+                self.assertEqual(label.text(), "加载中…")
+                p._event(dict(id=1, event="error", text="请先卸载", idle_release_failed=True))
+                self.assertEqual(label.text(), "空闲释放未确认")
+                p._model_button("unload", kind)
+                p._event(dict(id=2, event="done", text="已卸载", **{kind + "_unloaded": True}))
+                self.assertEqual(label.text(), "已卸载")
 
     def test_noncooperative_asr_cancel_and_restart(self):
         meta = self.root / "frozen-1.dist-info"

@@ -1,7 +1,7 @@
 """Warm engine lifecycle and compatibility adapters for v1 and streaming plugins."""
 import asyncio
 from collections import Counter
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from functools import partial
 from dataclasses import replace
 import inspect
@@ -12,8 +12,7 @@ from . import plugins
 from .audio import PLAY_RATE, floats, pcm16, read_wav, wav_bytes
 from .models import EventKind, StreamEvent
 from .environment import selected_access
-from .speech_pacing import SentencePause
-from .stretch import WSOLAStreamer
+from .model_idle import IdleModel, current_asr_request
 from .tts_skill import custom_skill, protocol_for, skill_for
 
 
@@ -41,12 +40,18 @@ async def optional(engine, method, *args):
 class Engines:
     """Keep one selection per context and share identical ASR/TTS instances until the last owner leaves."""
 
-    def __init__(self, shared=None):
+    def __init__(self, shared=None, *, model_status=None):
         self.slots = {}
         self._opening = Counter()
         self._locks = shared._locks if shared else {key: asyncio.Lock() for key in plugins.BUILTINS}
         self._active = shared._active if shared else {}
+        self._starting = shared._starting if shared else {}
+        self._idle = shared._idle if shared else {}
+        self._idle_limits = shared._idle_limits if shared else {}
+        self._model_status = shared._model_status if shared else model_status
         self._recognizing = self._locks["asr"]
+        # Decode locks are shared, but a session can only revoke its own requests.
+        self._pending_asr = {}
         self._managed_asr = self._managed_tts = False
         self._synthesis = shared._synthesis if shared else {}
         # Removing a selection prevents new speech. It does not prove that a
@@ -67,22 +72,82 @@ class Engines:
             if not self._opening[kind]:
                 del self._opening[kind]
 
-    @staticmethod
-    async def _compatible(kind, name, stored, options, engine):
+    def set_idle_minutes(self, kind, name, minutes):
+        """Hot changes apply to all owners, including a channel with an older settings snapshot."""
+        if kind not in ("asr", "tts") or type(minutes) is not int or not 0 <= minutes <= 1440:
+            raise ValueError("空闲释放时间应为 0 到 1440 分钟。")
+        self._idle_limits[kind, name] = minutes
+        for key, (entry, _) in self._active.items():
+            if entry[:2] == (kind, name) and key in self._idle:
+                self._idle[key].set_timeout(minutes * 60)
+
+    def _idle_seconds(self, kind, name, options):
+        minutes = self._idle_limits.get((kind, name), options.get("idle_minutes", 0))
+        return 60 * minutes if type(minutes) is int and 0 <= minutes <= 1440 else 0
+
+    def _track_idle(self, kind, name, options, engine):
+        if (getattr(engine, "supports_idle_release", False) is not True or options.get("external")
+                or kind == "asr" and name in ("omni_30b", "capswriter") and not options.get("executable")):
+            return
+
+        async def restart(prepare):
+            with selected_access(None):
+                await optional(engine, "configure", dict(options))
+                if prepare:
+                    # Breeze registers a reference during start. The owner
+                    # waking it can use a different voice from the first owner.
+                    await prepare()
+                await self._start(kind, name, options, engine)
+
+        def notify(state):
+            if self._model_status and id(engine) in self._active:
+                self._model_status(dict(event="model_status", kind=kind, engine=name, state=state))
+
+        self._idle[id(engine)] = IdleModel(self._idle_seconds(kind, name, options), restart,
+                                           partial(optional, engine, "close"), notify)
+
+    def _lease(self, engine, prepare=None, *, request=None):
+        idle = self._idle.get(id(engine))
+        return idle.use(prepare, request=request) if idle else nullcontext()
+
+    def idle_release_failed(self, kind, name):
+        return any(entry[:2] == (kind, name) and key in self._idle and self._idle[key].release_failed
+                   for key, (entry, _) in self._active.items())
+
+    async def _compatible(self, kind, name, stored, options, engine, *, warm_only=False):
+        if kind not in ("asr", "tts"):
+            return stored == options
+        idle = self._idle.get(id(engine))
+        if idle and warm_only and not idle.ready:
+            return False
+        requested = options
+        if getattr(engine, "supports_idle_release", False) is True:
+            # A connected external server has no timer, but the same identity rule.
+            stored, options = plugins.model_options(stored), plugins.model_options(options)
+        prepare = None
         if (kind, name) == ("tts", "breeze"):
             from .breeze import Breeze, same_server
             if isinstance(engine, Breeze):
-                return engine.http.is_running() and same_server(stored, options)
-        if stored != options:
-            return False
-        if kind in ("asr", "tts"):
-            check = getattr(engine, "is_running", None)
-            if callable(check):
-                try:
-                    return bool(await invoke(check))
-                except Exception:
-                    # A failed probe cannot establish that this instance is reusable.
+                if not same_server(stored, options):
                     return False
+                prepare = partial(engine.select_voice, options)
+        if prepare is None and stored != options:
+            return False
+        async with self._lease(engine, prepare):
+            if prepare:
+                if not engine.http.is_running():
+                    return False
+            else:
+                check = getattr(engine, "is_running", None)
+                if callable(check):
+                    try:
+                        if not await invoke(check):
+                            return False
+                    except Exception:
+                        # A failed probe cannot establish that this instance is reusable.
+                        return False
+            if idle and not warm_only:
+                idle.set_timeout(self._idle_seconds(kind, name, requested))
         return True
 
     def update_agent_options(self, spec):
@@ -111,7 +176,7 @@ class Engines:
                 self._managed_tts = True
             current = self.slots.get(kind)
             if current and current[0] == name and not reset:
-                if await self._compatible(kind, name, current[1], options, current[2]):
+                if await self._compatible(kind, name, current[1], options, current[2], warm_only=warm_only):
                     self.slots[kind] = name, dict(options), current[2]
                     return current[2]
                 if kind == "agent" and name in ("cli", "chat_api"):
@@ -127,13 +192,48 @@ class Engines:
                 for entry, owners in tuple(self._active.values()):
                     if (not reset and entry[:2] == (kind, name)
                             and (not current or entry[3] is not current[2])
-                            and await self._compatible(kind, name, entry[2], options, entry[3])):
+                            and await self._compatible(kind, name, entry[2], options, entry[3], warm_only=warm_only)):
                         owners.add(self)
                         self.slots[kind] = name, dict(options), entry[3]
                         return entry[3]
                 if warm_only:
                     return None
             return await self._open(kind, name, options, access)
+
+    def pending_managed_tts(self):
+        return tuple((key, old) for key, old in self._failed_closes["tts"].items()
+                     if getattr(old, "requires_confirmed_close", False) is True)
+
+    async def retry_managed_tts(self):
+        # A manual switch may target a different engine. Only retired
+        # processes participate. Keep an in-use channel voice intact.
+        async with self._locks["tts"]:
+            await self._retry_closes("tts", self.pending_managed_tts())
+
+    async def _start(self, kind, name, options, engine):
+        if kind == "tts" and getattr(engine, "requires_confirmed_close", False) is True:
+            # An earlier child may still own the port and GPU. Only retry
+            # retired, opt-in peers before starting another managed instance.
+            failed = tuple((key, old) for key, old in self.pending_managed_tts() if type(old) is type(engine))
+            await self._retry_closes(kind, failed)
+        # A manual request can join a matching preload in another bank. Keep
+        # progress separate from slots, which mean the engine is usable.
+        if kind != "tts" or not isinstance(getattr(type(engine), "startup_stage", None), property):
+            return await optional(engine, "start")
+        self._starting[id(engine)] = (kind, dict(name=name, options=options), engine)
+        try:
+            await optional(engine, "start")
+        finally:
+            self._starting.pop(id(engine), None)
+
+    def startup_stage(self, kind, spec):
+        for loading, current, engine in self._starting.values():
+            if loading == kind and plugins.same_model_spec(current, spec):
+                try:
+                    return engine.startup_stage
+                except Exception:
+                    # Progress is optional and independent of the start result.
+                    return None
 
     async def _open(self, kind, name, options, access=None):
         with selected_access(None):
@@ -142,7 +242,7 @@ class Engines:
             with selected_access(None):
                 await optional(engine, "configure", dict(options))
             with selected_access(access, component=(kind, name)):
-                await optional(engine, "start")
+                await self._start(kind, name, options, engine)
             if kind not in ("asr", "tts"):
                 await self._drop(kind)
         except BaseException:
@@ -153,6 +253,7 @@ class Engines:
         self.slots[kind] = name, dict(options), engine
         if kind in ("asr", "tts"):
             self._active[id(engine)] = ((kind, *self.slots[kind]), {self})
+            self._track_idle(kind, name, self.slots[kind][1], engine)
         return engine
 
     async def replace_asr(self, spec, *, peer=None):
@@ -160,8 +261,15 @@ class Engines:
         if spec is not None and not spec.get("name"):
             raise ValueError("请先在设置中启用 ASR")
         banks = (self, peer) if peer is not None else (self,)
+
+        def other_owners():
+            return any(entry[0] == "asr" and owners.difference(banks) for entry, owners in self._active.values())
+
+        if spec is None and not other_owners():
+            for bank in banks:
+                bank._cancel_pending_asr()
         async with self._select("asr"):
-            if any(entry[0] == "asr" and owners.difference(banks) for entry, owners in self._active.values()):
+            if other_owners():
                 raise RuntimeError("识别引擎正在试运行，请在完成后重试。")
             keep = None
             if spec:
@@ -213,11 +321,11 @@ class Engines:
         async def retire():
             lock = self._synthesis.get(id(engine))
             try:
-                if lock:
-                    async with lock:
+                async with lock or nullcontext():
+                    if idle := self._idle.pop(id(engine), None):
+                        await idle.retire()
+                    else:
                         await optional(engine, "close")
-                else:
-                    await optional(engine, "close")
             except (Exception, asyncio.CancelledError) as error:
                 if kind in self._failed_closes:
                     self._failed_closes[kind][id(engine)] = engine
@@ -247,13 +355,18 @@ class Engines:
         self._require_tts(engine)
         async with self._synthesis.setdefault(id(engine), asyncio.Lock()):
             self._require_tts(engine)
+            prepare = None
             current = self.slots.get("tts")
             if current and current[0] == "breeze":
                 from .breeze import Breeze
                 if isinstance(engine, Breeze):
-                    await engine.select_voice(current[1] if breeze_options is None else breeze_options)
+                    prepare = partial(engine.select_voice, current[1] if breeze_options is None else breeze_options)
+            async with self._lease(engine, prepare) as resumed:
+                self._require_tts(engine)
+                if prepare and not resumed:
+                    await prepare()
                     self._require_tts(engine)
-            yield
+                yield
 
     async def _retry_closes(self, kind, failed):
         for key, engine in failed:
@@ -266,7 +379,15 @@ class Engines:
     def holds_asr(self):
         return bool("asr" in self.slots or self._opening["asr"] or self.release_pending("asr"))
 
+    def _cancel_pending_asr(self):
+        for task, request in self._pending_asr.items():
+            if task is not asyncio.current_task() and not task.cancelling():
+                request.unloaded = True
+                task.cancel()
+
     async def unload(self, kind, *, retry_failed=False):
+        if kind == "asr":
+            self._cancel_pending_asr()
         async with self._locks[kind]:
             await self._drop(kind)
             if kind in self._failed_closes:
@@ -289,13 +410,32 @@ class Engines:
             raise RuntimeError("识别引擎已切换，本次转录已停止")
 
     async def decode_wav(self, engine, data):
-        async with self._recognizing:
-            self._require_asr(engine)
+        async with self._decode_lock(engine):
             return await invoke(engine.transcribe, data)
 
+    @asynccontextmanager
+    async def _decode_lock(self, engine, request=None):
+        task = asyncio.current_task()
+        if request:
+            self._pending_asr[task] = request
+        try:
+            async with self._recognizing:
+                self._require_asr(engine)
+                async with self._lease(engine, request=request):
+                    if request and request.unloaded:
+                        raise asyncio.CancelledError
+                    yield
+        finally:
+            if request:
+                self._pending_asr.pop(task, None)
+
     async def decode(self, engine, pcm, context=""):
-        async with self._recognizing:
-            self._require_asr(engine)
+        request = current_asr_request.get()
+        async with self._decode_lock(engine, request):
+            # A continuation can arrive while waiting for another owner or
+            # loading weights. Keep a successful restart, skip the obsolete PCM.
+            if request and request.obsolete:
+                return []
             if hasattr(engine, "transcribe_chunk"):
                 segments = await invoke(engine.transcribe_chunk, pcm, context)
                 if not isinstance(segments, (tuple, list)) or not all(
@@ -390,6 +530,9 @@ class Speech:
                     yield event
 
     async def _render(self, engine, turn, first, rest, direction):
+        from .speech_pacing import SentencePause
+        from .stretch import WSOLAStreamer
+
         generation = next(self.bank.generations)
         lease = engine, generation
         source = replace(turn, playback_gen_id=generation)

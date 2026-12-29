@@ -9,7 +9,7 @@ BUILTINS = {
     "asr": {"qwen3_asr": "Qwen3-ASR · 本地", "capswriter": "CapsWriter", "omni_30b": "Qwen3-Omni-30B",
             "transducer": "Zipformer · Transducer"},
     "agent": {"chat_api": "兼容 Chat Completions 的服务", "cli": "本机 Agent 命令行"},
-    "channel": {"discord": "Discord"},
+    "channel": {"discord": "Discord", "qq": "QQ 机器人"},
 }
 
 KINDS = (*BUILTINS, "extension")
@@ -45,6 +45,22 @@ def label(kind: Kind, name: str) -> str:
     return BUILTINS.get(kind, {}).get(name, name)
 
 
+def model_options(options):
+    """Separate host timer preferences from settings that identify a model."""
+    if "idle_minutes" not in options:
+        return options
+    return {k: v for k, v in options.items() if k != "idle_minutes"}
+
+
+def same_model_spec(before, after):
+    if before == after:
+        return True
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    return (dict(before, options=model_options(before.get("options", {})))
+            == dict(after, options=model_options(after.get("options", {}))))
+
+
 def load(kind: Kind, name: str):
     """Load only the selected engine. An ambiguous name must not select an arbitrary plugin."""
     matches = [entry for entry in _installed(kind) if entry.name == name]
@@ -72,6 +88,9 @@ def load(kind: Kind, name: str):
         if kind == "agent":
             from .agents import ChatAPI, CommandAgent
             return ChatAPI() if name == "chat_api" else CommandAgent()
+        if name == "qq":
+            from .qq import QQ
+            return QQ()
         from .discord import Discord
         return Discord()
     if not matches:
@@ -83,8 +102,14 @@ def load(kind: Kind, name: str):
 
 def describe(kind: Kind, name: str) -> list[dict]:
     """Return configuration fields in the worker, without starting the engine."""
-    fields = getattr(load(kind, name), "fields", None)
-    return list(fields()) if callable(fields) else []
+    engine = load(kind, name)
+    fields = getattr(engine, "fields", None)
+    result = list(fields()) if callable(fields) else []
+    if kind in ("asr", "tts") and getattr(engine, "supports_idle_release", False) is True:
+        result.append(dict(key="idle_minutes", section="资源", type="int", label="空闲释放（分钟）",
+                           min=0, max=1440, default=0,
+                           hint="0 保持加载。空闲后释放模型，下次使用时自动加载，首句会多等一会儿。只管理 Voice 启动的模型。"))
+    return result
 
 
 def describe_tts_skill(name: str, *, known: str = "") -> dict:

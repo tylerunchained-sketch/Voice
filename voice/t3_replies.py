@@ -1,9 +1,4 @@
-"""Read T3 Code assistant replies aloud for chosen projects.
-
-Voice watches threads through the read-only T3 CLI (`thread list` / `thread show`), so any
-provider (Antigravity, Claude Code, Codex) is covered without per-project hook scripts.
-Nothing here ever sends to T3 Code.
-"""
+"""Read new T3 replies from the local activity feed or selected projects' CLI listings."""
 
 import logging
 import os
@@ -12,6 +7,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
+from .t3_activity import FINAL_TTL_S, PROJECTION_WAIT_S
 from .t3_integration import CLI
 
 
@@ -22,8 +18,9 @@ LIST_INTERVAL_S = 30.0        # own listing for enabled projects the monitors do
 NARRATED_POLL_S = 3.0         # running thread, process narration on
 QUIET_POLL_S = 15.0           # running thread, finals only (listings usually report completion sooner)
 NARRATION_TTL_S = 30.0        # stale process narration is pointless
-FINAL_TTL_S = 600.0
 MAX_PENDING = 6
+MAX_AUTO_PENDING = 64
+MAX_AUTO_RECHECK = 4
 MAX_NARRATIONS_PER_POLL = 2
 MAX_FAILURES = 3
 SHOW_MESSAGES = 20
@@ -51,10 +48,12 @@ class _Run:
     skip_existing: bool = False
     seen: set[str] = field(default_factory=set)
     spoken: set[str] = field(default_factory=set)
+    spoken_messages: dict[str, str] = field(default_factory=dict)
     candidate: str = ""
     last_waiting: str = ""
     failures: int = 0
     next_poll: float = 0.0
+    final_deadline: float = 0.0
 
 
 @dataclass
@@ -63,12 +62,31 @@ class _Speech:
     text: str
     final: bool
     created: float
+    message_id: str = ""
+    prompt: bool = False
+
+    def still_current(self, reply):
+        if self.run.run_id != reply.run_id:
+            return True
+        if self.final and self.message_id:
+            expected = "waiting" if self.prompt else "completed"
+            return (reply.status == expected and not reply.commentary
+                    and reply.message_ids == (self.message_id,))
+        if self.final:
+            return self.text == reply.texts[-1]
+        if self.message_id:
+            return (self.message_id, self.text) in zip(reply.message_ids, reply.texts)
+        return self.text in reply.texts
 
 
 class T3ReplyWatcher:
     def __init__(self, projects, *, narrate, speak, ready,
-                 launcher=None, cli_factory=CLI, clock=time.monotonic, tick=1.0, include_project=False):
+                 launcher=None, cli_factory=CLI, clock=time.monotonic, tick=1.0, include_project=False,
+                 activity=None, report=None, generation=0):
         self._projects = projects
+        self._activity = activity
+        self._report = report
+        self._offline = False
         self._narrate = narrate
         self._speak = speak
         self._include_project = include_project
@@ -86,7 +104,8 @@ class T3ReplyWatcher:
         self._finished = OrderedDict()
         self._listed = {}
         self._pending = deque()
-        self._generation = 0
+        self._generation = generation
+        self._activity_epoch = getattr(activity, "epoch", 0)
         self._thread = threading.Thread(target=self._loop, name="Voice T3 replies", daemon=True)
 
     def start(self):
@@ -113,7 +132,7 @@ class T3ReplyWatcher:
 
     def observe(self, project, threads):
         """Feed a thread listing (from Voice's monitors or our own poll)."""
-        if not project or threads is None:
+        if self._activity is not None or not project or threads is None:
             return
         key = project_key(project)
         if key not in self._enabled():
@@ -179,13 +198,18 @@ class T3ReplyWatcher:
 
     # -- speech queue --------------------------------------------------------------------------------
 
-    def _queue(self, run, text, final):
-        self._pending.append(_Speech(run, text, final, self._clock()))
-        while len(self._pending) > MAX_PENDING:
+    def _queue(self, run, text, final, message_id="", *, prompt=False):
+        # Automatic finals and questions are references. Resolve the body
+        # from the latest verified snapshot only when it is their turn.
+        body = "" if final and message_id else text
+        self._pending.append(_Speech(run, body, final, self._clock(), message_id, prompt))
+        limit = MAX_PENDING if self._activity is None else MAX_AUTO_PENDING
+        excess_narration = not final and sum(not item.final for item in self._pending) > MAX_PENDING
+        if len(self._pending) > limit or excess_narration:
             narration = next((item for item in self._pending if not item.final), None)
             self._pending.remove(narration if narration is not None else self._pending[0])
 
-    def _drain(self):
+    def _drain(self, *, allow_playback=True, verified=None):
         with self._lock:
             now = self._clock()
             narrate = self._narrate()
@@ -193,37 +217,53 @@ class T3ReplyWatcher:
                 item for item in self._pending
                 if (item.final or narrate) and now - item.created < (FINAL_TTL_S if item.final else NARRATION_TTL_S)
             )
-            if not self._pending:
+            if not self._pending or not allow_playback:
                 return
         if not self._ready():
             return
         with self._lock:
             if not self._pending:
                 return
-            item = self._pending.popleft()
+            # The previous head may have expired or been withdrawn. Do
+            # not substitute an unchecked successor from the backlog.
+            head = self._pending[0]
+            reply = verified.get(head.run.run_id) if verified is not None else None
+            if reply is None and (verified is not None or not head.text):
+                return
             generation = self._generation
+            item = self._pending.popleft()
+            text = item.text or reply.texts[-1]
         try:
             # Pending, expired or evicted narration was never heard. Deduplicate only
             # against the baseline and text actually accepted by desktop playback.
-            part = self._unspoken(item.run, item.text)
+            if item.prompt:
+                # Two questions can have identical wording. Only subtract
+                # narration already accepted for this particular message.
+                prefix = item.run.spoken_messages.get(item.message_id, "")
+                part = text.removeprefix(prefix).strip()
+            else:
+                part = self._unspoken(item.run, text)
             if not part:
                 return
-            if item.run.key not in self._enabled() or self._cancel.is_set():
+            if self._cancel.is_set() or (self._activity is None and item.run.key not in self._enabled()):
                 return
             if self._include_project:
-                result = self._speak(part, item.final, item.run.key)
+                # The GUI must validate the generation at dequeue, even if
+                # stop or a watcher replacement precedes the actual offer.
+                result = self._speak(part, item.final, item.run.key, generation)
             else:
                 result = self._speak(part, item.final)
             if isinstance(result, dict) and result.get("status") == "queued":
-                item.run.spoken.add(item.text)
+                item.run.spoken.add(text)
+                if item.message_id:
+                    item.run.spoken_messages[item.message_id] = text
             elif isinstance(result, dict) and result.get("status") == "busy":
                 with self._lock:
                     if generation == self._generation and not self._cancel.is_set():
                         self._pending.appendleft(item)
-            LOGGER.info("T3 reply speech (%s): %s", "final" if item.final else "narration",
-                        result.get("status") if isinstance(result, dict) else result)
+            LOGGER.debug("T3 reply offered for playback")
         except Exception:
-            LOGGER.exception("T3 reply speech failed")
+            LOGGER.warning("T3 reply speech failed")
 
     # -- polling ---------------------------------------------------------------------------------------
 
@@ -232,7 +272,7 @@ class T3ReplyWatcher:
             try:
                 self._tick()
             except Exception:
-                LOGGER.exception("T3 reply watcher tick failed")
+                LOGGER.warning("T3 reply watcher tick failed")
             with self._lock:
                 busy = bool(self._pending)
             self._wake.wait(0.5 if busy else self._tick_s)
@@ -241,8 +281,12 @@ class T3ReplyWatcher:
     def _tick(self):
         if self._cancel.is_set():
             return
+        if self._activity is not None:
+            self._follow()
+            return
         enabled = self._enabled()
         with self._lock:
+            generation = self._generation
             self._forget(set(enabled))
         now = self._clock()
         with self._lock:
@@ -267,7 +311,97 @@ class T3ReplyWatcher:
             if self._cancel.is_set():
                 return
             self._poll(run, narrate)
+        with self._lock:
+            if generation != self._generation:
+                self._pending.clear()
         self._drain()
+
+    def _follow(self):
+        # Follow run IDs independently. Two turns may finish in one poll, even
+        # before a new project's first thread could have appeared in a listing.
+        with self._lock:
+            now = self._clock()
+            generation = self._generation
+            due = sorted((r for r in self._runs.values() if r.next_poll <= now), key=lambda r: r.next_poll)
+            recheck = [(r.thread_id, r.run_id) for r in due[:MAX_AUTO_RECHECK]]
+            ready = self._ready()
+            if self._pending and ready:
+                head = self._pending[0].run
+                recheck.append((head.thread_id, head.run_id))
+        try:
+            replies = self._activity.read(recheck, SHOW_MESSAGES)
+        except RuntimeError:
+            if not self._offline and self._report:
+                self._report(True)
+            self._offline = True
+            self._drain(allow_playback=False)
+            return
+        if self._offline and self._report:
+            self._report(False)
+        self._offline = False
+        with self._lock:
+            if self._cancel.is_set():
+                return
+            epoch = getattr(self._activity, "epoch", 0)
+            if epoch != self._activity_epoch:
+                self._activity_epoch = epoch
+                self._runs.clear()
+                self._finished.clear()
+                self._pending.clear()
+            for reply in replies:
+                self._update_reply(reply)
+            if generation != self._generation:
+                # Stop was pressed while the snapshot was in flight. Keep the
+                # cursor and deduplication state, discard the pending audio.
+                self._pending.clear()
+        self._drain(allow_playback=ready, verified={reply.run_id: reply for reply in replies if reply.texts})
+
+    def _update_reply(self, reply):
+        rid, status, texts = reply.run_id, reply.status, reply.texts
+        if (status not in IN_PROGRESS and not speakable(status)) or not texts:
+            if reply.incomplete:
+                for item in self._pending:
+                    if item.run.run_id == rid and item.prompt:
+                        item.run.last_waiting = ""
+            self._pending = deque(item for item in self._pending if item.run.run_id != rid)
+            if reply.incomplete and rid in self._runs:
+                # Keep an accepted prefix while the activity feed retries.
+                # It will return either the full reply or an expiry.
+                self._runs[rid].next_poll = float("inf")
+            else:
+                self._runs.pop(rid, None)
+            return
+        # A queued reply might have been withdrawn while the desktop was
+        # busy. Never fall back to reading an earlier process update as final.
+        self._pending = deque(item for item in self._pending if item.still_current(reply))
+        if rid in self._finished:
+            return
+        run = self._runs.setdefault(rid, _Run("", "", reply.thread_id, rid))
+        if status in IN_PROGRESS:
+            narrate = self._narrate()
+            if narrate:
+                self._narrate_settled(run, texts, reply.message_ids)
+            run.next_poll = self._clock() + (NARRATED_POLL_S if narrate else QUIET_POLL_S)
+        elif waiting(status):
+            mid = reply.message_ids[-1] if reply.message_ids else ""
+            if reply.commentary:
+                if self._narrate() and texts[-1] not in run.seen:
+                    run.seen.add(texts[-1])
+                    self._queue(run, texts[-1], final=False, message_id=mid)
+            elif (mid or texts[-1]) != run.last_waiting:
+                self._final(run, texts, message_id=mid, prompt=True)
+                run.last_waiting = mid or texts[-1]
+            run.next_poll = self._clock() + QUIET_POLL_S
+        else:
+            self._final(run, texts if not reply.commentary else (),
+                        message_id=reply.message_ids[-1] if reply.message_ids else "")
+            self._runs.pop(rid)
+            # A queued final only needs accepted prefixes for deduplication.
+            run.candidate = ""
+            run.seen.clear()
+            run.spoken_messages.clear()
+            if not reply.commentary:
+                self._finish(rid)
 
     def _cli(self):
         return self._cli_factory(self._launcher, self._cancel)
@@ -295,11 +429,15 @@ class T3ReplyWatcher:
         thread = shown["thread"]
         status = str(thread.get("status") or "")
         latest = str(thread.get("latestRunId") or run.run_id)
-        texts = [message["text"] for message in shown["messages"]
-                 if isinstance(message, dict) and message.get("role") == "assistant"
-                 and message.get("threadId") in (None, "", run.thread_id)
-                 and message.get("runId") == run.run_id and isinstance(message.get("text"), str)
-                 and message["text"].strip()]
+        messages = [message for message in shown["messages"]
+                    if isinstance(message, dict) and message.get("role") == "assistant"
+                    and message.get("threadId") in (None, "", run.thread_id)
+                    and message.get("runId") == run.run_id]
+        texts = [m["text"] for m in messages if isinstance(m.get("text"), str) and m["text"].strip()]
+        last = messages[-1] if messages else {}
+        incomplete = (not texts or last.get("text") != texts[-1] or last.get("streaming")
+                      or last.get("status") not in (None, "", "completed")
+                      or last.get("phase") in ("commentary", "partial_answer"))
         with self._lock:
             if self._runs.get(run.thread_id) is not run:
                 return
@@ -314,7 +452,7 @@ class T3ReplyWatcher:
             if latest != run.run_id:
                 # A queued follow-up started straight after this run; an interrupted run would
                 # normally have been seen as interrupted first.
-                self._final(run, texts)
+                self._final(run, [] if incomplete else texts)
                 self._drop(run)
                 if latest not in self._finished:
                     follow = _Run(run.project, run.key, run.thread_id, latest)
@@ -336,7 +474,15 @@ class T3ReplyWatcher:
                 run.next_poll = self._clock() + (NARRATED_POLL_S if narrate else QUIET_POLL_S)
                 return
             if speakable(status):
-                self._final(run, texts)
+                if incomplete:
+                    self._final(run, [])
+                    now = self._clock()
+                    run.final_deadline = run.final_deadline or now + PROJECTION_WAIT_S
+                    if now < run.final_deadline:
+                        run.next_poll = now + NARRATED_POLL_S
+                        return
+                else:
+                    self._final(run, texts)
             else:
                 self._pending = deque(item for item in self._pending if item.run is not run)
             self._drop(run)
@@ -352,21 +498,23 @@ class T3ReplyWatcher:
         prefix = max((spoken for spoken in run.spoken if text.startswith(spoken)), key=len, default="")
         return text[len(prefix):].strip() if prefix else text
 
-    def _narrate_settled(self, run, texts):
-        settled = texts[:-1]
+    def _narrate_settled(self, run, texts, message_ids=()):
+        settled = list(texts[:-1])
         if texts and texts[-1] == run.candidate:
             settled.append(texts[-1])
         run.candidate = texts[-1] if texts else ""
         fresh = []
-        for text in settled:
+        for index, text in enumerate(settled):
+            if message_ids and message_ids[index] == run.last_waiting:
+                continue
             if text not in run.seen:
                 run.seen.add(text)
-                fresh.append(text)
-        for text in fresh[-MAX_NARRATIONS_PER_POLL:]:
-            self._queue(run, text, final=False)
+                fresh.append((text, message_ids[index] if message_ids else ""))
+        for text, mid in fresh[-MAX_NARRATIONS_PER_POLL:]:
+            self._queue(run, text, final=False, message_id=mid)
 
-    def _final(self, run, texts):
+    def _final(self, run, texts, message_id="", *, prompt=False):
         """Replace pending narration with one complete final, keeping any spoken prefix."""
         self._pending = deque(item for item in self._pending if item.run is not run)
-        if texts and texts[-1] not in run.spoken:
-            self._queue(run, texts[-1], final=True)
+        if texts and (prompt or texts[-1] not in run.spoken):
+            self._queue(run, texts[-1], final=True, message_id=message_id, prompt=prompt)

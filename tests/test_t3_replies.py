@@ -104,6 +104,26 @@ class WatcherTests(unittest.TestCase):
         self.tick(3, times=2)
         self.assertEqual(self.spoken, [("narration", "我先看看配置文件。"), ("final", "改好了，测试全过。")])
 
+    def test_manual_cli_waits_for_late_final_and_stops_retrying_unfinished_text(self):
+        self.tick()
+        self.t3.thread("a", "r1", "completed")
+        self.list_now()
+        self.tick(3, times=5)
+        self.t3.say("a", "r1", "正文")
+        self.t3.messages["a"][-1]["streaming"] = True
+        self.tick(3)
+        self.assertFalse(self.spoken)
+        self.t3.messages["a"][-1].update(streaming=False, text="正文完整")
+        self.tick(3)
+        self.t3.thread("a", "r2", "completed")
+        self.t3.say("a", "r2", "未完成")
+        self.t3.messages["a"][-1]["status"] = "running"
+        self.list_now()
+        self.tick()
+        self.tick(t3_replies.PROJECTION_WAIT_S + 1)
+        self.assertEqual(self.spoken, [("final", "正文完整")])
+        self.assertFalse(self.watcher._runs)
+
     def test_narration_off_reads_only_final_and_polls_rarely(self):
         self.narrate = False
         self.tick()

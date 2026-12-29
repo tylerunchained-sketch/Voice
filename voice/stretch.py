@@ -1,16 +1,34 @@
 """Streaming waveform similarity overlap-add with a short ramp at speech edges."""
-import numpy as np
-from scipy.signal import correlate
+from __future__ import annotations
 
-from .speech_pacing import LongSighPause
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
+
+
+@lru_cache(maxsize=8)
+def _window(length):
+    import numpy as np
+
+    values = np.hanning(length).astype(np.float32)
+    values.flags.writeable = False
+    return values
 
 
 class WSOLAStreamer:
     """Stretch a speech piece, tapering only its outer edges after speed conversion."""
 
     def __init__(self, sr: int = 24000, get_speed=lambda: 1.0, *, pace_long_sigh: bool = False):
+        import numpy as np
+
         self.sr = sr
-        self.sigh_pause = LongSighPause(sr) if pace_long_sigh else None
+        self.sigh_pause = None
+        if pace_long_sigh:
+            from .speech_pacing import LongSighPause
+
+            self.sigh_pause = LongSighPause(sr)
         self.get_speed = get_speed
         win_len = int(sr * 0.032)
         if win_len % 2 == 1:
@@ -18,15 +36,13 @@ class WSOLAStreamer:
         self.win_len = win_len
         self.hs = win_len // 2
         self.tol = int(sr * 0.008)
-        self.hann = np.hanning(win_len).astype(np.float32)
+        self.hann = _window(win_len)
         self.in_buf = np.zeros(0, dtype=np.float32)
-        self.out_tail = np.zeros(self.hs, dtype=np.float32)
-        self.w_tail = np.zeros(self.hs, dtype=np.float32)
         self.prev_in_pos = 0
         self.next_nom = 0.0
         self.started = False
         edge = max(2, round(sr * 0.006))
-        self.ramp = np.hanning(2 * edge).astype(np.float32)[:edge]
+        self.ramp = _window(2 * edge)[:edge]
         self.pending = np.empty(0, dtype=np.float32)
         self.emitted = 0
 
@@ -39,6 +55,10 @@ class WSOLAStreamer:
         return self.sigh_pause.process(audio, final=True) if self.sigh_pause else audio
 
     def _taper(self, samples: np.ndarray, *, final: bool) -> np.ndarray:
+        if not final and not samples.size:
+            return samples
+        import numpy as np
+
         edge = len(self.ramp)
         audio = np.concatenate((self.pending, samples))
         if final:
@@ -56,6 +76,8 @@ class WSOLAStreamer:
         return audio
 
     def _stretch(self, chunk: np.ndarray) -> np.ndarray:
+        import numpy as np
+
         chunk = np.asarray(chunk, dtype=np.float32).reshape(-1)
         if len(chunk) == 0:
             return np.zeros(0, dtype=np.float32)
@@ -71,13 +93,22 @@ class WSOLAStreamer:
             if len(self.in_buf) < win_len:
                 return np.zeros(0, dtype=np.float32)
             frame = self.in_buf[:win_len] * hann
-            first = frame[:hs].copy()
+            first = frame[:hs]
             w0 = hann[:hs]
             m0 = w0 > 1e-4
             first[m0] /= w0[m0]
             out_pieces.append(first)
             self.out_tail = frame[hs:].copy()
-            self.w_tail = hann[hs:].copy()
+            # Every overlap uses the same two halves of this Hann window.
+            self._weight = hann[hs:] + w0
+            self._weight[self._weight <= 1e-4] = 1.0
+            # At speech rates SciPy chooses the same direct 1-D operation.
+            # Keep its automatic FFT choice available for very high rates.
+            if self.sr > 96000:
+                from scipy.signal import correlate
+                self._correlate = correlate
+            else:
+                self._correlate = np.correlate
             self.prev_in_pos = 0
             self.next_nom = hs * speed
             self.started = True
@@ -94,32 +125,32 @@ class WSOLAStreamer:
             s1 = min(len(self.in_buf) - win_len, nom + tol)
             if s1 > s0 and float(np.dot(ref, ref)) > 1e-8:
                 cand = self.in_buf[s0 : s1 + hs]
-                corr = correlate(cand, ref, mode="valid")
+                corr = self._correlate(cand, ref, mode="valid")
                 best = s0 + int(np.argmax(corr))
             else:
                 best = nom
 
-            frame = self.in_buf[best : best + win_len] * hann
-            mixed = self.out_tail + frame[:hs]
-            wmix = self.w_tail + hann[:hs]
-            mask = wmix > 1e-4
-            mixed[mask] /= wmix[mask]
+            mixed = self.in_buf[best : best + hs] * hann[:hs]
+            mixed += self.out_tail
+            mixed /= self._weight
             out_pieces.append(mixed)
 
-            self.out_tail = frame[hs:].copy()
-            self.w_tail = hann[hs:].copy()
+            np.multiply(self.in_buf[best + hs : best + win_len], hann[hs:], out=self.out_tail)
             self.prev_in_pos = best
             self.next_nom += hs * speed
 
         keep_from = max(0, min(self.prev_in_pos, int(self.next_nom) - tol) - hs)
         if keep_from > 4096:
-            self.in_buf = self.in_buf[keep_from:]
+            # A slice would pin the entire input packet until the next call.
+            self.in_buf = self.in_buf[keep_from:].copy()
             self.prev_in_pos -= keep_from
             self.next_nom -= keep_from
 
         return np.concatenate(out_pieces) if out_pieces else np.zeros(0, dtype=np.float32)
 
     def _finish(self) -> np.ndarray:
+        import numpy as np
+
         # Only the first half of the last aligned frame has been emitted.
         # Play its exact continuation at native speed through the final partial window.
         start = self.prev_in_pos + self.hs if self.started else 0

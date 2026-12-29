@@ -50,12 +50,27 @@ Voice 内部可播报对话自动获得指引，支持工具的陪伴会话按�
 
 已安装陪伴扩展时，`extension companion afterimage` 可查本机候选程序。用户同意让当前对话模型看到相关片名、字幕、描述和画面后，按 `docs/companion.md` 中的「影视讨论」核对资料库和接入。只读检索按当前聊天中的明确观看进度执行。
 
+## 升级和回退
+
+升级和回退都要用**单独解压的干净新版**里的 `VoiceCtl.exe`。将新版解压到空目录，不覆盖旧安装，不在新版目录配置插件。以下命令从新版目录运行，目标是原来含 `Voice.exe` 的安装目录。也可双击 [Upgrade.exe](packaging.md#升级和回退) 操作。
+
+```powershell
+.\VoiceCtl.exe upgrade "D:\应用\Voice" --dry-run
+```
+
+1. 预检无需退出 Voice。核对 `ok`、`target`、`from_version`、`to_version`、`profile` 和 `plugins`。即使 `ok` 为真，也要检查 `missing`。若缺少陪伴附件，加上 `--companion "新版配套文件.voiceaddon"` 重新预检。已装的 Ming 使用新版内置 wheel，其他插件不兼容时整次中止。
+2. 仅在预检通过、`missing` 为空且用户已确认操作后写入。先确保录音和草稿已保存，从托盘「退出 Voice」，不要强制结束进程。保留其余参数，去掉 `--dry-run` 执行。失败时检查 `error`，处理后重新预检。
+3. 成功后记录 `backup`（程序备份目录）和 `settings_backup`（设置备份路径）。沿用原配置和快捷方式，按用户授权从原目录启动并验证。
+4. 回退时使用 `upgrade "D:\应用\Voice" --rollback "上次返回的 backup 目录" --dry-run`。核对版本和目录，按上述步骤确认、退出并去掉 `--dry-run`。回退只换程序，保留之后的设置和用户数据。单独恢复插件用 `plugins rollback`。
+
 ## 改参数
 
 - 先运行 `schema tts.breeze` 和 `get tts.breeze temperature top_k cfg_scale seed`。只读取需要的字段。所有面板参数使用同一份定义。
 - 查看识别引擎的能力和上下文说明可运行 `asr-skill` 或 `asr-skill 引擎名`。合成引擎的用法见上文。
 - 小改动可以用 `setup tts.breeze --option temperature=0.72 --option top_k=42 --keep-selection`。保留用户的参考声音、逐字稿、模型位置和其他参数。对音色作判断时，要明确区分实际试听与波形检测。
 - 只改设置可用 `set desktop speed=1.1`。多组修改使用 `apply 配置.json`。打开面板时会交给它处理。可以先加 `--dry-run`，写入时带上最新的 `--if-revision`。
+- [QQ 本人私聊](qq.md)随主包提供。请用户在「设置 → 渠道 → QQ 机器人 → 配置」里[扫码绑定](qq-setup.md)。用 `get channel.qq mode echo default_profile` 查看模式，不索取密钥、二维码或配对码。启用陪伴前，另行核对该私聊的扩展授权。
+- T3 自动朗读用 `get t3 reply_mode` 查询范围。用户选择跟随本机所有项目时用 `set t3 reply_mode=auto`，切回手动用 `set t3 reply_mode=manual`。保留 `projects` 名单，勿把项目路径带入日志。需要已启用的合成引擎。
 - 操作后使用 `get` 或 `verify asr`、`verify tts` 核对。必要时按相反顺序执行 `undo 编号`。若设置有冲突，重新读取后再决定。
 - 运行中的会话看 `status`。示例命令 `session channel effort=high --scope 状态标识`。`queued` 表示已提交，等 `pending` 清除后再查询实际值。
 

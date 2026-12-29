@@ -4,14 +4,26 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+import weakref
+
+import numpy as np
 
 from voice import asr_terms, dictation_text, qwen_hybrid
 from voice.qwen_asr import QwenRecognizer
 
 
 class TermSelectionTests(unittest.TestCase):
+    def test_warmup_populates_the_index_used_by_the_first_recheck(self):
+        words = "海兰|海蓝\n北风"
+        dictation_text._vocabulary.cache_clear()
+        dictation_text.warm_hotwords(words)
+        with patch.object(dictation_text, "_sounds", wraps=dictation_text._sounds) as sounds:
+            self.assertIsNotNone(asr_terms.select("听见海蓝。", words))
+            sounds.assert_called_once_with("听见海蓝。")
+
     def test_correct_names_are_not_rechecked_against_equal_length_homophones(self):
         for words in ("北风\n北峰", "北峰\n北风"):
             for name in ("北风", "北峰"):
@@ -92,6 +104,54 @@ class TermSelectionTests(unittest.TestCase):
 
 
 class LocalEngineTests(unittest.TestCase):
+    def test_model_loading_overlaps_optional_warmup_and_first_pass_does_not_wait_for_it(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_warmup(words):
+            entered.set()
+            try:
+                release.wait(3)
+                raise ImportError("optional dictionary unavailable")
+            finally:
+                finished.set()
+
+        def load(config):
+            self.assertTrue(entered.wait(2))
+            return SimpleNamespace(asr=lambda **kw: SimpleNamespace(text="原文"), shutdown=lambda: None)
+
+        rec = QwenRecognizer()
+        rec.configure(dict(model=str(Path.cwd()), backend="gguf", relisten=True, relisten_words="海兰"))
+        self.addCleanup(rec.close)
+        with patch.object(qwen_hybrid, "configuration", return_value={}), patch.object(qwen_hybrid, "load", load), \
+                patch("voice.qwen_asr.warm_hotwords", side_effect=slow_warmup) as prepare:
+            try:
+                rec.start()
+                self.assertEqual(rec.transcribe_chunk(bytes(200), ""), [("", "原文")])
+                self.assertFalse(finished.is_set())
+                prepare.assert_called_once_with("海兰")
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(2))
+
+    def test_disabled_or_empty_relisten_skips_warmup(self):
+        with patch.object(qwen_hybrid, "configuration", return_value={}), patch.object(qwen_hybrid, "load"), \
+                patch("voice.qwen_asr.Thread") as thread:
+            for enabled, words in ((True, ""), (False, "海兰")):
+                rec = QwenRecognizer()
+                rec.configure(dict(model=str(Path.cwd()), backend="gguf", relisten=enabled, relisten_words=words))
+                rec.start()
+                rec.close()
+            thread.assert_not_called()
+
+    def test_warmup_thread_failure_does_not_abort_model_load(self):
+        rec = QwenRecognizer()
+        rec.configure(dict(model=str(Path.cwd()), backend="gguf", relisten=True, relisten_words="海兰"))
+        self.addCleanup(rec.close)
+        with patch.object(qwen_hybrid, "configuration", return_value={}), patch.object(qwen_hybrid, "load") as load, \
+                patch("voice.qwen_asr.Thread", side_effect=RuntimeError("thread unavailable")):
+            rec.start()
+            load.assert_called_once_with({})
+
     def decoder(self, **options):
         rec = QwenRecognizer()
         rec.configure({"backend": "gguf", "temperature": 0.4, "vocabulary": "常规背景",
@@ -128,6 +188,40 @@ class LocalEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "原始错误"):
             rec.transcribe_chunk(bytes(4000), "")
 
+    def test_only_one_utterance_can_reuse_a_matching_sdk_encoder(self):
+        class QwenAudioEncoder:
+            __module__ = "qwen_asr_gguf.inference.encoder"
+            calls = 0
+
+            def encode(self, samples):
+                self.calls += 1
+                return np.array([[self.calls]], np.float32), 0.2
+
+        original = QwenAudioEncoder()
+        engine = SimpleNamespace(encoder=original)
+        audio = np.arange(5000, dtype=np.float32)
+        with qwen_hybrid.relisten_audio(engine, audio, True):
+            wrapper = weakref.ref(engine.encoder)
+            features, _ = engine.encoder.encode(audio[:])
+            features.fill(-1)  # A consumer cannot corrupt the cached features.
+            again, elapsed = engine.encoder.encode(audio[:])
+            self.assertEqual((again.item(), elapsed, original.calls), (1., 0., 1))
+            engine.encoder.encode(audio.copy())
+            engine.encoder.encode(audio[:-1])
+            self.assertEqual(original.calls, 3)
+        self.assertIs(engine.encoder, original)
+        self.assertIsNone(wrapper())
+        with self.assertRaisesRegex(ValueError, "failed"), qwen_hybrid.relisten_audio(engine, audio, True):
+            self.assertEqual(engine.encoder.encode(audio)[0].item(), 4.)
+            raise ValueError("failed")
+        self.assertIs(engine.encoder, original)
+        for samples, enabled in ((audio, False), (np.zeros(400001), True)):
+            with qwen_hybrid.relisten_audio(engine, samples, enabled):
+                self.assertIs(engine.encoder, original)
+        engine.encoder = other = Mock()
+        with qwen_hybrid.relisten_audio(engine, audio, True):
+            self.assertIs(engine.encoder, other)
+
 
 class IsolatedEngineTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -161,11 +255,40 @@ def load(config):
 '''
         marker = 'if __name__ == "__main__":'
         fixture.write_text(source.replace(marker, body + "\n" + marker), encoding="utf8")
-        with patch.object(qwen_hybrid, "__file__", str(fixture)):
+        warmed = threading.Event()
+        with patch.object(qwen_hybrid, "__file__", str(fixture)), \
+                patch("voice.qwen_asr.warm_hotwords", side_effect=lambda words: warmed.set()) as prepare:
+            await self.engine.start()
+            self.assertTrue(await asyncio.to_thread(warmed.wait, 2))
             self.assertEqual(await self.engine.transcribe_chunk(bytes(6400), ""), [("", "听见海兰。")])
             proc = self.engine.child
             self.assertEqual(await self.engine.transcribe_chunk(bytes(2000), ""), [("", "下一段")])
+            self.assertEqual(await self.engine.transcribe_chunk(bytes(6400), ""), [("", "听见海兰。")])
             self.assertIs(proc, self.engine.child)
+            prepare.assert_called_once_with(self.engine.options["relisten_words"])
+
+    async def test_review_sends_only_the_selected_hint_and_finishes_unmatched_audio(self):
+        engine = self.engine
+        engine.start = AsyncMock()
+        engine._request = AsyncMock(side_effect=[{"text": text} for text in ("海蓝", "海兰", "北风", "", "")])
+        pcm = bytes(range(256)) * 100
+        for expected in ([("", "海兰")], [("", "北风")], []):
+            self.assertEqual(await engine.transcribe_chunk(pcm, ""), expected)
+        calls = [call.args[0] for call in engine._request.await_args_list]
+        self.assertEqual(calls[1], {"hint": "可能出现的热词：海兰"})
+        self.assertEqual(calls[3], {"hint": ""})
+        self.assertEqual([c.get("pcm") for c in calls], [pcm, None, pcm, None, pcm])
+
+    async def test_cancel_while_selecting_cannot_leave_the_helper_waiting_for_a_hint(self):
+        engine = self.engine
+        engine.start = AsyncMock()
+        engine.child = object()
+        engine._request = AsyncMock(return_value={"text": "海蓝"})
+        with patch.object(engine, "close", AsyncMock()) as close, \
+                patch.object(asr_terms, "select", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await engine.transcribe_chunk(bytes(1600), "")
+            close.assert_awaited_once()
 
     async def test_recheck_timeout_retires_child_and_cancellation_is_not_swallowed(self):
         engine = self.engine

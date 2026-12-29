@@ -55,7 +55,7 @@ def _adjust(panel, request):
             or state["id"] != request.get("id")):
         raise ValueError("会话已经变化，请先刷新状态。")
     if field in ("barge", "outdoor_enabled"):
-        if type(value) is not bool or not state.get("voice"):
+        if type(value) is not bool or not state.get("voice") or not state.get("realtime", True):
             raise ValueError("此语音开关不可用，或开关值无效。")
     elif field not in ("asr_engine", "profile_id", "provider", "model", "effort") or not isinstance(value, str):
         raise ValueError("未知的会话选项或参数类型。")
@@ -108,11 +108,13 @@ def dispatch(settings, request, panel=None):
         return _adjust(panel, request)
     if panel is not None and not request.get("dry_run"):
         panel.check_config_change(request)
+        before_models = {key: configuration.read_json(settings, key, {}) for key in settings.allKeys()
+                         if key.startswith(("options/asr/", "options/tts/"))}
     result = commit(settings, request, describe=_describe(request))
     result["running"] = panel is not None
     if panel is not None and result.get("undo_id"):
         try:
-            result["applied"] = panel.apply_config_change(result["changed"])
+            result["applied"] = panel.apply_config_change(result["changed"], before_models=before_models)
         except Exception:
             result["applied"] = "restart"
             result["warning"] = "已保存。请重开 Voice 以刷新界面。"

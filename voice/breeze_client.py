@@ -1,22 +1,24 @@
 """Loopback client and process owner for Breeze-TTS-2.cpp v0.1.7."""
+from __future__ import annotations
 
 import atexit
 import hashlib
 import http.client
 import json
 import socket
-import os
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
+from .audio import floats
 from .breeze_protocol import BREEZE_CHAT_DELIVERY
-from .environment import profile_name
+from .environment import data_root, profile_name
 from .win_process import ABOVE_NORMAL_PRIORITY_CLASS, ManagedProcess, WindowsJob
 
 DEFAULT_BREEZE_PORT = 28088
@@ -71,7 +73,7 @@ class BreezeTTSClient:
         self.model_path = Path(model).resolve() if model else self.root / "models/breeze-tts-2-q8_0.gguf"
         self.external = external
         self.sampling = {**CHAT_SAMPLING, **(sampling or {})}
-        storage = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "VoiceFramework" / "Breeze"
+        storage = data_root() / "Breeze"
         if profile := profile_name():
             storage = storage / ("Voice-" + profile)
         self.voices_dir = Path(voices_dir).resolve() if voices_dir is not None else storage / "voices"
@@ -212,21 +214,23 @@ class BreezeTTSClient:
         with self._process_lock:
             self._ready = False
             self.abort_active_request()
-            proc, self._proc = self._proc, None
-            job, self._job = self._job, None
             try:
-                if job is not None:
-                    job.close()
-                if proc is not None:
-                    proc.wait(timeout=5)
+                if self._job is not None:
+                    self._job.close()
+                    self._job = None
+                if self._proc is not None:
+                    # Keep the process handle across a timeout. The next
+                    # unload must still observe the actual exit.
+                    self._proc.wait(timeout=5)
+                    self._proc.close()
+                    self._proc = None
             finally:
-                if proc is not None:
-                    proc.close()
                 self._voices = {}
                 if self._log is not None:
                     self._log.close()
                     self._log = None
-                atexit.unregister(self.stop)
+                if self._proc is None:
+                    atexit.unregister(self.stop)
 
     def abort_active_request(self, *, request_tag: object | None = None) -> bool:
         with self._request_lock:
@@ -392,12 +396,12 @@ class BreezeTTSClient:
                     if len(buf) & 1:
                         raise RuntimeError("Breeze 返回了不完整的 PCM 样本")
                     if buf:
-                        audio = np.frombuffer(bytes(buf), dtype="<i2").astype(np.float32) / 32768.0
+                        audio = floats(buf)
                         yield audio, SAMPLE_RATE, {}
                     return
                 buf.extend(data)
                 if len(buf) >= MIN_YIELD_BYTES:
                     end = len(buf) & ~1
-                    audio = np.frombuffer(bytes(buf[:end]), dtype="<i2").astype(np.float32) / 32768.0
+                    audio = floats(memoryview(buf)[:end])
                     del buf[:end]
                     yield audio, SAMPLE_RATE, {}

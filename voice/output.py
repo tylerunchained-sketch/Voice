@@ -5,21 +5,27 @@ from dataclasses import replace
 import uuid
 
 from .models import CaptureSource, EventKind, PlaybackSink, StreamEvent, TurnEnvelope
-from .playback import DesktopPlayback
 from .voice_protocol import plan_chat_pieces
 
 
 class LocalOutput:
-    def __init__(self, emit, *, device=None, playback=DesktopPlayback):
+    def __init__(self, emit, *, device=None, playback=None):
         self.emit = emit
         self.loop = asyncio.get_running_loop()
-        self.player = playback(self._on_drain, device=device)
+        self._device = device
+        self._volume = 1.0
+        self.player = playback(self._on_drain, device=device) if playback is not None else None
         self._turn = self._gid = None
         self._pending = self._pending_turn = None
         self._closed = False
         self._retired_through = -1
         self.controller = None
         self.failure = ""
+
+    def set_volume(self, volume):
+        self._volume = volume
+        if self.player is not None:
+            self.player.volume = volume
 
     def _on_drain(self, gid, error):
         self.loop.call_soon_threadsafe(self._finished, gid, error)
@@ -45,11 +51,18 @@ class LocalOutput:
             self.loop.create_task(self.controller.handle_event(event))
 
     def _begin(self, turn):
-        if turn.playback_gen_id <= self._retired_through:
+        if self._closed or turn.playback_gen_id <= self._retired_through:
             return False
         if self._turn != turn:
             if self._turn and turn.playback_gen_id <= self._turn.playback_gen_id:
                 return False
+            if self.player is None:
+                # Text-only, muted and cancelled replies never need a device
+                # worker or its numerical dependencies.
+                from .playback import DesktopPlayback
+
+                self.player = DesktopPlayback(self._on_drain, device=self._device)
+                self.player.volume = self._volume
             gid = self.player.begin()
             if gid is None:
                 raise RuntimeError("桌面音频设备正由其他会话使用")
@@ -170,4 +183,5 @@ class LocalOutput:
         self._closed = True
         if self._pending_turn:
             self.stop_audio(self._pending_turn)
-        self.player.shutdown()
+        if self.player is not None:
+            self.player.shutdown()

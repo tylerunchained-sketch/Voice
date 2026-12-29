@@ -180,6 +180,24 @@ class PanelSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(item["executable"], "other-private.exe")
             self.assertEqual(item["cwd"], "fixture-project")
 
+    async def test_codex_window_follows_provider_without_other_launch_arguments(self):
+        session = self.session
+        session.request.update(codex_window=600000, agent=dict(name="cli", options=dict(provider="agy")))
+        session.request["cli_presets"]["codex"] = dict(args='["--private"]')
+        session.channel_panel.provider = "codex"
+        for shared in (False, True):
+            session.channel_panel.use_presets = shared
+            for name in session.profiles:
+                options = session._initial_agent(name)["options"]
+                self.assertEqual(json.loads(options["args"]), ["-c", "model_context_window=600000"])
+        session.channel_panel = None
+        session._presets.clear()
+        session._initial_agent("read")
+        self.assertEqual(json.loads(session._presets["read", "codex"]["args"]), ["-c", "model_context_window=600000"])
+        session.channel_panel = self.transport.panel
+        session.request["codex_window"] = "1 --private"
+        self.assertNotIn("args", session._initial_agent("read")["options"])
+
     async def test_linked_switch_prepares_every_engine_before_retiring_any(self):
         self.session.discord_panel.shared = True
         agents = dict(self.session.drivers)
