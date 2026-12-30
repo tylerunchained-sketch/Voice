@@ -1,4 +1,21 @@
-# 让 Agent 配置 Voice
+# 让 Agent 调试和配置 Voice
+
+## 后台检查与重启
+
+从**目标安装目录**运行 `.\VoiceCtl.exe app status`。只查询不会打开面板。日常调试可直接用命令行，无需操作鼠标、键盘或托盘。沿用用户对本次工作和目标实例的授权，用户要求暂缓时就停下。
+
+```powershell
+$app = .\VoiceCtl.exe app status | ConvertFrom-Json
+if ($LASTEXITCODE -eq 0 -and $app.ok -and $app.running -and $app.instance) {
+    .\VoiceCtl.exe app restart --instance $app.instance --dry-run
+}
+```
+
+- 只想让 Voice 运行时用 `app start`。新进程默认隐藏面板，已经运行时也不会把窗口带到前台。需要启动时暂不加载合成模型可加 `--without-tts`。VoiceCtl 不转发临时环境变量 `VOICE_CHAT_API_KEY` 或 `VOICE_DISCORD_TOKEN`。遇到 `temporary_credentials` 时保留当前进程，沿用原启动方式，不要拆成先停再启来绕过保护。
+- 确需重启且预演通过时，用 `app restart --instance $app.instance --wait-idle 30`。只退出用 `app stop`，同样可预演、指定实例和等待。保留刚核对过的标识，遇到 `instance_changed` 重新确认目标。操作后再查状态，程序已启动不代表模型已加载或频道已连上。
+- 忙时查看 `blockers`。短任务可等它自然结束。草稿、未保存的内容或需要用户结束的活动交给用户处理，不代为丢弃或发送。旧版不认识 `app` 或返回 `unsupported` 时，首次升级可能仍需用户从托盘「退出 Voice」。不要强杀进程或改控另一份安装。详见[命令与返回值](settings.md#后台管理)。
+
+## 查询模型方案
 
 任何能运行本机程序、读取 UTF-8 JSON 的 Agent 都可以配置 Voice。用户可点「设置 → 复制给 Agent」，粘贴后补上「只装 Qwen3-ASR」或「识别用 Qwen3-ASR，合成用 MeloTTS」。使用粘贴的程序路径，或在目标 Voice 目录运行以下命令。源码环境用 `.\.venv\Scripts\python.exe -B -m voice.settings_cli` 替换 `.\VoiceCtl.exe`。
 
@@ -44,7 +61,7 @@ Voice 内部可播报对话自动获得指引，支持工具的陪伴会话按�
 
 ## 插件和陪伴扩展
 
-- `plugins list` 列出已装插件、随包插件和另行下载的附件。只安装用户信任的插件。安装后新命令立即可用，已打开的 Voice 需从托盘完全退出再启动。确认当前录音和草稿已处理，并按用户授权重启。插件回退用 `plugins rollback`。
+- `plugins list` 列出已装插件、随包插件和另行下载的附件。只安装用户信任的插件。安装后新命令立即可用，已打开的 Voice 需按上述步骤重启。插件回退用 `plugins rollback`。
 - 陪伴是单独的 `.voiceaddon` 文件。用 `guide` 返回的 `companion.filename` 和 `sha256` 核对配套文件，执行 `plugins install "文件的完整路径.voiceaddon" --offline`。用 `extension companion help` 核验，再按 `docs/companion.md` 配置。安装本身不会启用留存、主动联系或电脑权限。
 - `install_plugin` 时按计划检查插件。随包的 Ming 用 `plugins install ming-tiny`。普通本地 wheel 用 `plugins install "插件.whl" --offline`。安装并重启后重新查询 `guide` 和 `schema`。Ming 另需模型、上游源码和独立推理环境，或者已有的本机服务。
 
@@ -59,8 +76,8 @@ Voice 内部可播报对话自动获得指引，支持工具的陪伴会话按�
 ```
 
 1. 预检无需退出 Voice。核对 `ok`、`target`、`from_version`、`to_version`、`profile` 和 `plugins`。即使 `ok` 为真，也要检查 `missing`。若缺少陪伴附件，加上 `--companion "新版配套文件.voiceaddon"` 重新预检。已装的 Ming 使用新版内置 wheel，其他插件不兼容时整次中止。
-2. 仅在预检通过、`missing` 为空且用户已确认操作后写入。先确保录音和草稿已保存，从托盘「退出 Voice」，不要强制结束进程。保留其余参数，去掉 `--dry-run` 执行。失败时检查 `error`，处理后重新预检。
-3. 成功后记录 `backup`（程序备份目录）和 `settings_backup`（设置备份路径）。沿用原配置和快捷方式，按用户授权从原目录启动并验证。
+2. 仅在预检通过、`missing` 为空且用户已确认操作后写入。用**原安装目录**的 VoiceCtl 查 `app status`，记录是否在运行。若在运行，处理好录音和草稿，用 `app stop --instance 实例标识 --dry-run` 预演，再去掉 `--dry-run` 退出。确认已退出后，回到**单独解压的新版**，保留升级命令其余参数，去掉 `--dry-run` 执行。失败时检查 `error`，处理后重新预检。
+3. 成功后记录 `backup`（程序备份目录）和 `settings_backup`（设置备份路径）。原本运行且获准恢复时，用**原安装目录**更新后的 VoiceCtl 执行 `app start` 并查 `app status` 验证。
 4. 回退时使用 `upgrade "D:\应用\Voice" --rollback "上次返回的 backup 目录" --dry-run`。核对版本和目录，按上述步骤确认、退出并去掉 `--dry-run`。回退只换程序，保留之后的设置和用户数据。单独恢复插件用 `plugins rollback`。
 
 ## 改参数

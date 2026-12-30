@@ -24,6 +24,8 @@ Voice Framework 给你的语音模型提供一个 Windows 图形界面。用语�
 
 ### 让自己的 Agent 帮忙配置
 
+日常调试时，Agent 可在安装目录运行 `.\VoiceCtl.exe app status` 检查状态，并在授权范围内[后台启动、退出或重启](docs/agent-quickstart.md#后台检查与重启)。默认不弹出面板，无需反复操作托盘。
+
 在「设置」里点「复制给 Agent」，粘贴给能操作本机的 Agent，再补上你的要求。已有模型时附上目录。
 
 > 识别用 Qwen3-ASR，合成用 MeloTTS。请先检查已有模型，分别试跑，成功后再保存。

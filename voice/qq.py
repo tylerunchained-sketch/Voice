@@ -11,7 +11,7 @@ from uuid import uuid4
 import wave
 
 from .agents import pipe_process, read_message, write_message
-from .channel_api import ChannelReady, channel_profiles
+from .channel_api import BridgeActivity, ChannelReady, channel_profiles
 from .models import valid_channel_id
 from .voice_messages import VoiceMessages
 
@@ -157,6 +157,7 @@ class QQ:
 
     def __init__(self):
         self.ready = ChannelReady()
+        self._activity = BridgeActivity()
         self.grants = {}
         self._lock = asyncio.Lock()
         self._inbox = asyncio.Queue()
@@ -190,6 +191,8 @@ class QQ:
         try:
             while True:
                 event = await _read(child)
+                if self._activity.receive(event):
+                    continue
                 kind = event["type"]
                 if kind in ("failed", "receipt"):
                     future = self._pending.get(event["key"])
@@ -228,7 +231,7 @@ class QQ:
     async def _connection(self, send_only=False):
         secret = await asyncio.to_thread(self._secret)
         async with _open(self.guild, secret, user=self.user, audio=self.voice_enabled,
-                         receiveOnly=self.receive_only, sendOnly=send_only) as child:
+                         receiveOnly=self.receive_only, sendOnly=send_only, lifecycle=not send_only) as child:
             self._child = child
             listener = asyncio.create_task(self._listen(child))
             try:
@@ -281,6 +284,10 @@ class QQ:
                         event["channel"] = "c2c"
                     yield event
             raise RuntimeError("QQ 连接已终止，请检查应用状态后重连。")
+
+    async def _confirm_idle(self, token):
+        return (await self._activity.confirm(self._child, token) and self._inbox.empty()
+                and not self._decoding and not self._pending and not self._tasks)
 
     async def _send(self, kind, anchor, **data):
         if self.receive_only or not self.ready.is_set() or not self._child:

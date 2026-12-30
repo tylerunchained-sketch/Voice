@@ -4,6 +4,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
+from time import monotonic
+from typing import Callable
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
@@ -11,6 +14,7 @@ from .environment import KEYS, requested_keys
 from .plugins import BUILTINS, same_model_spec
 
 MODEL_LABELS = {"asr": "语音识别", "tts": "语音合成"}
+IDLE_TIMEOUT_MS = 1500
 
 
 def isolate_access(child):
@@ -53,6 +57,15 @@ class _ModelSwitch:
                     **{self.kind + "_unloaded": True, self.kind + "_unconfirmed": True})
 
 
+@dataclass
+class _IdleCheck:
+    token: str
+    bridge: int
+    child: QProcess
+    deadline: float
+    callback: Callable[[list[str]], None] | None
+
+
 class Service(QObject):
     result = Signal(dict)
     channel = Signal(dict)
@@ -80,6 +93,99 @@ class Service(QObject):
         self._stopped = set()
         self._stalled = set()
         self._plugin_inputs = set()
+        self._channel_state = "starting"
+        self._channel_revision = 0
+        self._idle_check = None
+        self._idle_closing = False
+        self._exit_waiters = []
+
+    def lifecycle_state(self) -> dict:
+        """Last reported channel state is informational. Only its owner can authorize exit."""
+        blockers = []
+        if self.dictations:
+            blockers.append("dictation")
+        if self.active is not None:
+            blockers.append("desktop_task")
+        if self._model_switch or self._preloads:
+            blockers.append("model_change")
+        if self._probes:
+            blockers.append("probe")
+        if self._stopped or self._idle_closing or any(
+                child is not self.process and child is not self._owners.get(self.bridge) for child in self._buffers):
+            blockers.append("worker_stopping")
+        state = "disconnected"
+        if self.bridge is not None:
+            state = self._channel_state
+            if self.bridge not in self._owners or self.bridge in self._stopped:
+                state = "stopping"
+            if state != "idle":
+                blockers.append("channel_" + state)
+        return dict(channel_state=state, blockers=blockers)
+
+    def request_idle_exit(self, callback: Callable[[list[str]], None]) -> None:
+        if self._idle_check:
+            callback(["exit_pending"])
+            return
+        blockers = self.lifecycle_state()["blockers"]
+        if blockers or self.bridge is None:
+            callback(blockers)
+            return
+        child = self._owners[self.bridge]
+        token = uuid4().hex
+        deadline = monotonic() + IDLE_TIMEOUT_MS / 1000
+        self._idle_check = _IdleCheck(token, self.bridge, child, deadline, callback)
+        QTimer.singleShot(IDLE_TIMEOUT_MS, self, lambda: self._idle_reply(token, ["worker_timeout"]))
+        command = dict(id=self.bridge, action="idle_check", token=token, revision=self._channel_revision)
+        if child.write(json.dumps(command).encode("ascii") + b"\n") == -1:
+            self._idle_reply(token, ["worker_lost"])
+
+    def _idle_reply(self, token, blockers):
+        check = self._idle_check
+        if not check or token != check.token or check.callback is None:
+            return
+        if monotonic() >= check.deadline:
+            blockers = ["worker_timeout"]
+        elif self.bridge != check.bridge or self._owners.get(check.bridge) is not check.child:
+            blockers = ["channel_changed"]
+        elif check.child.state() == QProcess.ProcessState.NotRunning:
+            blockers = ["worker_lost"]
+        elif not blockers:
+            blockers = self.lifecycle_state()["blockers"]
+        callback, check.callback = check.callback, None
+        try:
+            callback(blockers)
+        finally:
+            if self._idle_check is check:
+                self.finish_idle_exit(False)
+
+    def finish_idle_exit(self, accepted: bool) -> None:
+        check = self._idle_check
+        if not check or check.callback is not None:
+            return  # A concurrent request was refused without starting another check.
+        self._idle_check = None
+        if accepted:
+            # Commit while the channel worker is still parked, before UI shutdown
+            # can spend time saving settings. No blocking waits on the Qt thread.
+            self._start_idle_shutdown()
+        elif check.child in self._buffers and check.child.state() != QProcess.ProcessState.NotRunning:
+            check.child.write(b'{"action":"idle_resume"}\n')
+
+    def _start_idle_shutdown(self):
+        if not self._idle_closing:
+            self._idle_closing = True
+            self._close_workers()
+
+    def when_idle_exited(self, callback: Callable[[], None]) -> None:
+        """After acceptance, quit only when every owned QProcess has actually exited."""
+        self._start_idle_shutdown()
+        if self._buffers:
+            self._exit_waiters.append(callback)
+        else:
+            callback()
+
+    def _invalidate_idle(self):
+        if self._idle_check:
+            self._idle_reply(self._idle_check.token, ["worker_changed"])
 
     @property
     def has_asr(self):
@@ -303,6 +409,18 @@ class Service(QObject):
             key = event.get("id")
             if not isinstance(key, (str, int)) or self._owners.get(key) is not child:
                 continue
+            if event["event"] == "lifecycle":
+                state = event.get("state")
+                if key == self.bridge and state in ("starting", "idle", "busy", "reconnecting"):
+                    self._channel_state = state
+                    self._channel_revision = event.get("revision")
+                    if state != "idle":
+                        self._invalidate_idle()
+                continue
+            if event["event"] == "idle_result":
+                if key == self.bridge:
+                    self._idle_reply(event.get("token"), [] if event.get("idle") is True else ["channel_busy"])
+                continue
             # A failed open and a failed decode leave different amounts of
             # work behind. Only the worker can tell whether a decoder remains.
             resident = event.pop("_desktop_asr", None)
@@ -367,6 +485,7 @@ class Service(QObject):
                 self.prepared.emit(dict(event, kind=kind))
         elif key == self.bridge:
             self.bridge = None
+            self._invalidate_idle()
             self._connecting_voice = self._channel_voice = None
             self._channel_asr = None
             self._channel_decoders.clear()
@@ -385,6 +504,7 @@ class Service(QObject):
     def _lost(self, child):
         if child not in self._buffers:
             return
+        self._invalidate_idle()
         if self.process is child:
             self.process = None
             self.invalidated.emit()
@@ -408,8 +528,13 @@ class Service(QObject):
             switch.exiting.remove(child)
             if result := self._advance_switch(switch):
                 self._terminal(switch.request["id"], result)
+        if not self._buffers:
+            waiters, self._exit_waiters = self._exit_waiters, []
+            for callback in waiters:
+                callback()
 
     def _send(self, message):
+        self._invalidate_idle()
         child = self._owners.get(message["id"])
         if child is not None:
             if keys := requested_keys(message):
@@ -424,6 +549,7 @@ class Service(QObject):
     def set_idle_minutes(self, kind, name, minutes):
         # Do not launch a worker just to update a timer. A new worker gets
         # the saved preference with its model specification.
+        self._invalidate_idle()
         message = dict(id=0, action="idle_policy", kind=kind, engine=name, minutes=minutes or 0)
         for child in {self.process, self._owners.get(self.bridge)} - {None}:
             child.write(json.dumps(message).encode("ascii") + b"\n")
@@ -473,6 +599,7 @@ class Service(QObject):
 
     def connect_channel(self, **params):
         self.sequence += 1
+        self._channel_state = "starting"
         self._channel_voice = None
         voice = params.get("tts") or {}
         self._connecting_voice = deepcopy(voice) if voice.get("name") and not params.get("tts_unloaded") else None
@@ -563,14 +690,15 @@ class Service(QObject):
             child.kill()
         elif not owned and child.state() != QProcess.ProcessState.NotRunning:
             self._exit(child)
-            QTimer.singleShot(2500, self, lambda: child.kill() if child in self._buffers else None)
+            QTimer.singleShot(2500, self, lambda: child.kill() if child in self._buffers and not self._idle_closing else None)
 
     @staticmethod
     def _exit(child):
         child.write(b'{"action":"exit"}\n')
         child.closeWriteChannel()
 
-    def close(self):
+    def _close_workers(self):
+        self._invalidate_idle()
         self._owners.clear()
         self.dictations.clear()
         self._stopped.clear()
@@ -585,7 +713,15 @@ class Service(QObject):
         self._probes.clear()
         self.bridge = self.active = self.process = None
         for child in list(self._buffers):
-            self._exit(child)
+            if child.state() == QProcess.ProcessState.NotRunning:
+                self._lost(child)
+            else:
+                self._exit(child)
+
+    def close(self):
+        if self._idle_closing:
+            return
+        self._close_workers()
         for child in list(self._buffers):
             if child in self._buffers:
                 if not child.waitForFinished(2500):

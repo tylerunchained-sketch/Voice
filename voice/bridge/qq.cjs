@@ -129,6 +129,7 @@ class Session {
       this.online = true;
       emit({ type: "ready" });
       for (const msg of this.replay.splice(0)) this.receive(msg);
+      this.activity();
     };
     bot.on("ready", ready);
     bot.on("resumed", ready);
@@ -149,6 +150,13 @@ class Session {
       }
     });
     bot.on("message", (_, msg) => this.receive(msg));
+  }
+
+  activity(token) {
+    if (this.config.lifecycle) this.emit({
+      type: "_activity", token, online: this.online,
+      busy: !!(this.queued || this.replay.length || this.pending.size),
+    });
   }
 
   receive(msg) {
@@ -215,20 +223,23 @@ class Session {
       }
       if (epoch === this.epoch) this.emit({ type: "clip", id, ...clip });
     };
-    this.queued++;
+    if (++this.queued === 1) this.activity();
     this.queue = this.queue.then(deliver).catch(() => this.emit({ type: "unsupported" }))
-      .finally(() => this.queued--);
+      .finally(() => { if (--this.queued === 0) this.activity(); });
   }
 
   async handle(req) {
+    if (this.config.lifecycle && req.type === "_idle_check") return this.activity(req.token);
     if (req.type === "cancel") {
       this.pending.delete(req.key);
+      this.activity();
       return;
     }
     const { user, code, audio, receiveOnly } = this.config;
     const key = req.key;
     const active = () => this.online && this.pending.get(key) === req;
     this.pending.set(key, req);
+    this.activity();
     try {
       if (!active() || receiveOnly || code || !validId(user) || req.user !== user ||
           (req.push && this.pushBlocked)) throw Error();
@@ -264,6 +275,7 @@ class Session {
       this.emit({ type: "failed", key });
     } finally {
       this.pending.delete(key);
+      this.activity();
     }
   }
 }

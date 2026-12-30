@@ -55,6 +55,7 @@ class CompanionRuntime:
         from .view import SharedView
 
         self.host = host
+        self.lifecycle_changed = getattr(host, "lifecycle_changed", lambda: None)
         self.ws = ws = Workspace(options, identity, active=True)
         self.opts, self.binding = ws.options, ws.binding
         self.daily, self.audience = self.binding.daily, ws.audience
@@ -82,6 +83,8 @@ class CompanionRuntime:
 
             self.reminders = ReminderScheduler(
                 ws.reminders, send_text=self.send_reminder,
+                lifecycle_changed=self.lifecycle_changed,
+                speech_available=host.speech_available,
                 voice_connection=self.connection_id, voice_allowed=self.voice_for,
                 idle_key=lambda: host.controller.notice_idle_key if host.available() else None,
                 speak=self.speak_reminder,
@@ -99,6 +102,14 @@ class CompanionRuntime:
             self.screen.start()
         if self.opts["review"] or self.opts["worker_enabled"] or self.opts["delivery_enabled"]:
             self.worker = asyncio.create_task(self._loop())
+
+    @property
+    def exit_busy(self):
+        # Exclude sleeping schedulers, future reminders and passive window hints.
+        screen = self.screen
+        tasks = self.work, screen.background, screen.sample
+        return bool(screen.watch or screen.pending or screen.messages or self.reminders.exit_busy
+                    or any(task and not task.done() for task in tasks))
 
     def voice_diagnostic(self, reason, detail=None):
         if (self.metrics and not self.closed and isinstance(reason, str)
@@ -757,6 +768,8 @@ class CompanionRuntime:
             if not self.available():
                 continue
             self.work = asyncio.create_task(self.tick())
+            self.lifecycle_changed()
+            self.work.add_done_callback(lambda _: self.lifecycle_changed())
             try:
                 await self.work
             except asyncio.CancelledError:

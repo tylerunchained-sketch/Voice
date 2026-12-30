@@ -104,6 +104,7 @@ class T3ReplyWatcher:
         self._finished = OrderedDict()
         self._listed = {}
         self._pending = deque()
+        self._offering = False
         self._generation = generation
         self._activity_epoch = getattr(activity, "epoch", 0)
         self._thread = threading.Thread(target=self._loop, name="Voice T3 replies", daemon=True)
@@ -121,6 +122,11 @@ class T3ReplyWatcher:
         with self._lock:
             self._generation += 1
             self._pending.clear()
+
+    def blocks_exit(self, *, voice_enabled: bool) -> bool:
+        # A muted backlog can resume later. It is not an active delivery.
+        with self._lock:
+            return self._offering or (voice_enabled and bool(self._pending))
 
     def refresh(self):
         """A direct message just started or steered a turn in a selected project."""
@@ -233,6 +239,7 @@ class T3ReplyWatcher:
             generation = self._generation
             item = self._pending.popleft()
             text = item.text or reply.texts[-1]
+            self._offering = True
         try:
             # Pending, expired or evicted narration was never heard. Deduplicate only
             # against the baseline and text actually accepted by desktop playback.
@@ -264,6 +271,9 @@ class T3ReplyWatcher:
             LOGGER.debug("T3 reply offered for playback")
         except Exception:
             LOGGER.warning("T3 reply speech failed")
+        finally:
+            with self._lock:
+                self._offering = False
 
     # -- polling ---------------------------------------------------------------------------------------
 

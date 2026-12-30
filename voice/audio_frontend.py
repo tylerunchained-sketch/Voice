@@ -390,6 +390,14 @@ class CPUAudioFrontend:
             return None
         return "paused" if cand.held and cand.old is not None and self._controller.is_held(cand.old) else "shadow"
 
+    @property
+    def input_pending(self) -> bool:
+        # Speech can precede capture by a few packets. A lone noisy packet
+        # must not outlive a silent RTP stream.
+        return self._candidate is not None or bool(
+            self._consec_speech_ms and self._last_rtp_at is not None
+            and self._clock() - self._last_rtp_at < PACKET_GAP_MS / 1000)
+
     def start(self) -> None:
         if self._ticker is None or self._ticker.done():
             self._closed = False

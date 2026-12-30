@@ -118,6 +118,7 @@ class _Turn:
 class ExtensionHost:
     def __init__(self, session):
         self.session = session
+        self.lifecycle_changed = getattr(session, "_report_lifecycle", lambda: None)
         self.active = []
         self._modules = {}
         self._specs = {}
@@ -337,6 +338,7 @@ class ExtensionHost:
         info = dict(request_id=key, target=dict(target), purpose=purpose)
         timer = asyncio.get_running_loop().call_later(90, self._settle, key, None)
         self.waiting[key] = info, gen, timer, callback
+        self.lifecycle_changed()
         return deepcopy(info)
 
     def _settle(self, key, receipt):
@@ -347,6 +349,7 @@ class ExtensionHost:
             if not receipt and info["purpose"] != "reply" and not self.closed:
                 self.session.output.enqueue(dict(type="cancel_notice", id=key))
             callback(receipt)
+            self.lifecycle_changed()
 
     def receive(self, event):
         if not self.switching and event.get("type") in ("voice", "notice") and event.get("voiceReason"):
@@ -459,6 +462,7 @@ class ExtensionHost:
                                      receipt=entry.receipt)
             except Exception as error:
                 self.notice(f"扩展未能记下本轮结果。{error}")
+        self.lifecycle_changed()
 
     def _publish_grants(self):
         self.channel.grants = deepcopy(self.grants)

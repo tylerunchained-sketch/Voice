@@ -53,6 +53,7 @@ class DictationUI(QObject):
         self.timer.timeout.connect(lambda: self.release(limited=True))
         self.probes = ThreadPoolExecutor(2, "Voice focus")
         self.delivery = ThreadPoolExecutor(1, "Voice dictation")
+        self._last_delivery = None
         self._closed = False
         self.sessions = {}
         self.recording = self.latest = self._retry_item = None
@@ -181,7 +182,7 @@ class DictationUI(QObject):
                         self._retry_item = None
                     note = "正在核对输入位置…" if self.latest is item else "正在核对上一条输入位置…"
                     self.update.emit(item.text, note, False)
-                self.delivery.submit(self._deliver, item, item.launcher)
+                self._last_delivery = self.delivery.submit(self._deliver, item, item.launcher)
         elif event in ("error", "stopped"):
             item.text = message.get("partial") or item.partial
             self.log.record("runtime_terminal", id=item.key[:8], kind=event,
@@ -310,8 +311,14 @@ class DictationUI(QObject):
             if self._can_display(item):
                 self.update.emit(item.text, "正在重试…", False)
             self._sync_processing()
-            self.delivery.submit(self._deliver, item, self.panel.settings.value("t3/launcher", ""), retry=True)
+            self._last_delivery = self.delivery.submit(
+                self._deliver, item, self.panel.settings.value("t3/launcher", ""), retry=True)
             self.changed.emit()
+
+    @property
+    def delivering(self):
+        # Cancellation clears sessions immediately. The single FIFO worker may still be typing.
+        return self._last_delivery is not None and not self._last_delivery.done()
 
     def cancel(self):
         self.timer.stop()

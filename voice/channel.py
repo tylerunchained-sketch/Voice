@@ -11,6 +11,8 @@ class ChannelOutput:
         self.runtime, self.channel = runtime, channel
         self.emit = runtime.emit
         self.queue = asyncio.Queue()
+        self.writing = False
+        self.activity = None
         self.controller = self.writer = None
         self._text = {}
         self._snapshots = {}
@@ -28,6 +30,7 @@ class ChannelOutput:
     async def _write(self):
         while True:
             event = await self.queue.get()
+            self.writing = True
             try:
                 confirm = event.get("confirm")
                 if (confirm and confirm["purpose"] != "reply" and self.extensions
@@ -43,7 +46,10 @@ class ChannelOutput:
                 else:
                     raise RuntimeError("语音渠道必须实现 send_event")
             finally:
+                self.writing = False
                 self.queue.task_done()
+                if self.activity and self.queue.empty():
+                    self.activity()
 
     def bind_input(self, turn, message_id):
         # A suspended turn can resume under a different playback generation.
@@ -59,7 +65,10 @@ class ChannelOutput:
                 event["reply_to"] = anchor
             if event["type"] == "text" and hasattr(self.channel, "reply_epoch"):
                 event["reply_epoch"] = self.channel.reply_epoch
+        started = not self.writing and self.queue.empty()
         self.queue.put_nowait(event)
+        if started and self.activity:
+            self.activity()
 
     def _control(self, turn, action):
         self.enqueue({"type": action, "gen": turn.playback_gen_id})

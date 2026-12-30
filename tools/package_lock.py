@@ -131,7 +131,7 @@ APPLICATION = (
     "qq",
     "__init__", "__main__", "addons", "afterimage_ui", "agent_protocol", "agents", "asr_chunks", "asr_skill", "asr_terms", "attachments", "audio", "audio_frontend",
     "background", "barge_evidence", "breeze", "breeze_client", "breeze_protocol", "breeze_ws", "capture", "channel",
-    "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings", "channel_settings", "channel_api", "voice_messages",
+    "config_store", "configuration", "control", "controller", "conversation", "desktop", "dictation", "dictation_log", "dictation_text", "dictation_ui", "discord", "discord_settings", "channel_settings", "channel_api", "voice_messages", "lifecycle",
     "engines", "environment", "extension_host", "hotkeys", "local_asr", "model_catalog", "model_discovery", "model_guide", "model_idle", "model_source", "model_ui", "models", "onboarding", "onnx_models", "output", "playback", "plugins",
     "preferences", "probe", "qwen_asr", "qwen_hybrid", "runtime", "service", "session_ui", "settings_cli", "speech_pacing", "stretch", "t3_activity", "t3_integration",
     "qq_credentials", "qq_setup", "qq_setup_ui",

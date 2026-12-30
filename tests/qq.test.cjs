@@ -19,6 +19,32 @@ function session(config = {}) {
   return { channel, bot, out, calls, msg, req };
 }
 
+test("QQ idle check sees queued input, offline replay and an outstanding receipt", async () => {
+  const { channel, bot, out, msg, req } = session({ lifecycle: true });
+  const check = async (online, busy) => {
+    const index = out.length;
+    await channel.handle({ type: "_idle_check", token: "probe" });
+    assert.deepEqual(out[index], { type: "_activity", token: "probe", online, busy });
+  };
+  await check(true, false);
+  bot.emit("disconnected");
+  channel.receive(msg);
+  await check(false, true);
+  bot.emit("resumed");
+  await check(true, true);
+  await channel.queue;
+  await check(true, false);
+  let release;
+  bot.send = () => new Promise(resolve => { release = resolve; });
+  const publishing = channel.handle(req);
+  await check(true, true);
+  release({ id: "sent" });
+  await publishing;
+  await check(true, false);
+  assert.equal(out.filter(e => e.type === "text").length, 1);
+  assert.equal(out.filter(e => e.type === "receipt").length, 1);
+});
+
 test("QQ media refuses lookalike hosts, arbitrary ports, non-TLS, oversize or invalid data", async () => {
   for (const url of ["https://qq.com.invalid/x", "http://media.qq.com", "https://127.0.0.1/",
     "https://x@media.qq.com", "https://media.qq.com:4444"]) await assert.rejects(download(url));

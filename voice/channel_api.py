@@ -10,16 +10,53 @@ class ChannelReady(asyncio.Event):
 
     def __init__(self):
         super().__init__()
+        self.revision = 0
         self.disconnected = asyncio.Event()
         self.disconnected.set()
 
     def set(self):
+        if not self.is_set():
+            self.revision += 1
         self.disconnected.clear()
         super().set()
 
     def clear(self):
+        if self.is_set():
+            self.revision += 1
         super().clear()
         self.disconnected.set()
+
+
+class BridgeActivity:
+    """Private Node pipe barrier. The ordinary listener remains the only reader."""
+
+    def __init__(self):
+        self.online = True
+        self.busy = False
+        self.changed = None
+        self._token = self._answer = None
+
+    def receive(self, event):
+        if event.get("type") != "_activity":
+            return False
+        self.online = event.get("online") is True
+        self.busy = event.get("busy") is not False
+        if self.changed:
+            self.changed()
+        if self._answer and event.get("token") == self._token and not self._answer.done():
+            self._answer.set_result(self.online and not self.busy)
+        return True
+
+    async def confirm(self, child, token):
+        from .agents import write_message
+
+        self._token = token
+        self._answer = asyncio.get_running_loop().create_future()
+        try:
+            await write_message(child, dict(type="_idle_check", token=token))
+            return await self._answer
+        finally:
+            self._answer = self._token = None
 
 
 def capabilities(channel, name):

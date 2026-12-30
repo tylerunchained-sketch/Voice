@@ -377,8 +377,12 @@ class ReminderScheduler:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         voice_allowed: Callable[[str], bool] = lambda _: True,
+        speech_available: Callable[[], bool] = lambda: True,
+        lifecycle_changed: Callable[[], None] = lambda: None,
     ):
         self.store = store
+        self.lifecycle_changed = lifecycle_changed
+        self._speech_available = speech_available
         self.voice_allowed = voice_allowed
         self._send_text, self._speak = send_text, speak
         self._voice_connection, self._idle_key = voice_connection, idle_key
@@ -390,6 +394,11 @@ class ReminderScheduler:
         self._voice: deque[_VoiceNotice] = deque()
         self._idle_since: float | None = None
         self._last_idle_key: object | None = None
+
+    @property
+    def exit_busy(self):
+        # Keep deferred speech for unmute, but always protect undelivered text.
+        return bool(self._sends or (self._voice and self._speech_available()))
 
     def start(self) -> None:
         if self._task is None:
@@ -448,6 +457,7 @@ class ReminderScheduler:
             LOGGER.warning("Reminder %d has no reliable receipt, delivery suspended", reminder.id)
         finally:
             self._sends.pop(reminder.id, None)
+            self.lifecycle_changed()
             self.changed()
 
     async def _check_voice(self, now: float) -> None:
@@ -496,11 +506,15 @@ class ReminderScheduler:
             if not self.store.first_attempt(reminder, now):
                 continue
             self._sends[reminder.id] = asyncio.create_task(self._send_occurrence(reminder))
+            self.lifecycle_changed()
             if (reminder.notice_id not in self._retry
                     and self.voice_allowed(reminder.profile_id) and now - reminder.due_at <= 600
                     and (connection := self._voice_connection()) is not None):
                 self._voice.append(_VoiceNotice(reminder, connection, monotonic))
+        queued = bool(self._voice)
         await self._check_voice(monotonic)
+        if queued and not self._voice:
+            self.lifecycle_changed()
         return min(delay, 0.25) if self._voice else delay
 
     async def _run(self) -> None:

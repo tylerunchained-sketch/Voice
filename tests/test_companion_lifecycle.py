@@ -182,6 +182,27 @@ class ContinuityTests(SessionTest):
         self.assertNotIn("今天在想大海的颜色", self.calls[-1][2])
         self.assertEqual(len(self.ws.memory.recent(audience=self.ws.audience, session=self.ws.session("home"))), 2)
 
+    async def test_text_reminder_delivery_blocks_exit_but_muted_voice_wait_does_not(self):
+        with patch("voice_companion.runtime.ReminderScheduler.start"):
+            await self.connect(reminders=True)
+        await self.respond("十分钟后提醒我读书")
+        self.transport.voice_active = True
+        scheduler = self.ext.reminders
+        item, = self.ws.reminders.pending()
+        with patch.object(scheduler, "_clock", return_value=item.due_at + 1):
+            await scheduler._tick()
+            sent = await self.pop()
+            self.assertTrue(scheduler._voice)
+            self.assertTrue(scheduler.exit_busy)
+            await self.transport.received.put(self.transport.receipt(sent))
+            await eventually(lambda: not scheduler._sends and not self.host.waiting)
+        self.assertFalse(self.host.speech_available())
+        self.assertFalse(self.ext.exit_busy)
+        self.assertTrue(scheduler._voice)
+        with patch.object(self.host.controller, "_speech_available", return_value=True):
+            self.assertTrue(self.ext.exit_busy)
+        self.assertFalse(self.ext.exit_busy)
+
     async def test_reminder_disconnect_after_queue_does_not_double_send(self):
         await self.connect(reminders=True)
         await self.respond("十分钟后提醒我读书")
@@ -525,6 +546,20 @@ class ScreenTests(SessionTest):
         _, stopped = await self.voice("好的，关闭陪看吧。")
         self.assertIn("已立即停止陪看", self.calls[-1][2])
         self.assertFalse(self.screen.busy)
+        self.capture.assert_not_called()
+
+    async def test_receipt_and_watch_hold_worker_busy_without_capturing(self):
+        self.transport.ready.set()
+        await eventually(lambda: self.bridge._reported == "idle")
+        _, response = await self.voice("开启屏幕陪看", action="screen")
+        await eventually(lambda: self.host.controller.state == VoiceState.IDLE)
+        self.assertIn(response["id"], self.host.waiting)
+        self.assertEqual(self.bridge._reported, "busy")
+        await self.ack(response)
+        self.assertIsNotNone(self.screen.watch)
+        self.assertEqual(self.bridge._reported, "busy")
+        self.screen.stop()
+        await eventually(lambda: self.bridge._reported == "idle")
         self.capture.assert_not_called()
 
     async def test_screen_mode_has_no_pixels_before_the_bound_text_receipt_and_stop_revokes(self):

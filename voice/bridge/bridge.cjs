@@ -73,11 +73,13 @@ class Bridge {
         this.lastInteraction = this.clock.now();
       }
       if (!this.closed) emit(event);
+      if (event.type === "voice") this.activity();
     };
     this.closed = this.ready = this.interrupted = false;
     this.channels = new Map();
     this.seen = new Set();
     this.inbox = [];
+    this.pending = 0;
     this.lastInteraction = -Infinity;
     this.claims = new Set();
     this.notices = new Map();
@@ -103,12 +105,30 @@ class Bridge {
     Promise.resolve().then(() => this.client?.destroy()).catch(() => {}).finally(this.finish);
   }
 
+  activity(token) {
+    if (this.lifecycle && this.ready) this.emit({
+      type: "_activity", token, online: this.available(),
+      busy: !!(this.text.queued || this.inbox.length || this.pending ||
+        this.voice?.recovering || (this.voice?.conn && !this.voice.input)),
+    });
+  }
+
+  async track(operation) {
+    if (++this.pending === 1) this.activity();
+    try { return await operation; }
+    finally { if (--this.pending === 0) this.activity(); }
+  }
+
   receive(event) {
     if (this.closed) return;
     try {
       if (event.type === "close") return this.close();
-      if (!this.config) return this.connect(validate(event));
+      if (!this.config) {
+        this.lifecycle = event.lifecycle === true;
+        return this.connect(validate(event));
+      }
       if (!this.ready) throw new Error("Unexpected command");
+      if (this.lifecycle && event.type === "_idle_check") return this.activity(event.token);
       if (this.config.receiveOnly) {
         return this.emit({ type: "notice", message: "仅接收模式不会发送消息或音频。", failed: true, id: event.id });
       }
@@ -287,6 +307,7 @@ class Bridge {
     this.channels = channels;
     this.text = new TextQueue({
       channels: this.channels, emit: this.emit,
+      activity: () => this.activity(),
       fail: (message, id, plainText) => {
         if (plainText && !config.sendOnly) this.emit({ type: "notice", message, id, failed: true });
         else this.fail(message, id);
@@ -302,6 +323,7 @@ class Bridge {
       this.emit({ type: "voice", active: false, message: "等待所选用户进入 Discord 语音频道。" });
     }
     this.replay();
+    this.activity();
   }
 
   available() {
@@ -314,6 +336,7 @@ class Bridge {
     this.revision++;
     this.initializing = false;
     if (!this.ready) return;
+    this.activity();
     this.voice?.suspend(detail);
     this.timeout = this.clock.after(15_000, () => this.fail("Discord 长时间断开，请重新连接。"));
   }
@@ -338,6 +361,7 @@ class Bridge {
     this.clock.cancel(this.timeout);
     this.voice?.resume(guild);
     this.replay();
+    this.activity();
   }
 
   replay() {
@@ -435,7 +459,7 @@ class Bridge {
     }
     if (!this.channels.has(original.channelId)) return;
     let message;
-    try { message = original.partial ? await original.fetch() : original; }
+    try { message = original.partial ? await this.track(original.fetch()) : original; }
     catch {
       this.emit({ type: "notice", message: "无法读取表情对应的旧消息，请检查消息是否存在及读取历史消息权限。" });
       return;
@@ -464,10 +488,10 @@ class Bridge {
         card.channelId !== interaction.channelId ||
         !interaction.customId.startsWith("voice:") || this.seen.has(interaction.id)) return;
     this.remember(interaction.id);
-    this.text.interact(interaction, (command, scope) => {
+    this.track(this.text.interact(interaction, (command, scope) => {
       if (command === "!join" || command === "!leave") return this.handleVoiceCommand(interaction.channelId, command);
       this.dispatch(interaction.channelId, interaction.id, command, undefined, [], scope);
-    }, this.interrupted)
+    }, this.interrupted))
       .catch(error => {
         if (error?.code === 10062 || error?.code === 40060) return;
         this.emit({ type: "notice", message: "Discord 面板操作失败，请发送 !panel 刷新。" });

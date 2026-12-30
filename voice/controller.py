@@ -510,6 +510,7 @@ class SessionController:
         self._llm_events = asyncio.Lock()
         self._state = VoiceState.IDLE
         self._state_changed = asyncio.Event()
+        self.activity_changed = None
         self._generation = 0
         self.interaction_seq = 0
         self._active: _TurnState | None = None
@@ -530,6 +531,8 @@ class SessionController:
     def _set_state(self, state: VoiceState) -> None:
         self._state = state
         self._state_changed.set()
+        if self.activity_changed:
+            self.activity_changed()
 
     async def wait_for_state_change(self, state: VoiceState) -> bool:
         """Wait for a different state or shutdown. All changes run on this loop."""
@@ -560,6 +563,13 @@ class SessionController:
                 or self._session_resets or self._deferred_texts):
             return None
         return self._generation, self._session_reset_seq
+
+    @property
+    def exit_idle_key(self) -> tuple[int, int] | None:
+        # A stopped turn can still be draining its decoder, driver or speaker.
+        if any(not task.done() for task in self._tasks):
+            return None
+        return self.notice_idle_key
 
     def is_notice(self, turn: TurnEnvelope) -> bool:
         return bool((active := self._owns(turn)) and active.is_notice)
@@ -658,9 +668,13 @@ class SessionController:
     def _task(self, work: Awaitable[None]) -> asyncio.Task[None]:
         task = asyncio.ensure_future(work)
         self._tasks.add(task)
+        if len(self._tasks) == 1 and self.activity_changed:
+            self.activity_changed()
 
         def done(completed: asyncio.Future[None]) -> None:
             self._tasks.discard(task)
+            if not self._tasks and self.activity_changed:
+                self.activity_changed()
             if not completed.cancelled() and (error := completed.exception()) is not None:
                 completed.get_loop().call_exception_handler({
                     "message": "Voice background task failed", "exception": error,

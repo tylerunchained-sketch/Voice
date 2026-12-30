@@ -113,6 +113,30 @@ async function fixture(t, config = {}, options = {}) {
   };
 }
 
+test("idle check fences the REST tail and gateway replay without sending a message", async t => {
+  let release;
+  const s = await fixture(t, { lifecycle: true }, { block: new Promise(resolve => { release = resolve; }) });
+  const check = (online, busy) => {
+    s.bridge.receive({ type: "_idle_check", token: "probe" });
+    assert.deepEqual(s.events.at(-1), { type: "_activity", token: "probe", online, busy });
+  };
+  check(true, false);
+  assert.equal(s.sent.length, 0);
+  s.bridge.receive(text);
+  await next();
+  check(true, true);
+  release();
+  await s.bridge.text.pending;
+  check(true, false);
+  s.client.emit("shardReconnecting", 0);
+  s.client.emit("messageCreate", message);
+  check(false, true);
+  s.client.emit("shardResume", 0);
+  check(true, false);
+  assert.equal(s.events.filter(e => e.type === "text").length, 1);
+  assert.equal(s.sent.length, 1);
+});
+
 test("import and no-token CLI are offline; invalid JSON never echoes the payload", () => {
   const run = (args, input) => {
     const result = spawnSync(process.execPath, args, {

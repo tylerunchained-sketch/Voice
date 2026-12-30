@@ -155,8 +155,9 @@ function panelView(data, voiceStatus, page = 0, rich = false) {
 // snapshot is replaced in place. If a send has already left the process,
 // reuse its returned message for the next edit, even after a newer delta.
 class TextQueue {
-  constructor({ channels, emit, fail, voiceStatus, canEmbed = () => false }) {
-    Object.assign(this, { channels, emit, fail, voiceStatus, canEmbed });
+  constructor({ channels, emit, fail, voiceStatus, canEmbed = () => false, activity }) {
+    Object.assign(this, { channels, emit, fail, voiceStatus, canEmbed, activity });
+    this.queued = 0;
     this.drafts = new Map();
     this.panels = new Map();
     this.retired = -1;
@@ -201,10 +202,13 @@ class TextQueue {
   }
 
   enqueue(job, id, onFailure = this.fail) {
+    if (++this.queued === 1) this.activity?.();
     this.pending = this.pending.then(() => {
       if (!this.closed) return job();
     }).catch(() => {
       if (!this.closed) onFailure("Discord 发送或编辑失败，部分内容可能已送达。请检查频道权限。", id);
+    }).finally(() => {
+      if (--this.queued === 0) this.activity?.();
     });
   }
 

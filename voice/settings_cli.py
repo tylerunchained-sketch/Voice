@@ -62,6 +62,18 @@ def _parser():
     commands.add_parser("list", help="列出全部设置组和已选引擎")
     commands.add_parser("devices", help="枚举本机音频设备，不开麦或播放")
     commands.add_parser("status", help="查看面板和会话，返回当前设置版本")
+    app = commands.add_parser("app", help="本机后台状态与安全启停，不打开面板", allow_abbrev=False)
+    operations = app.add_subparsers(dest="operation", required=True)
+    for name, help_text in (("status", "查看状态和阻塞原因"), ("start", "后台启动"),
+                            ("stop", "空闲时正常退出"), ("restart", "安全退出后后台启动")):
+        cmd = operations.add_parser(name, help=help_text, allow_abbrev=False,
+                                    description="单次本机核验最多 4 秒，启动和退出各最多等 15 秒。忙时默认立即拒绝。")
+        if name in ("stop", "restart"):
+            cmd.add_argument("--dry-run", action="store_true", help="仅检查，保留原实例")
+            cmd.add_argument("--wait-idle", type=int, default=0, metavar="SECONDS", help="等待空闲 0 到 300 秒")
+            cmd.add_argument("--instance", help="仅操作 app status 返回的此实例")
+        if name in ("start", "restart"):
+            cmd.add_argument("--without-tts", action="store_true", help="仅本次新进程保持 TTS 卸载")
     commands.add_parser("schema", help="查询可用参数、类型、默认值和范围").add_argument("group")
     tts_skill = commands.add_parser("tts-skill", help="读取指定或当前启用 TTS 引擎的协议与生效中的表达规则")
     tts_skill.add_argument("engine", nargs="?", help="TTS 入口点名称（留空则读取当前选中的 TTS）")
@@ -127,6 +139,9 @@ def execute(settings, args):
         return schemas[key]
 
     action = args.action
+    if action == "app":
+        from .lifecycle import run
+        return run(settings, args)
     if action == "upgrade":
         from .upgrade import run
         return run(args.target, companion=args.companion, rollback=args.rollback, dry_run=args.dry_run)
@@ -188,6 +203,7 @@ def execute(settings, args):
         for state in status["sessions"].values():
             state["token"] = _token(status, state)
         if action == "status":
+            status["app_status"] = "VoiceCtl app status"
             return status
         state = status["sessions"].get(args.session)
         if not state:
@@ -233,18 +249,24 @@ def main(argv=None, *, settings=None):
     for key in KEYS:
         os.environ.pop(key, None)
     app = QCoreApplication.instance() or QCoreApplication(["VoiceCtl"])
+    argv = sys.argv[1:] if argv is None else argv
+    lifecycle = bool(argv and argv[0] == "app")
+    args = None
     try:
         args = _parser().parse_args(argv)
         # Upgrade reads the target's configuration, never the fresh package's profile.
         if settings is None and args.action != "upgrade":
             settings = config.user_settings()
         result = execute(settings, args)
-        response = dict(ok=True, **result)
+        response = dict(ok=not (lifecycle and "error" in result), **result)
         output = json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf8")
     except (ValueError, OSError, TypeError, KeyError, RuntimeError, OverflowError, sqlite3.Error,
             ImportError, subprocess.SubprocessError) as error:
-        response = dict(ok=False, error=str(error) or type(error).__name__)
-        if isinstance(error, ValueError) and hasattr(error, "missing"):
+        if lifecycle:
+            response = dict(ok=False, error="invalid_arguments" if args is None else "control_unavailable")
+        else:
+            response = dict(ok=False, error=str(error) or type(error).__name__)
+        if not lifecycle and isinstance(error, ValueError) and hasattr(error, "missing"):
             response["missing"] = error.missing
         output = json.dumps(response, ensure_ascii=False).encode("utf8", "replace")
     sys.stdout.buffer.write(output + b"\n")

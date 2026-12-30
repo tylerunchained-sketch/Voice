@@ -22,6 +22,7 @@ internal static class Launcher
     static int Main(string[] args)
     {
         bool check = args.Length == 1 && args[0] == "--check";
+        bool background = false;
         string root = AppDomain.CurrentDomain.BaseDirectory;
 #if PLUGINS
         string module = "package_plugins";
@@ -29,13 +30,15 @@ internal static class Launcher
         string module = "voice.upgrade_ui";
 #else
         string module = "voice";
+        background = args.Length == 1 && args[0] == "--background";
 #endif
         try {
-            if (args.Length != 0 && !check) return 2;
+            if (args.Length != 0 && !check && !background) return 2;
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(root, @"runtime\python.exe"),
                 WorkingDirectory = root,
-                Arguments = "-B -X utf8 -m " + (check ? "package_check " + module : module),
+                Arguments = "-B -X utf8 -m " + (check ? "package_check " + module : module)
+                    + (background ? " --background" : ""),
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
@@ -43,6 +46,8 @@ internal static class Launcher
 #if PLUGINS || UPGRADE
             info.EnvironmentVariables.Remove("VOICE_CHAT_API_KEY");
             info.EnvironmentVariables.Remove("VOICE_DISCORD_TOKEN");
+#else
+            info.EnvironmentVariables["VOICE_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
 #endif
             info.EnvironmentVariables.Remove("QT_PLUGIN_PATH");
             info.EnvironmentVariables.Remove("QT_QPA_PLATFORM_PLUGIN_PATH");
@@ -51,12 +56,12 @@ internal static class Launcher
             if (!File.Exists(asio)) info.EnvironmentVariables.Remove("SD_ENABLE_ASIO");
             using (Process child = Process.Start(info)) {
                 child.WaitForExit();
-                if (child.ExitCode != 0 && !check)
+                if (child.ExitCode != 0 && !check && !background)
                     ShowError(child.ExitCode.ToString());
                 return child.ExitCode;
             }
         } catch (Exception e) {
-            if (!check) ShowError(e.Message);
+            if (!check && !background) ShowError(e.Message);
             return 1;
         }
     }

@@ -387,6 +387,46 @@ class WorkerIsolationTests(unittest.TestCase):
         self.wait(lambda: self.seen(key, "ready_channel"))
         return key
 
+    def test_idle_exit_dry_run_releases_the_same_worker_and_preserves_input(self):
+        key = self.connect()
+        results = []
+
+        def confirm(blockers):
+            results.append(blockers)
+            self.worker.finish_idle_exit(False)
+
+        self.wait(lambda: self.worker.lifecycle_state()["channel_state"] == "idle")
+        self.worker.request_idle_exit(confirm)
+        self.wait(lambda: results)
+        self.assertEqual(results, [[]])
+        self.check_channel(key)
+        self.assertFalse(any(e["event"] in ("idle_result", "lifecycle") for e in self.events))
+        self.worker.request_idle_exit(confirm)
+        self.worker.bridge_control("levels", volume=50)
+        self.assertTrue(results[-1])
+        self.worker.request_idle_exit(confirm)
+        self.wait(lambda: len(results) == 3)
+        self.assertEqual(results[-1], [])
+        self.assertEqual(key, self.worker.bridge)
+
+    def test_idle_exit_waits_for_real_worker_exit(self):
+        self.connect()
+        self.wait(lambda: self.worker.lifecycle_state()["channel_state"] == "idle")
+        finished, results = [], []
+        self.worker.process.finished.connect(lambda code, how: finished.append((code, how)))
+
+        def confirm(blockers):
+            results.append(blockers)
+            self.worker.finish_idle_exit(not blockers)
+            if not blockers:
+                self.worker.when_idle_exited(lambda: results.append("exited"))
+
+        self.worker.request_idle_exit(confirm)
+        self.wait(lambda: len(results) == 2)
+        self.assertEqual(results, [[], "exited"])
+        self.assertEqual(finished, [(0, QProcess.ExitStatus.NormalExit)])
+        self.assertFalse(self.worker._buffers)
+
     def test_asr_only_channel_never_reports_empty_speech_spec_as_warming(self):
         self.worker.connect_channel(channel={"name": "fixture-voice"}, agent={"name": "echo"},
                                     tts={"name": "", "options": {}}, asr={"name": "original"})

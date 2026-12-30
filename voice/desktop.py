@@ -13,7 +13,7 @@ from PySide6.QtCore import QProcess, QSettings, Qt, QTimer, Slot
 from PySide6.QtGui import QFont, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QMenu, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QDialog, QMenu, QPlainTextEdit, QScrollArea, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from . import configuration, plugins
@@ -45,6 +45,7 @@ class VoicePanel(QMainWindow):
         self.service.model_status.connect(self._model_status)
         self.service.invalidated.connect(self._lost_preloads)
         self._load_labels = {}
+        self._model_states = {}
         self._asr_idle = None
         self._loading_kind = None
         self._asr_unloaded = self._asr_unconfirmed = False
@@ -465,6 +466,8 @@ class VoicePanel(QMainWindow):
         command = self._ctl_command()
         prompt = ("请帮我配置这份 Voice。先在本机 PowerShell 运行下面的查询命令。\n"
                   f"{command} guide\n"
+                  "用同一路径查询后台状态。获准重启后，先用返回的 instance 做 app restart --dry-run --instance 预检，忙时保留当前工作。\n"
+                  f"{command} app status\n"
                   "根据接入指引，只配置我指定的模型或扩展。请先检查再安装，验证结果并告诉我如何撤销。\n"
                   "如需接入尚未适配的 TTS，运行 guide --tts 加引擎名，按 tts_plugin 和官方文档制作独立插件，"
                   "逐项验证支持的语气和副语言。\n"
@@ -703,6 +706,7 @@ class VoicePanel(QMainWindow):
                 combo.setCurrentIndex(max(0, combo.findData(previous)))
                 self._refresh()
                 return
+            self._model_states.pop(kind, None)
             if kind == "agent":
                 self._refresh_choices()
             self._configure()
@@ -968,11 +972,13 @@ class VoicePanel(QMainWindow):
                 continue
             spec = self.spec(kind)
             if spec["name"] and getattr(self, "preload_" + kind).isChecked():
+                self._model_states[kind] = "loading"
                 self._load_labels[kind].setText("加载中…")
                 self.service.preload(kind, spec)
 
     def _lost_preloads(self):
         self._asr_idle = None
+        self._model_states.clear()
         for kind, label in self._load_labels.items():
             if self._manual_model == kind:
                 continue
@@ -990,6 +996,7 @@ class VoicePanel(QMainWindow):
             self._load_progress(event)
             return
         label = self._load_labels[event["kind"]]
+        self._model_states[event["kind"]] = {"done": "ready", "error": "failed"}.get(event["event"], "on_demand")
         if event["kind"] == "asr":
             self._asr_idle = None
         label.setToolTip("")
@@ -1014,6 +1021,7 @@ class VoicePanel(QMainWindow):
                   "release_failed": "空闲释放未确认"}
         if state not in labels:
             return
+        self._model_states[kind] = {"waking": "loading", "release_failed": "unconfirmed"}.get(state, state)
         if kind == "asr":
             self._asr_idle = event["engine"] if state != "ready" else None
             if self._asr_unloaded:
@@ -1122,6 +1130,7 @@ class VoicePanel(QMainWindow):
                 if kind == "asr":
                     self._asr_idle = None
                 self.service.cancel_preload(kind)
+                self._model_states.pop(kind, None)
                 self._load_labels[kind].setText(self._idle_label(kind))
                 self._load_labels[kind].setToolTip("")
                 if kind == self._loading_kind:
@@ -1609,13 +1618,17 @@ class VoicePanel(QMainWindow):
                 note += "。发送结果尚未确认，请先核对原频道。"
             self._notify(note)
             if getattr(self, "_restart", False):
-                self._restart = False
-                QTimer.singleShot(0, self, self._connect)
+                def reconnect():
+                    self._restart = False
+                    self._connect()
+                QTimer.singleShot(0, self, reconnect)
         elif kind == "controls":
             self.channel_controls.render(event, shared=(self._bridge_discord or {}).get("shared_models") is True)
             if (event.get("listening") and self._loading_kind != "asr" and not self._asr_unconfirmed
                     and not self._asr_idle):
                 self._asr_unloaded = False
+                if event.get("asr_engine") == self.asr.currentData():
+                    self._model_states["asr"] = "ready"
                 self._load_labels["asr"].setText(
                     "已就绪" if event.get("asr_engine") == self.asr.currentData() else "频道另选模型")
         elif kind == "channel_settings":
@@ -1663,6 +1676,7 @@ class VoicePanel(QMainWindow):
                 and (not self._asr_idle or event["event"] == "transcript")
                 and (isinstance(event["id"], str) or self.action in ("record", "transcribe", "live"))):
             self._asr_idle = None
+            self._model_states["asr"] = "ready"
             self._load_labels["asr"].setText("桌面已就绪" if self._asr_unloaded else "已就绪")
         if isinstance(event["id"], str):
             self.dictation.handle(event)
@@ -1697,6 +1711,8 @@ class VoicePanel(QMainWindow):
             self.messages.ensureCursorVisible()
             return
         elif kind == "speaking":
+            if not self._preview:
+                self._model_states["tts"] = "ready"
             self._speech = _shorten(text, 46)
         elif kind == "state":
             self._state = text
@@ -1735,6 +1751,9 @@ class VoicePanel(QMainWindow):
                         text = "模型已通过加载测试，设置未能保存。仍使用原来的识别选项。"
             self._preview = None
             action, self.action = self.action, None
+            self._capture_ending = False
+            if action == "read" and kind == "done":
+                self._model_states["tts"] = "ready"
             manual, self._manual_model = self._manual_model, None
             if manual == "asr":
                 previous, self._asr_selection_before = self._asr_selection_before, None
@@ -1760,6 +1779,12 @@ class VoicePanel(QMainWindow):
                 if self._tts_unloaded and self.background:
                     self.background.clear()
             if self._loading_kind:
+                state = "ready" if action == "load" else "on_demand"
+                if event.get("idle_release_failed"):
+                    state = "unconfirmed"
+                elif kind != "done":
+                    state = "failed" if kind == "error" else "on_demand"
+                self._model_states[self._loading_kind] = state
                 label = self._idle_label(self._loading_kind)
                 if event.get("idle_release_failed"):
                     label = "空闲释放未确认"
@@ -2011,6 +2036,8 @@ class VoicePanel(QMainWindow):
 
     @Slot()
     def raise_panel(self):
+        if self._closed:
+            return
         self.showNormal()
         self.raise_()
         self.activateWindow()
@@ -2031,23 +2058,86 @@ class VoicePanel(QMainWindow):
                 self._bridge_plugin = None
                 self._notify(f"{self.channel.currentText()} 自动连接失败，请检查渠道配置后重试。{error}")
 
-    def shutdown(self):
+    def lifecycle_blockers(self):
+        """GUI-thread snapshot. Never export editor contents or worker messages."""
+        if self._closed:
+            return ["closing"]
+        watcher = self.background and self.background.watcher
+        voice_enabled = bool(self.tts.currentData()) and not self.mute.isChecked() and not self._tts_unloaded
+        checks = {
+            "recording": self.dictation.recording is not None or self.action == "record",
+            "dictation": self.dictation.sessions or self.dictation.delivering or self._capture_ending,
+            "retry": self.dictation._has_retryable(),
+            "draft": not self.question.document().isEmpty() or not self.text.document().isEmpty(),
+            "outbox": self._typed or self._posting or self._outbox or self._advance,
+            "editing": (self._editing_groups or QApplication.activeModalWidget() or QApplication.activePopupWidget()
+                        or any(d.isVisible() for d in QApplication.topLevelWidgets() if isinstance(d, QDialog))
+                        or any(f.slider.isSliderDown() or f.timer.isActive() for f in (self.rate, self.volume))),
+            "model_edit": (self.agent_choices._drafts or self._choosing_model or self._pending_model
+                           or self._setup_options is not None or self._preview or self._manual_model
+                           or self._loading_kind or self._unload_after_stop),
+            "settings_pending": (self._deferred_config or self.desktop_controls.waiting or self.channel_controls.waiting
+                                 or getattr(self, "_restart", False)),
+            "conversation": self.action in ("live", "chat"),
+            "playback": self._speech or self.action == "read"
+                        or (watcher and watcher.blocks_exit(voice_enabled=voice_enabled)),
+            "background": self._addon_windows or self.worker is not None or self.action,
+        }
+        return [key for key, active in checks.items() if active]
+
+    def lifecycle_model(self, kind):
+        engine = getattr(self, kind).currentData() or ""
+        unloaded = getattr(self, f"_{kind}_unloaded")
+        state = self._model_states.get(kind, "on_demand")
+        if self._loading_kind == kind:
+            state = "unloading" if self.action == "unload" or self._unload_after_stop else "loading"
+        elif getattr(self, f"_{kind}_unconfirmed"):
+            state = "unconfirmed"
+        elif unloaded and (kind == "tts" or state != "ready"):
+            state = "unloaded"
+        elif not engine:
+            state = "disabled"
+        elif (kind == "tts" and state == "on_demand" and getattr(self.service, "_channel_voice", None)
+              and plugins.same_model_spec(self.service._channel_voice, self.spec("tts"))):
+            state = "ready"
+        return dict(engine=engine, state=state, unloaded=unloaded)
+
+    def restart_error(self):
+        if not _tray_available():
+            return "no_tray"
+        # The controller deliberately drops environment-only credentials.
+        from .environment import requested_keys
+        if any(requested_keys(dict(action="connect", agent=self.spec("agent"), channel=self.spec("channel"))).values()):
+            return "temporary_credentials"
+        return None
+
+    def shutdown(self, *, idle_exit=False):
         if self._closed:
             return
         self._closed = True
-        for window in list(self._addon_windows.values()):
-            window.terminate()
-            if not window.waitForFinished(1000):
-                window.kill()
-                window.waitForFinished(1000)
+        if idle_exit:
+            # Keep the event loop, mutex and status endpoint alive until every
+            # worker exits on its own, including after a controller timeout.
+            QApplication.instance().setQuitOnLastWindowClosed(False)
+            self.setEnabled(False)
+            self.hide()
+        else:
+            for window in list(self._addon_windows.values()):
+                window.terminate()
+                if not window.waitForFinished(1000):
+                    window.kill()
+                    window.waitForFinished(1000)
         if self.background:
             self.background.close()
         self.dictation.close()
+        self.volume.timer.stop()
+        self.rate.timer.stop()
+        if idle_exit:
+            self.service.when_idle_exited(QApplication.instance().quit)
+            return
         if self.worker:
             self.stop()
         self.service.close()
-        self.volume.timer.stop()
-        self.rate.timer.stop()
         self._store({"volume": self.volume.slider.value(), "speed": self.rate.slider.value()}, failure=None)
 
     def closeEvent(self, event):
@@ -2060,9 +2150,21 @@ class VoicePanel(QMainWindow):
 
 
 def main():
+    background = sys.argv[1:] == ["--background"]
+    if background:
+        try:
+            return _run(True)
+        except Exception:
+            return 1
+    return _run(False)
+
+
+def _run(background):
     from .win_process import SingleInstance
 
     with SingleInstance.for_profile(configuration.profile_name()) as instance:
+        if background and not instance.primary:
+            return 10
         if not instance.primary and instance.raise_event_present:
             instance.request_raise()
             return 0
@@ -2075,10 +2177,20 @@ def main():
             return 0
         from .control import WriterBusy, panel_controller
         settings = configuration.user_settings()
+        if background:
+            from .lifecycle import owner_id
+            if os.environ.pop("VOICE_EXPECTED_OWNER", None) not in (None, owner_id(settings)):
+                return 11
+            if not _tray_available():
+                return 12
         try:
             with panel_controller(settings) as host:
-                return _show_panel(app, instance, settings, host)
+                if background and (host is None or not host.available):
+                    return 13
+                return _show_panel(app, instance, settings, host, background=background)
         except WriterBusy as error:
+            if background:
+                return 13
             QMessageBox.information(None, "Voice", str(error))
             return 0
 
@@ -2094,17 +2206,33 @@ def _watch_raise(panel, instance):
     return notifier
 
 
-def _show_panel(app, instance, settings, host):
+def _tray_available(panel=None):
+    return QSystemTrayIcon.isSystemTrayAvailable() and (panel is None or panel.background.tray.isVisible())
+
+
+def _show_panel(app, instance, settings, host, *, background=False):
+    deadline = float(os.environ.pop("VOICE_START_DEADLINE", "inf")) if background else None
     panel = VoicePanel(settings)
     if host is not None:
         host.panel = panel
     if host is None or not host.available:
         panel._notify("实时设置接口暂不可用。仍可在面板中操作，或退出后使用 VoiceCtl。")
     app.aboutToQuit.connect(panel.shutdown)
+    if background:
+        app.setQuitOnLastWindowClosed(False)
+        if time.monotonic() >= deadline:
+            panel.shutdown()
+            return 14
     panel.enable_desktop()
     notifier = _watch_raise(panel, instance)
     try:
-        panel.show()
+        if background:
+            if time.monotonic() >= deadline:
+                return 14
+            if not _tray_available(panel):
+                return 12
+        else:
+            panel.show()
         return app.exec()
     finally:
         notifier.setEnabled(False)

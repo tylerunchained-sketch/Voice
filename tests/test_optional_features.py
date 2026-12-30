@@ -400,6 +400,8 @@ class OptionalFeaturesTests(unittest.TestCase):
         prompt = clipboard.return_value.setText.call_args.args[0]
         self.assertIn("含空格 '' Voice", prompt)
         self.assertIn("VoiceCtl.exe' guide", prompt)
+        self.assertIn("VoiceCtl.exe' app status", prompt)
+        self.assertIn("app restart --dry-run --instance", prompt)
         self.assertIn("VoiceCtl.exe' tts-skill", prompt)
         self.assertIn("只听写时跳过", prompt)
         self.assertNotIn("private-launcher", prompt)

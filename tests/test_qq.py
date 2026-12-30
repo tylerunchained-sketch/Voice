@@ -206,6 +206,21 @@ class QQGateway(Gateway, unittest.IsolatedAsyncioTestCase):
     async def clip(self):
         return await self.incoming("", attachments=[dict(content_type="voice", url="fixture")])
 
+    async def test_idle_check_is_local_and_waits_for_qq_delivery(self):
+        await self.start_runtime()
+        session = self.runtime.bridge
+
+        async def check(token):
+            await self.runtime.receive(dict(id=1, action="idle_check", token=token, revision=session._revision))
+            return next(e["idle"] for e in self.log if e.get("token") == token)
+
+        self.assertTrue(await check("first"))
+        self.assertFalse(self.messages)
+        await self.incoming("sample")
+        await eventually(lambda: self.messages and session._reported == "idle" and not self.channel._tasks)
+        self.assertTrue(await check("after"))
+        self.assertEqual(len(self.messages), 1)
+
     async def test_handshake_reconnect_and_invalid_riff_recovery(self):
         self.drop_first = True
         await self.open_qq(mode="both")

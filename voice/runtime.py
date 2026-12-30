@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Event
 
 from . import plugins
 from .dictation import CAPTURE_SECONDS
@@ -228,9 +229,36 @@ class Runtime:
         self._probes[key] = task
         task.add_done_callback(done)
 
+    async def _idle_check(self, message):
+        key, token = message["id"], message["token"]
+        session = self.bridge
+        resume = message.get("_resume")
+        idle = False
+        try:
+            async with asyncio.timeout(1):
+                idle = bool(session and self.bridge_id == key
+                            and await session.confirm_idle(token, message["revision"])
+                            and self.bridge is session and self.bridge_id == key
+                            and not (self.dictations or self._retiring or self._preloads or self._probes)
+                            and (not self.task or self.task.done())
+                            and not (resume and resume.is_set()))
+        except Exception:
+            # A check must never turn a timeout or a plugin exception into a
+            # terminal error for the live channel.
+            pass
+        self.send(dict(id=key, event="idle_result", token=token, idle=idle))
+        if idle and resume:
+            # This is the handoff point. Park the worker loop (including timers
+            # and new turns) only after confirmation. The independent pipe reader
+            # wakes it on *any* next command, EOF, or a bounded GUI failure.
+            resume.wait(2)
+
     async def receive(self, message, *, access=None):
         action = message["action"]
         key = message.get("id")
+        if action == "idle_check":
+            await self._idle_check(message)
+            return
         if action == "idle_policy":
             self.bank.set_idle_minutes(message["kind"], message["engine"], message["minutes"])
             return
@@ -728,16 +756,29 @@ async def serve():
         output.write(json.dumps(message).encode("ascii") + b"\n")
         output.flush()
 
+    def read_command(resume):
+        try:
+            return pipe.readline()
+        finally:
+            if resume:
+                resume.set()
+
     with _command_pipe() as pipe, redirect_stdout(sys.stderr):
         runtime = Runtime(send)
         commands = Commands(runtime)
         send({"event": "ready"})
         try:
-            while raw := await asyncio.to_thread(pipe.readline):
+            resume = None
+            while raw := await asyncio.to_thread(read_command, resume):
+                resume = None
                 try:
                     message = json.loads(raw)
                     if message["action"] == "exit":
                         break
+                    if message["action"] == "idle_resume":
+                        continue
+                    if message["action"] == "idle_check":
+                        message["_resume"] = resume = Event()
                     commands.submit(message)
                     del message
                 except Exception as error:

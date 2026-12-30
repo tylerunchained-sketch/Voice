@@ -9,7 +9,7 @@ from . import plugins
 from .asr_skill import protocol_for as asr_protocol_for, skill_for as asr_skill_for
 from .attachments import prepare as prepare_attachments
 from .controller import OutdoorWindow, SessionController
-from .channel_api import ChannelReady, capabilities, validate_audience
+from .channel_api import BridgeActivity, ChannelReady, capabilities, validate_audience
 from .channel_settings import EFFORTS, PROVIDERS, asr_command_targets, asr_name, provider_name
 from .engines import Driver, Engines, Speech
 from .models import CaptureSource, PlaybackSink, ProfileConfig, TurnEnvelope, VoiceState
@@ -653,6 +653,8 @@ class Conversation:
                 ready = getattr(self.channel, "ready", None)
                 connected = not isinstance(ready, asyncio.Event) or ready.is_set()
                 label = "渠道已连接" if connected else "渠道连接中"
+            if isinstance(self, ChannelSession):
+                self._report_lifecycle()
             if self.frontend and self.frontend.partial_text and state == VoiceState.LISTENING:
                 label += " · " + self.frontend.partial_text[-36:]
             if label != previous:
@@ -705,6 +707,23 @@ class Conversation:
                 if self.controller:
                     await self.controller.close()
                 self.output.controller = None
+
+
+class _ChannelChange(asyncio.Lock):
+    """Report both ends of configuration changes, even if cancelled."""
+
+    def __init__(self, changed):
+        super().__init__()
+        self.changed = changed
+
+    async def acquire(self):
+        await super().acquire()
+        self.changed()
+        return True
+
+    def release(self):
+        super().release()
+        self.changed()
 
 
 class ChannelSession(Conversation):
@@ -799,14 +818,108 @@ class ChannelSession(Conversation):
         self._posts = {}
         self.features = frozenset()
         self._ready = False
+        self._receiving = self._handling_input = self._processing_text = self._listening = False
+        self._ready_wait = None
+        self._frames = []
+        self._activity = None
+        self._reported = None
+        self._revision = 0
+        self._changes = _ChannelChange(self._report_lifecycle)
+        self._tts_change = _ChannelChange(self._report_lifecycle)
         self._builtin_discord = request.get("channel", {}).get("name") == "discord"
         self._extension_access = self._builtin_discord or request.get("channel_extensions") is True
+
+    def _lifecycle_state(self):
+        if self._closing or not self._listening or self._needs_ready and not self._ready:
+            return "starting"
+        ready = getattr(self.channel, "ready", None)
+        if ((isinstance(ready, asyncio.Event) and not ready.is_set())
+                or self._activity and not self._activity.online):
+            return "reconnecting"
+        if (self.controller and self.controller.exit_idle_key is None
+                or self._changes.locked() or self._tts_change.locked()
+                or self._handling_input or self._processing_text or not self.texts.empty() or self._frames or self._posts
+                or self.output.writing or not self.output.queue.empty()
+                or self._activity and self._activity.busy):
+            return "busy"
+        host = self.extensions
+        if host and (host.switching or host.turns or host.waiting or host.closed
+                     or any(getattr(module, "exit_busy", False) for module in host.active)):
+            return "busy"
+        return "idle"
+
+    def _report_lifecycle(self):
+        try:
+            state = self._lifecycle_state()
+        except Exception:
+            # A broken optional plugin status must not interrupt a call.
+            state = "busy"
+        if self._reported != state:
+            self._reported = state
+            self._revision += 1
+            self.emit("lifecycle", state=state, revision=self._revision)
+        # Receive-only adapters have no controller/status loop. A basic adapter
+        # may signal readiness with Event.set() without yielding another event.
+        if state == "reconnecting" and not self.controller and not self._ready_wait:
+            ready = getattr(self.channel, "ready", None)
+            if isinstance(ready, asyncio.Event) and not ready.is_set():
+                self._ready_wait = asyncio.create_task(self._relay_ready(ready))
+
+    async def _relay_ready(self, ready):
+        await ready.wait()
+        self._ready_wait = None
+        self._report_lifecycle()
+
+    def _exit_key(self):
+        if (self._lifecycle_state() != "idle" or self._receiving or self._resolving or self._attaching
+                or self.frontend and self.frontend.input_pending):
+            return None
+        turn = self.controller.exit_idle_key if self.controller else ()
+        ready = getattr(self.channel, "ready", None)
+        return self._revision, turn, ready.revision if isinstance(ready, ChannelReady) else None
+
+    async def confirm_idle(self, token, revision):
+        before = self._exit_key()
+        if before is None or self._revision != revision:
+            return False
+        # Keep consuming incoming messages, receipts and audio throughout the check.
+        if self._activity and not await self.channel._confirm_idle(token):
+            return False
+        await asyncio.sleep(0)
+        return before == self._exit_key()
+
+    async def _events(self):
+        async with aclosing(self.channel.events()) as events:
+            self._listening = True
+            self._report_lifecycle()
+            try:
+                async for event in events:
+                    self._receiving = True
+                    self._handling_input = event["type"] in ("text", "reaction", "interrupt", "voice", "commit", "ready")
+                    if self._handling_input:
+                        self._report_lifecycle()
+                    try:
+                        yield event
+                    finally:
+                        self._receiving = self._handling_input = False
+                    if event["type"] not in ("audio", "cursor", "buffered"):
+                        self._report_lifecycle()
+            finally:
+                self._listening = False
+                self._report_lifecycle()
+                if self._ready_wait:
+                    self._ready_wait.cancel()
+                    await asyncio.gather(self._ready_wait, return_exceptions=True)
 
     async def run(self):
         from .channel import ChannelOutput
 
         channel = self.channel = await self.bank.get("channel", self.request["channel"], access=self._access)
         self.output = ChannelOutput(self.runtime, channel)
+        self.output.activity = self._report_lifecycle
+        if isinstance(getattr(channel, "_activity", None), BridgeActivity):
+            self._activity = channel._activity
+            self._activity.changed = self._report_lifecycle
         self.agents = {}
         try:
             if not callable(getattr(channel, "events", None)):
@@ -885,7 +998,7 @@ class ChannelSession(Conversation):
     async def _relay(self):
         """Allow a channel to be monitored without installing a conversation provider."""
         self.emit("state", text="渠道连接中")
-        async with aclosing(self.channel.events()) as events:
+        async with aclosing(self._events()) as events:
             async for event in events:
                 if event["type"] == "ready":
                     self._ready = True
@@ -903,6 +1016,7 @@ class ChannelSession(Conversation):
         return "渠道已断开"
 
     async def interact(self):
+        self.controller.activity_changed = self._report_lifecycle
         self.output.start()
         listener = asyncio.create_task(self._listen())
         texts = asyncio.create_task(self._text_events())
@@ -959,7 +1073,10 @@ class ChannelSession(Conversation):
     async def _text_events(self):
         # File transfers preserve text order but never stall voice packets, feedback or !stop.
         while True:
+            self._processing_text = False
+            self._report_lifecycle()
             epoch, channel, event = await self.texts.get()
+            self._processing_text = True
             if event["type"] == "recording":
                 self._recordings -= 1
                 if epoch == self._epoch:
@@ -1005,6 +1122,7 @@ class ChannelSession(Conversation):
         if timer is not None:
             timer.cancel()
             self.emit("post", delivered=delivered, post_id=key, text=text)
+            self._report_lifecycle()
 
     def _can_post(self):
         ready = getattr(self.channel, "ready", None)
@@ -1020,10 +1138,10 @@ class ChannelSession(Conversation):
             return
         self._posts[key] = asyncio.get_running_loop().call_later(60, self._post_result, key)
         self.output.enqueue(dict(type="text", channel=self._default_channel, text=text, id=key))
+        self._report_lifecycle()
 
     async def _listen(self):
-        frames = []
-        async with aclosing(self.channel.events()) as events:
+        async with aclosing(self._events()) as events:
             async for event in events:
                 kind = event["type"]
                 # Basic v1 transports may lack a handshake. For advanced channels
@@ -1083,16 +1201,16 @@ class ChannelSession(Conversation):
                         self.emit("notice", text=event["message"])
                 elif kind in ("audio", "commit") and event.get("recorded"):
                     if kind == "audio":
-                        frames.append(event["pcm"])
+                        self._frames.append(event["pcm"])
                         continue
                     if not self.frontend:
                         self.emit("notice", text="未启用语音识别，无法处理收到的语音条。请先选择并加载识别引擎。")
                     elif self._recordings >= 32:
                         self.emit("notice", text="语音条排队已满，请稍后重发。")
-                    elif frames:
+                    elif self._frames:
                         self._recordings += 1
-                        self.texts.put_nowait((self._epoch, channel, dict(type="recording", frames=frames, id=event["id"])))
-                    frames = []
+                        self.texts.put_nowait((self._epoch, channel, dict(type="recording", frames=self._frames, id=event["id"])))
+                    self._frames = []
                 elif kind in ("audio", "commit"):
                     if kind == "commit":
                         await self.commit()

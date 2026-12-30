@@ -10,7 +10,7 @@ import uuid
 
 from . import discord_settings
 from .agents import pipe_process, read_message, write_message
-from .channel_api import ChannelReady
+from .channel_api import BridgeActivity, ChannelReady
 from .environment import DISCORD_KEY, access_key
 from .models import ProfileConfig
 
@@ -36,6 +36,7 @@ class Discord:
         self._notices = []
         self.grants = {}
         self.ready = ChannelReady()
+        self._activity = BridgeActivity()
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -122,7 +123,7 @@ class Discord:
                 channels = self.channels[:1] if send_only else self.channels
                 await write_message(child, dict(type="connect", guild=self.guild, channels=channels,
                                                 voice="" if send_only else self.voice, user=self.user,
-                                                barge=self.barge, sendOnly=send_only,
+                                                barge=self.barge, sendOnly=send_only, lifecycle=not send_only,
                                                 receiveOnly=self.receive_only and not send_only,
                                                 **({"grants": self.grants} if self.grants and not send_only else {})))
                 self._notices.clear()
@@ -177,6 +178,8 @@ class Discord:
                 yield notice
             while True:
                 event = await self._read()
+                if self._activity.receive(event):
+                    continue
                 if event.get("type") == "voice":
                     self.voice_active = bool(event.get("active"))
                     self.can_speak = event.get("canSpeak", True)
@@ -185,6 +188,9 @@ class Discord:
                 if event.get("type") == "audio" and not self.voice_enabled:
                     continue
                 yield event
+
+    async def _confirm_idle(self, token):
+        return await self._activity.confirm(self.child, token)
 
     async def close(self):
         self._token = None

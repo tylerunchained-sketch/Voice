@@ -393,6 +393,7 @@ class SharedView:
         if not key or self.playing and key == self.playing[0][0]:
             self.playing = None
         self.messages = [notice for notice in self.messages if key and notice[0] != key]
+        self.owner.lifecycle_changed()
 
     def state(self, key):
         game_cap, game_snd, silent = self._intervals(True)
@@ -653,6 +654,7 @@ class SharedView:
             item.next_capture = now + (15 if pinned else item.capture_interval)
             item.next_send = now + (15 if pinned else item.send_interval)
             self.watch = item
+            self.owner.lifecycle_changed()
             self.ended.pop(key, None)
             self.receipts.pop(key, None)
             self._publish()
@@ -1367,6 +1369,11 @@ class SharedView:
             if self.receipts.get(key) is receipt:
                 self.receipts.pop(key)
 
+    def _track(self, task):
+        task.add_done_callback(_consume)
+        task.add_done_callback(lambda _: self.owner.lifecycle_changed())
+        self.owner.lifecycle_changed()
+
     async def tick(self):
         self._check_stop()
         if self.follow.target and (monotonic() >= self.follow.deadline or not daily_view.normal_desktop()
@@ -1377,6 +1384,7 @@ class SharedView:
             self.bound_window = None
         if self.pending and not self._valid(self.pending, focus=True):
             self.pending = None
+            self.owner.lifecycle_changed()
         item = self.watch
         now = monotonic()
         if item and not self.accepts_images(item.key):
@@ -1397,7 +1405,7 @@ class SharedView:
                     self._publish()
                 if not item.test_submitted and self.host.available() and (not self.background or self.background.done()):
                     self.background = asyncio.create_task(self._test_frame(item))
-                    self.background.add_done_callback(_consume)
+                    self._track(self.background)
         elif item and item.deadline and item.deadline <= now:
             self.stop(reason="到时已停止陪看。")
             if not item.window:
@@ -1426,17 +1434,17 @@ class SharedView:
                 if due_capture or item.buffer:
                     item.next_send = now + (15 if item.pinned else item.send_interval)
                     self.background = asyncio.create_task(self._observe(item, force_capture=due_capture))
-                    self.background.add_done_callback(_consume)
+                    self._track(self.background)
                 else:
                     item.last_send_at = now
                     item.next_send = now + (15 if item.pinned else item.send_interval)
             elif due_capture and (not self.sample or self.sample.done()):
                 item.next_capture = now + (15 if item.pinned else item.capture_interval)
                 self.sample = asyncio.create_task(self._capture_into_buffer(item))
-                self.sample.add_done_callback(_consume)
+                self._track(self.sample)
         if self.messages and (not self.background or self.background.done()):
             self.background = asyncio.create_task(self._notify())
-            self.background.add_done_callback(_consume)
+            self._track(self.background)
         elif (self.receipts and not self.busy and self.host.available()
               and (not self.owner.work or self.owner.work.done())
               and (not self.background or self.background.done())):
@@ -1444,7 +1452,7 @@ class SharedView:
             receipt = self.receipts.get(key)
             if receipt and self._eligible(key) and self.ws.session(key) == receipt[0]:
                 self.background = asyncio.create_task(self._send_receipt(key, receipt))
-                self.background.add_done_callback(_consume)
+                self._track(self.background)
 
     async def _loop(self):
         while not self.closed:

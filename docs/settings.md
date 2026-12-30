@@ -10,7 +10,35 @@
 
 独立安装中的 Ming 会把 Torch 和 Triton 编译缓存写入 `MingTiny/Cache`。如果手动指定了编译缓存位置，仍按指定位置保存。
 
-切换模式不会自动复制或删除原有数据。没有 `Voice.home` 的便携包和开发环境沿用原来的设置与数据位置。多份安装仍共用全局热键，切换前请先从托盘退出正在运行的那份。
+切换模式不会自动复制或删除原有数据。没有 `Voice.home` 的便携包和开发环境沿用原来的设置与数据位置。多份安装仍共用全局热键，切换前请先退出正在运行的那份。
+
+## 后台管理
+
+用目标目录中的 `VoiceCtl.exe app status` 查程序状态。原有的 `VoiceCtl.exe status` 仍用于[当前会话](#当前会话)，会话的 `token` 不能用作程序的 `instance`。具体操作见[后台检查与重启](agent-quickstart.md#后台检查与重启)。
+
+| 命令 | 行为 |
+| --- | --- |
+| `app status` | 只查询。已停止或正在忙也能查询成功。 |
+| `app start [--without-tts]` | 后台启动。已运行时保持原状，不唤起面板。 |
+| `app stop [--dry-run] [--wait-idle 秒] [--instance ID]` | 请求正常退出。未指定实例且已经停止时无需操作。 |
+| `app restart [--dry-run] [--wait-idle 秒] [--instance ID] [--without-tts]` | 退出后后台启动，保留手动卸载合成模型的状态。未指定实例且已经停止时等同启动。 |
+
+`--instance` 使用刚查询到的实例标识，防止误停后来启动的进程。`--dry-run` 只预演，忙时也会拒绝。实际操作仍会重新检查。`--wait-idle` 接受 0 到 300 的整数秒，默认 0，不等待。另为退出和启动各留最多 15 秒，调用方的超时还应计入命令自身开销。`--without-tts` 仅影响新进程，原来的配置和频道自动连接选择仍有效。
+
+便携版 VoiceCtl 不保存或转发临时环境变量 `VOICE_CHAT_API_KEY` 和 `VOICE_DISCORD_TOKEN`。仅靠这些临时凭据运行时，`app restart` 会以 `temporary_credentials` 拒绝重启。请保留当前进程，安排好沿用原启动方式后再退出。启动后按需检查频道是否已连接。
+
+退出码 0 表示成功，1 表示拒绝或失败。读取 UTF-8 JSON 时先检查 `ok`，成功后再核对 `action` 和状态。失败响应只保证包含 `ok: false` 和 `error`。无法解析时先核对目录和命令支持情况。不要把查询失败当成已停止。
+
+- `running`、`instance`、`version` 和 `panel_visible` 用来核对运行情况。停止时 `instance` 为 `null`。`changed` 表示是否发生变化，`dry_run` 表示是否为预演。
+- `recording` 表示是否正在录音，`busy` 和 `blockers` 给出忙闲和阻塞原因。检查 `asr`、`tts` 下的 `engine`、`state`、`unloaded`，以及频道入口 `channel` 和连接状态 `channel_state`，再判断需要的功能是否就绪。
+
+| `error` | 如何处理 |
+| --- | --- |
+| `busy`、`operation_in_progress` | 等待当前活动或另一条管理命令结束，再查状态。草稿交给用户处理。 |
+| `instance_changed`、`instance_conflict`、`other_installation` | 核对当前实例和安装目录，保留实例保护。 |
+| `control_unavailable`、`exit_timeout`、`start_timeout` | 控制接口无响应或等待超时。先重新查询，避免重复启停。 |
+| `lock_error`、`no_tray` | 分别检查配置目录的访问权限、当前桌面会话的系统托盘。 |
+| `unsupported` | 保存内容后从托盘退出旧版再升级。旧版命令行也可能不识别 `app`。 |
 
 ## 最短路径
 
@@ -72,7 +100,7 @@
 
 每次执行 `setup` 都会单独验证并保存。两种模型要分别预演，写入时可带本次预演的 `--if-revision`。成功后再处理另一项，避免复用过期的设置版本。保留每步的 `undo_id`，如果需要整体恢复，按相反顺序撤销。已下载的文件仍留在本机。
 
-`companion.installed` 表示当前安装目录已注册陪伴扩展。`registration_pending` 为真时，面板与磁盘上的注册状态不同，需要从托盘完全退出后再打开。同名扩展更新也要重开，即使注册状态没变。
+`companion.installed` 表示当前安装目录已注册陪伴扩展。`registration_pending` 为真时，面板与磁盘上的注册状态不同，需要重启 Voice。同名扩展更新也要重启，即使注册状态没变。
 
 ### 查询和试运行选项
 
@@ -228,4 +256,4 @@ QQ 开启语音条时，`status` 中该会话的 `voice` 为真、`realtime` 为
 
 随包的 Ming 用 `plugins install ming-tiny` 离线安装。参数用 `schema tts.ming-tiny` 查询，原生表达说明用 `tts-skill ming-tiny` 读取。卸载用 `plugins remove voice-ming-tiny`。
 
-例子里的插件名和参数由实际安装包决定。首次安装后新命令立即可用。已运行的 Voice 从托盘完全退出并重新打开后加载新插件。开发自定义后端可参考[插件约定](plugins.md)和[可运行示例](../examples/voice_demo/README.md)。使用者只需告诉 Agent 要接入的模型或希望达到的效果，Agent 可以自己查询各个字段。
+例子里的插件名和参数由实际安装包决定。首次安装后新命令立即可用。已运行的 Voice [重启](#后台管理)后加载新插件。开发自定义后端可参考[插件约定](plugins.md)和[可运行示例](../examples/voice_demo/README.md)。使用者只需告诉 Agent 要接入的模型或希望达到的效果，Agent 可以自己查询各个字段。

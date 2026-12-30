@@ -1,6 +1,7 @@
 """Settings RPC for a single logged-in user. No TCP listener, playback, recording or send commands."""
 from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -139,7 +140,13 @@ def panel_controller(settings):
 class ControllerHost:
     """The open panel owns the writer lock and serializes changes on its Qt thread."""
     def __init__(self, settings):
+        from .lifecycle import owner_id, version
         self.settings = settings
+        self.owner = owner_id(settings)
+        self.version = version()
+        self.launcher = os.getppid() if os.environ.pop("VOICE_LAUNCHER_PID", "") == str(os.getppid()) else None
+        self.start_token = os.environ.pop("VOICE_START_TOKEN", None)
+        self.checking_exit = None
         self.lock = lock_for(settings)
         self.server = QLocalServer()
         self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -171,6 +178,8 @@ class ControllerHost:
     def __exit__(self, *exc):
         self.panel = None
         self.server.close()
+        if self.checking_exit is not None:
+            self.checking_exit.abort()
         for client in tuple(self.sockets | self.pending.keys()):
             client.abort()
         try:
@@ -192,6 +201,10 @@ class ControllerHost:
 
     def _drop(self, peer):
         self.sockets.discard(peer)
+        if peer is self.checking_exit:
+            # Keep ownership until this worker callback has released its reservation.
+            # A second request must not inherit a late finish_idle_exit(False).
+            return
         if peer in self.pending:
             service, key = self.pending.pop(peer)
             service.cancel_probe(key)
@@ -199,9 +212,113 @@ class ControllerHost:
 
     @staticmethod
     def _reply(peer, reply):
-        peer.write(json.dumps(reply).encode("ascii") + b"\n")
+        packet = json.dumps(reply).encode("ascii") + b"\n"
+        if peer.write(packet) != len(packet):
+            peer.abort()
+            return False
         peer.flush()
+        if peer.bytesToWrite() and "lifecycle" in reply.get("result", {}):
+            if not peer.waitForBytesWritten(40) or peer.bytesToWrite():
+                peer.abort()
+                return False
         peer.disconnectFromServer()
+        return True
+
+    def _owned(self, request):
+        from .lifecycle import owner_id
+        return (request.get("owner") == self.owner == owner_id(self.panel.settings)
+                and self.lock.isLocked() and self.lock.getLockInfo()[0] == os.getpid()
+                and self.address.read_text(encoding="ascii") == self.name)
+
+    def _snapshot(self, extra=()):
+        panel = self.panel
+        service = dict(blockers=[], channel_state="closing") if panel._closed else panel.service.lifecycle_state()
+        blockers = list(dict.fromkeys([*panel.lifecycle_blockers(), *service["blockers"], *extra]))
+        if not all(re.fullmatch("[a-z][a-z0-9_]{0,63}", code) for code in [*blockers, service["channel_state"]]):
+            raise ValueError("无效的工作进程状态。")
+        if self.pending and "probe" not in blockers:
+            blockers.append("probe")
+        return dict(lifecycle=1, owner=self.owner, pid=os.getpid(), launcher=self.launcher, start_token=self.start_token,
+                    instance=panel.control_id, running=True, version=self.version, panel_visible=panel.isVisible(),
+                    recording="recording" in blockers,
+                    asr=panel.lifecycle_model("asr"), tts=panel.lifecycle_model("tts"),
+                    channel=panel.channel.currentData() or "", channel_state=service["channel_state"],
+                    busy=bool(blockers), blockers=blockers)
+
+    def _lifecycle(self, peer, request):
+        from .lifecycle import RPC_TIMEOUT
+        operation = request["lifecycle"]
+        panel = self.panel
+
+        def reply(result):
+            return self._reply(peer, dict(ok=True, result=result))
+
+        def valid():
+            return (self.panel is panel and not panel._closed and panel.control_id == request.get("instance")
+                    and 0 < request["deadline"] - time.monotonic() <= RPC_TIMEOUT and self._owned(request)
+                    and peer.state() == QLocalSocket.LocalSocketState.ConnectedState)
+
+        if not self._owned(request):
+            error = "other_installation" if request.get("owner") != self.owner else "lock_error"
+            reply(dict(lifecycle=1, error=error))
+            return
+        snapshot = self._snapshot()
+        if operation == "status":
+            reply(snapshot)
+            return
+        if operation not in ("stop", "restart") or type(request["dry_run"]) is not bool or not valid():
+            reply(dict(snapshot, error="instance_changed"))
+            return
+        if self.checking_exit is not None:
+            reply(dict(snapshot, error="operation_in_progress"))
+            return
+        if snapshot["busy"]:
+            reply(snapshot)
+            return
+        if operation == "restart" and (error := panel.restart_error()):
+            reply(dict(snapshot, error=error))
+            return
+
+        def finish(blockers):
+            accepted = False
+            try:
+                if self.checking_exit is not peer or not valid():
+                    return
+                current = self._snapshot(blockers)
+                if current["busy"] or request["dry_run"]:
+                    reply(current)
+                    return
+                if operation == "restart" and (error := panel.restart_error()):
+                    reply(dict(current, error=error))
+                    return
+                # An old queued request, or one whose client has gone away,
+                # cannot quit Voice. Do not run a nested Qt event loop here.
+                token = uuid.uuid4().hex
+                peer.write(json.dumps(dict(confirm=token)).encode("ascii") + b"\n")
+                peer.flush()
+                if not peer.canReadLine():
+                    peer.waitForReadyRead(200)
+                if (not peer.canReadLine() or bytes(peer.readLine()) != token.encode() + b"\n"
+                        or self.checking_exit is not peer or not valid()):
+                    return
+                current = self._snapshot()
+                accepted = reply(current) and not current["busy"]
+            finally:
+                if self.checking_exit is peer:
+                    self.checking_exit = None
+                    if not accepted and peer.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                        peer.abort()
+                    peer.deleteLater()
+                panel.service.finish_idle_exit(accepted)
+            if accepted:
+                panel.shutdown(idle_exit=True)
+
+        self.checking_exit = peer
+        try:
+            panel.service.request_idle_exit(finish)
+        except Exception:
+            self.checking_exit = None
+            raise
 
     def _probe(self, peer, request):
         check = request["check"]
@@ -232,8 +349,12 @@ class ControllerHost:
         self.sockets.discard(peer)  # Exactly one command per connection.
         try:
             request = json.loads(bytes(peer.readLine()))
-            if self.panel is None or self.panel._closed:
+            lifecycle = request.get("action") == "status" and "lifecycle" in request
+            if self.panel is None or self.panel._closed and not (lifecycle and request["lifecycle"] == "status"):
                 raise ValueError("面板正在启动或退出。")
+            if lifecycle:
+                self._lifecycle(peer, request)
+                return
             self.settings = self.panel.settings  # A GUI write may have reopened the profile.
             # QSettings remembers its first failure. Reopen after a failed
             # flush so a transient sharing violation does not poison the GUI.
@@ -258,26 +379,36 @@ class NotConnected(OSError):
     """Safe to recheck the writer. No bytes of a request have been sent."""
 
 
-def _send(name, request):
+def _send(name, request, *, deadline=None):
     socket = QLocalSocket()
     socket.connectToServer(name)
-    if not socket.waitForConnected(2000):
+    connect_ms = 2000 if deadline is None else min(2000, max(0, int((deadline - time.monotonic()) * 1000)))
+    if not socket.waitForConnected(connect_ms):
         raise NotConnected("Voice 面板尚未就绪，请重新查询状态。")
     try:
         packet = json.dumps(request).encode("ascii") + b"\n"
         if socket.write(packet) != len(packet):
             raise OSError("未能将设置交给 Voice。")
         probing = request.get("action") == "probe"
-        deadline = time.monotonic() + (request["timeout"] if probing else 15)
-        while not socket.canReadLine():
+        if deadline is None:
+            deadline = time.monotonic() + (request["timeout"] if probing else 15)
+        while True:
+            if socket.canReadLine():
+                reply = json.loads(bytes(socket.readLine()))
+                if ("confirm" in reply and request.get("lifecycle") in ("stop", "restart")
+                        and request.get("dry_run") is False and time.monotonic() < request["deadline"]
+                        and re.fullmatch("[0-9a-f]{32}", reply["confirm"])):
+                    socket.write(reply["confirm"].encode("ascii") + b"\n")
+                    socket.flush()
+                    continue
+                break
             timeout = int((deadline - time.monotonic()) * 1000)
             if timeout <= 0 or not socket.waitForReadyRead(min(timeout, 2147483647)):
                 if socket.canReadLine():
-                    break
+                    continue
                 if probing:
                     raise OSError("面板中的引擎试运行未完成。未修改设置。")
                 raise OSError("未收到面板确认，请用 get 核对当前设置，不要直接重试。")
-        reply = json.loads(bytes(socket.readLine()))
         if not reply["ok"]:
             raise ValueError(reply["error"])
         return reply["result"]
