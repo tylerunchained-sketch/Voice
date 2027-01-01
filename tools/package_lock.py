@@ -161,6 +161,7 @@ COMPANION_FILES = (
     "browser_text.py", "channel_ids.py", "clock.py", "computer.py", "daily_browser.py", "daily_controls.py", "daily_output.py", "daily_view.py",
     "edge_chat.mjs", "edge_reader.mjs", "edge_rednote.mjs", "edge_session.mjs",
     "management.py", "memory/__init__.py", "memory/closing.py", "memory/continuity.py",
+    "memory/fact_evidence.py", "memory/fact_jobs.py", "memory/fact_store.py", "memory/facts.py", "profile_admin.py",
     "memory/daily_memory.py", "memory/interface.py", "memory/project_pulse.py", "memory/quotes.py", "memory/recollections.py",
     "memory/review.py", "memory/storage.py", "memory/topic_match.py", "panel.py",
     "public.py", "public_edge.mjs", "public_reader.py", "reader_engine.mjs",

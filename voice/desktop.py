@@ -599,15 +599,13 @@ class VoicePanel(QMainWindow):
     def _films(self):
         from .afterimage_ui import FilmLibrary
 
-        key = option_key("extension", "companion")
         with self._editing("extension.companion"):
-            options = read_json(self.settings, key, {})
+            options = configuration.values(self.settings, "extension.companion")
             dialog = FilmLibrary(self, options)
             try:
                 if dialog.exec():
-                    updated = {**options, **dialog.changes}
-                    if updated != options and self._store({key: json.dumps(updated, ensure_ascii=False)}):
-                        self._refresh_extensions()
+                    edits = {key: value for key, value in dialog.changes.items() if value != options.get(key)}
+                    self._save_extension_fields("companion", edits)
             finally:
                 dialog.deleteLater()
 
@@ -616,16 +614,35 @@ class VoicePanel(QMainWindow):
         dialog = OptionsDialog(self, "extension", name, configuration.values(self.settings, group))
         try:
             if dialog.exec():
-                key = option_key("extension", name)
-                options = dialog.options()
-                # Saving unrelated fields must not reset the old Astra opt-in.
-                if name == "companion" and read_json(self.settings, key, {}).get("daily_astra_544k") is True:
-                    options.setdefault("daily_astra_544k", True)
-                if self._store({key: json.dumps(options, ensure_ascii=False)},
-                               "扩展设置未能保存，当前连接仍使用原设置。请检查配置目录后重试。"):
-                    self._refresh_extensions()
+                edits = {key: value for key, value in dialog.options().items()
+                         if value != dialog.initial_options.get(key)}
+                self._save_extension_fields(name, edits, validated=True)
         finally:
             dialog.deleteLater()
+
+    def _save_extension_fields(self, name, fields, *, validated=False, live=False):
+        if not fields:
+            return
+        group = "extension." + name
+        try:
+            # OptionsDialog already validated the edited controls against its worker's schema.
+            if not validated:
+                specs = configuration.schema(group)
+                fields = {key: configuration.validate(specs[key], value) for key, value in fields.items()}
+            # A modal dialog runs a nested event loop. Channel updates may already be saved.
+            current = configuration.values(self.settings, group)
+            updated = {**current, **fields}
+            if updated == current:
+                return
+            configuration.validate_group(group, updated)
+        except (KeyError, ValueError) as error:
+            prefix = "陪看间隔已在当前会话生效，未写入配置。" if live else "扩展设置未能保存。"
+            self._notify(prefix + str(error))
+            return
+        failure = ("扩展设置无法写入，本次调整只在连接期间生效。" if live else
+                   "扩展设置未能保存，当前连接仍使用原设置。请检查配置目录后重试。")
+        if self._store({option_key("extension", name): json.dumps(updated, ensure_ascii=False)}, failure) and not live:
+            self._refresh_extensions()
 
     def _refresh_extensions(self):
         from .addons import installed
@@ -1571,23 +1588,11 @@ class VoicePanel(QMainWindow):
         allowed = LIVE_EXTENSION_FIELDS.get(name, frozenset())
         if not fields.keys() <= allowed:
             return
-        group = "extension." + name
-        key = option_key("extension", name)
         if any(dialog.isVisible() and dialog.kind == "extension" and dialog.name == name
                for dialog in self.findChildren(OptionsDialog)):
             self._notify("陪看间隔已在当前会话生效。扩展配置正在编辑，本次未覆盖保存。")
             return
-        try:
-            specs = configuration.schema(group)
-            cleaned = {field: configuration.validate(specs[field], value) for field, value in fields.items()}
-            current = read_json(self.settings, key, {})
-            current.update(cleaned)
-            configuration.validate_group(group, current)
-        except (KeyError, ValueError) as error:
-            self._notify(f"陪看间隔已在当前会话生效，未写入配置。{error}")
-            return
-        self._store({key: json.dumps(current, ensure_ascii=False)},
-                    "扩展设置无法写入，本次调整只在连接期间生效。")
+        self._save_extension_fields(name, fields, live=True)
 
     def _remember_channel_toggles(self, options):
         if not (self.channel_controls.state or {}).get("realtime", True):

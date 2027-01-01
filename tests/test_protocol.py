@@ -364,6 +364,15 @@ class VoiceCommandParserTests(unittest.TestCase):
         self.assertEqual(self.patch("切到opus并新开对话，帮我写个脚本"),
                          ({"provider": "claude", "model": "claude-opus-5-5", "new_session": True}, "帮我写个脚本"))
 
+    def test_ambiguous_cloud_before_a_question_does_not_change_provider(self):
+        for text in ("换 cloud，然后帮我查一下备份", "用 Cloud，帮我看看文件", "use cloud, then check the backup"):
+            self.assertIsNone(parse_voice_command(text))
+        self.assertEqual(self.patch("切到 cloud，帮我看看"), ({"provider": "claude"}, "帮我看看"))
+        self.assertEqual(self.patch("用 Claude，帮我看看"), ({"provider": "claude"}, "帮我看看"))
+        self.assertEqual(self.patch("换 Cloud。"), ({"provider": "claude"}, ""))
+        chosen = {"provider": "codex", "model": "gpt-custom"}
+        self.assertEqual(parse_voice_command("换 cloud，帮我查备份", targets=[("cloud", chosen)]).settings_patch, chosen)
+
     def test_ordinary_conversation_never_matches(self):
         for text in (
             "我已经给 cloud 充了个会员", "我觉得 Opus 5.5 审美很好", "这是我第一次考驾照", "那个 opnsense 路由器",

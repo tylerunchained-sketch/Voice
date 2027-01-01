@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 
 from . import daily_memory, quotes
+from .fact_evidence import VALUE_GUIDE, VALUE_TYPES
+from .facts import Profile
 from .recollections import Note, page
 from .storage import room
 
@@ -57,6 +59,30 @@ MOMENT = {
             "topic": {"type": "string", "minLength": 1, "maxLength": 24},
             "quote": {"type": "string", "minLength": 1, "maxLength": 400},
         },
+    },
+}
+FACT = {
+    "name": "profile_fact",
+    "description": (
+        "可自选提议本轮本人明确自述的稳定事实，引用完整连续分句及所有限定。"
+        "topic 沿用已有关系，能并存的偏好用不同的具体主题。"
+        "category 用分类，value 逐字取自 quote。否定的饮食习惯要保留完整否定，只能待本人确认。"
+        "fixed 固定事实、phase 阶段、preference 偏好。add 新增、update 明确变化、correct 明确纠错。"
+        "只取本人陈述，不把亲友的经历算给本人。跳过假设、例子、敏感信息和情绪。等待核对，不能声称已保存。"
+        + VALUE_GUIDE
+    ),
+    "inputSchema": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "topic": {"type": "string", "minLength": 2, "maxLength": 32},
+            "category": {"type": "string", "minLength": 2, "maxLength": 18},
+            "value": {"type": "string", "minLength": 1, "maxLength": 100},
+            "quote": {"type": "string", "minLength": 1, "maxLength": 400},
+            "kind": {"type": "string", "enum": ["fixed", "phase", "preference"]},
+            "value_type": {"type": "string", "enum": list(VALUE_TYPES)},
+            "change": {"type": "string", "enum": ["add", "update", "correct"]},
+        },
+        "required": ["topic", "category", "value", "quote", "kind", "change"],
     },
 }
 ACTIONS = {
@@ -128,6 +154,29 @@ def call(view, visit, name, args, role, session, turn_id, user_text, *, read_onl
         return {"ok": False, "message": "本轮可查询已有记忆。留存原话需要本人发言，控制回执不能提交记忆修改。"}
     writing = bool(turn_id and role in ("daily", "reading") and visit.evidence)
     settings, memory, audience = view.settings, view.memory, view.audience
+    if name == "recall_context" and topic.startswith("档案提议："):
+        try:
+            args = json.loads(topic.removeprefix("档案提议："))
+        except (ValueError, RecursionError):
+            return denied()
+        name = "profile_fact"
+    if name == "profile_fact":
+        from .fact_evidence import complete_aside, validate
+        args = complete_aside(user_text, args)
+        if (read_only or not writing or role != "daily" or not Profile(view.db, audience).enabled
+                or not validate(user_text, args) or len(visit.facts) >= 8):
+            return denied()
+        if args not in visit.facts:
+            visit.facts.append(dict(args))
+        return _pending()
+    if name == "recall_context" and topic.startswith("档案："):
+        if role not in ("daily", "reading") or not (profile := Profile(view.db, audience)).enabled:
+            return denied()
+        query = topic.removeprefix("档案：").strip()
+        seen = visit.pages.setdefault(("facts", query), set())
+        items = page(profile.items(query, detail=role == "daily"), seen=seen)
+        visit.offered.update(item["id"] for item in items)
+        return {"ok": True, "items": items}
     if name == "keep_current_moment":
         if (not writing or not settings.quotes or args.keys() - {"topic", "quote"}
                 or ("quote" in args and not isinstance(args["quote"], str))):
@@ -156,7 +205,8 @@ def call(view, visit, name, args, role, session, turn_id, user_text, *, read_onl
                 return denied()
             entry = Note.parse({k: v for k, v in args.items() if k != "action"}, visit.offered)
             if not entry or not view.available(entry.refs):
-                return denied()
+                return {"ok": False, "message": "未保存。请核对字段和依据，只引用本轮实际提供的有效编号。"
+                        "先前的档案可用 recall_context 按「档案：F编号」复查。"}
             if entry not in visit.proposals:
                 visit.proposals.append(entry)
             return _pending()

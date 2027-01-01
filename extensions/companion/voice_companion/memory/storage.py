@@ -1,6 +1,7 @@
 """One local SQLite store. No access to another application's journal or settings."""
 
 from ..clock import zone
+from . import fact_store
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -143,7 +144,7 @@ def set_policy(db, audience, previous, *, changed=None, **changes):
          previous.generation + 1, previous.changed if changed is None else changed),
     )
     db.execute("DELETE FROM shown WHERE audience=?", (audience,))
-    db.execute("UPDATE sessions SET mark='',synced=0 WHERE audience=?", (audience,))
+    fact_store.invalidate(db, audience)
 
 
 class Store:
@@ -156,6 +157,10 @@ class Store:
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "memory.sqlite3"
         self.closed = False
+        if self.path.is_file() and self.path.stat().st_size:
+            with self.connect() as db:
+                if fact_store.ready(db):
+                    return
         with self.connect(write=True, initialize=True):
             pass
 
@@ -181,6 +186,16 @@ class Store:
                 db.execute(f"PRAGMA user_version={VERSION}")
             elif (app, version) != (APPLICATION_ID, VERSION):
                 raise sqlite3.DatabaseError("Unknown companion memory format")
+            if initialize:
+                fact_store.migrate(db)
             yield db
             if self.closed:
                 raise RuntimeError("Memory closed")
+            if write:
+                db.commit()
+                # Snapshot failures must not roll back or repeat a completed conversation.
+                # The dirty flag survives so the next write (or explicit export) retries.
+                try:
+                    fact_store.publish(db, self.path.parent)
+                except (OSError, UnicodeError, sqlite3.OperationalError):
+                    db.rollback()

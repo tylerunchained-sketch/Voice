@@ -1002,7 +1002,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ordinary_sentences_are_sent_unchanged_without_any_settings_change(self):
         for text in ("我已经给 cloud 充了个会员", "我觉得 Opus 5.5 审美很好。", "这是我第一次考驾照",
-                     "那个 opnsense 路由器"):
+                     "那个 opnsense 路由器", "换 cloud，然后帮我查一下备份"):
             with self.subTest(text=text):
                 calls = []
 

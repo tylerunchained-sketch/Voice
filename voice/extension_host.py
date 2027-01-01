@@ -44,9 +44,27 @@ class Incoming:
 
 
 @dataclass
+class _ReusablePrefix:
+    """An extension-owned section, kept separate from the speaker's words."""
+    index: int
+    parts: tuple[tuple[str, str], ...]
+    reminder: str
+    full: str | None = None
+    sections: tuple[str, ...] = ()
+
+    @property
+    def content(self):
+        return "".join(value for _, value in self.parts)
+
+    def brief(self):
+        return "\n\n".join(filter(None, self.sections))
+
+
+@dataclass
 class Interaction:
     """Extra model input for just this turn. Never passed as a channel message or transcript."""
     prefix: list[str] = field(default_factory=list)
+    reusable_prefix: _ReusablePrefix | None = field(default=None, init=False, repr=False)
     tools: list[dict] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
     answer: str | None = None
@@ -90,13 +108,31 @@ class Interaction:
     metrics: dict | None = None
     tts_guided: bool = False
     started: float = field(default_factory=time.monotonic)
+    revoked_image_note: tuple[str, str] | None = None
 
     def mark(self, name):
         if self.metrics is not None:
             self.metrics.setdefault(name, round((time.monotonic() - self.started) * 1000))
 
+    def add_reusable_prefix(self, parts: dict[str, str], reminder: str):
+        """The normal prompt is always complete, including for older drivers."""
+        self.reusable_prefix = _ReusablePrefix(len(self.prefix), tuple(parts.items()), reminder)
+        self.prefix.append(self.reusable_prefix.content)
+
     def prompt(self, original):
-        return "\n\n".join(filter(None, (*self.prefix, original)))
+        sections = [*self.prefix, original]
+        full = "\n\n".join(filter(None, sections))
+        block = self.reusable_prefix
+        if block:
+            block.full = None
+            block.sections = ()
+            if block.index < len(self.prefix) and sections[block.index] == block.content:
+                # Replace exactly the registered section, never matching text
+                # in a quote, an attachment, or the current user message.
+                sections[block.index] = block.reminder
+                block.full = full
+                block.sections = tuple(sections)
+        return full
 
     def validate(self):
         if self.check is not None and not self.check():

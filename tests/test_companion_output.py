@@ -15,6 +15,96 @@ def render(*deltas, protocol=BREEZE_PROTOCOL):
 
 
 class ReceiptAutonomy(unittest.TestCase):
+    def test_discussion_and_advice_are_not_operation_receipts(self):
+        for text in (
+            "你想让我记住哪一段？", "这张表记录了历次测量结果。", "这张照片值得保存。",
+            "这会提醒人们关注细节。", "离开之前先保存文件。", "我已经改变主意了。",
+            "新的模型提高了推理能力。", "模型切换会影响上下文吗？", "这家博物馆保存了三幅画。",
+            "Dried herbs last longer when stored appropriately.", "A saved game can be resumed.",
+            "念念不忘，必有回响。", "这首歌我收藏了很久。", "这个结局我肯定忘不了。",
+            "我一直记着你上次说的那句话。", "数据库把这条数据写入磁盘。", "打完再去存档。",
+            "That saved you a lot of time.", "The alarm setting controls the volume.",
+            "Git 已经切换到 main 分支了。", "I'll keep reading.", "He switched to Linux.",
+            "这座古塔建于唐代，保存完好。", "他在晚年时，写下了很多名篇。", "那版结局在重印时，删除了最后一段。",
+            "明天晚上我不会叫你，别担心。", "下次别忘了叫你朋友一起来。", "You can open the reminder settings in the panel.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(daily_reply(text, None), text)
+                self.assertEqual(daily_reply(text + "我已保存。", None), text)
+                self.assertEqual(daily_reply("我已经帮你设好闹钟了。" + text, None), text)
+
+    def test_screen_only_explanation_survives_text_and_voice_streams(self):
+        for phrase in ("Dried herbs last longer when stored appropriately.", "这些资料记录了风向的变化。"):
+            note = "\n".join([phrase, *[f"{i}. 这是一段独立的参考材料。" for i in range(64)]])
+            raw = "容器要密封。\n<!-- nospeak -->" + note + "<!-- /nospeak -->\n取用时用干燥的勺子。"
+            for spoken in (False, True):
+                for step in (1, 13, len(raw)):
+                    with self.subTest(phrase=phrase, spoken=spoken, step=step):
+                        dialogue = Dialogue(spoken=spoken, protocol=BREEZE_PROTOCOL)
+                        parts = [dialogue.feed(raw[i:i+step]) for i in range(0, len(raw), step)]
+                        parts.append(dialogue.finish())
+                        visible, speech = render(*parts)
+                        self.assertIn(note, visible)
+                        self.assertNotIn(phrase, speech)
+                        self.assertEqual(speech.replace(" ", ""), "容器要密封。取用时用干燥的勺子。")
+
+    def test_unverified_actions_still_require_receipts(self):
+        for text in ("已保存。", "记住了。", "我会记住这段话。", "我帮你写进个人档案了。",
+                     "已经帮你设好了。", "已经设好了。", "给你改好了。", "给你设置好了。", "我设好了。",
+                     "已经放到记忆里了。", "已经放入记忆了。", "已经记着了。", "放心，不会忘的。", "肯定忘不了。",
+                     "已帮你切换模型。", "我已经把思考等级调高了。", "我会提醒你。",
+                     "我已经收录到你的长期记忆了。", "我刚刚把模型切回了原来的。",
+                     "我会更新你的偏好档案。", "我已经约好明天提醒你拿衣服。",
+                     "Saved.", "I saved it.", "I've stored this in memory.", "I'll remember this.",
+                     "I have just switched to a new model.", "I've added your information to my notes."):
+            with self.subTest(text=text):
+                self.assertTrue(looks_like_receipt(text))
+                self.assertIn("没有确认", daily_reply(text, None))
+
+    def test_interval_claims_are_tied_to_the_right_subject(self):
+        for text in ("我刚刚把截图间隔改为 20 秒了。", "我已经把截图间隔调到 20 秒了。", "帮你把截图间隔调到20秒了。"):
+            with self.subTest(text=text):
+                self.assertIn("没有确认", daily_reply(text, None))
+                self.assertEqual(daily_reply(text, None, view_claims={"view_interval"}), text)
+        self.assertIn("没有确认", daily_reply("我刚刚把备份间隔改为 20 秒了。", None,
+                                             view_claims={"view_interval"}))
+
+    def test_long_analysis_only_loses_the_unverified_receipt(self):
+        text = "雨" * 8200 + "。这本书记录了海边的生活。"
+        self.assertEqual(daily_reply(text + "我已保存。", None), text)
+
+    def test_one_unsupported_status_does_not_erase_a_whole_screen_only_section(self):
+        for claim in ("我已保存。", "游戏模式已开启。", "I saved it."):
+            note = "第一段是影评。\n" + claim + "\n第二段是书摘。"
+            raw = "前言。<!-- nospeak -->" + note + "<!-- /nospeak -->结语。"
+            for spoken in (True, False):
+                for step in (1, 7, len(raw)):
+                    with self.subTest(claim=claim, spoken=spoken, step=step):
+                        dialogue = Dialogue(spoken=spoken)
+                        parts = [dialogue.feed(raw[i:i+step]) for i in range(0, len(raw), step)]
+                        visible, speech = render(*parts, dialogue.finish())
+                        self.assertIn("第一段是影评。", visible)
+                        self.assertIn("第二段是书摘。", visible)
+                        self.assertNotIn(claim, visible)
+                        self.assertEqual(speech, "前言。结语。")
+
+    def test_screen_only_reply_needs_no_spoken_sentence_to_retain_the_answer(self):
+        raw = "<!-- nospeak -->第一段是影评。我已保存。第二段是书摘。<!-- /nospeak -->"
+        for spoken in (True, False):
+            for step in (1, 7, len(raw)):
+                with self.subTest(spoken=spoken, step=step):
+                    dialogue = Dialogue(spoken=spoken)
+                    parts = [dialogue.feed(raw[i:i+step]) for i in range(0, len(raw), step)]
+                    self.assertEqual(render(*parts, dialogue.finish()), ("第一段是影评。第二段是书摘。", ""))
+        screen = "<!-- nospeak -->这里只显示资料。<!-- /nospeak -->"
+        visible, speech = render(daily_reply("我已保存。" + screen, None))
+        self.assertIn("没有确认", speech)
+        self.assertNotIn("资料", speech)
+        self.assertIn("这里只显示资料。", visible)
+        visible, speech = render(daily_reply("<!-- nospeak -->我已保存。<!-- /nospeak -->", None))
+        self.assertIn("没有确认", visible)
+        self.assertEqual(speech, "")
+
     def test_first_plain_clause_can_start_speech_before_the_next_words(self):
         for phrase in ("今天阳光很好", "我们先去看海吧", "风从桥下吹过来了", "我们一起去看日落吧"):
             for separator in ("，", "；", ", ", "; "):

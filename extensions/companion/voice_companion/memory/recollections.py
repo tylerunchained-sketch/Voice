@@ -39,6 +39,14 @@ class Note:
         return cls(topic.strip(), note.strip(), tuple(dict.fromkeys(refs)), keep)
 
 
+@dataclass(frozen=True)
+class Opening:
+    """An admitted turn may have no automatic prompt (e.g. a screen capture)."""
+    text: str = ""
+    reflections: frozenset[str] = frozenset()
+    sent: frozenset[str] = frozenset()
+
+
 @dataclass
 class Visit:
     generation: int
@@ -50,6 +58,7 @@ class Visit:
     offered: set = field(default_factory=set)
     pages: dict = field(default_factory=dict)
     proposals: list = field(default_factory=list)
+    facts: list = field(default_factory=list)
     selection: tuple | None = None
     drafts: dict = field(default_factory=dict)
     skipped: dict = field(default_factory=dict)
@@ -77,7 +86,7 @@ def page(items, *, seen, budget=MAX_PAGE, preview=False):
 
 
 def _number(key):
-    return int(key[1:]) if re.fullmatch(r"[MDQ][1-9][0-9]{0,17}", key) else None
+    return int(key[1:]) if re.fullmatch(r"[MDQF][1-9][0-9]{0,17}", key) else None
 
 
 _VOICE_TRANSCRIPT_HINT = "语音转写可能有误，请结合上下文理解；如记录含识别语气标注，非本人亲手输入。"
@@ -133,7 +142,11 @@ class View:
             number = _number(key)
             if not number:
                 return False
-            if key.startswith("Q"):
+            if key.startswith("F"):
+                from .facts import Profile
+                if not Profile(self.db, self.audience).valid(key):
+                    return False
+            elif key.startswith("Q"):
                 if not self.settings.quotes or not quotes.live(self.db, self.audience, number):
                     return False
             elif key.startswith("D"):

@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import threading
 import unittest
@@ -11,12 +12,63 @@ from unittest.mock import patch
 from companion_fixtures import DAILY, READING, TECH, SessionTest
 from tools.check_codex import environment, script
 from turn_fixtures import FakeTTS, VOICE, eventually
-from voice.agents import CommandAgent
+from voice.agents import CommandAgent, read_message, write_message
 
 
 @unittest.skipUnless(os.environ.get("VOICE_TEST_CODEX"), "set VOICE_TEST_CODEX to codex.exe")
 class CodexExtension(SessionTest):
     response_timeout = 40
+
+    async def test_model_can_answer_a_recall_question_without_losing_screen_only_material(self):
+        question = "提醒我一下上次聊到哪里了"
+        note = "Dried herbs last longer when stored appropriately."
+        answer = "聊到了干燥香草。\n<!-- nospeak -->" + note + "<!-- /nospeak -->"
+        port, requests = self.enterContext(script([answer, "我已保存。我们接着聊。"]))
+        cwd, home, env = environment(self.home, port)
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, reminders=True, workspace=str(cwd), codex_home=str(home), controlled=True)
+        event = await self.respond(question)
+        self.assertIn(note, event["text"])
+        self.assertNotIn("nospeak", event["text"])
+        self.assertIn(question, str(requests[0]["input"]))
+        self.assertFalse(self.ws.reminders.pending())
+        second = await self.respond("还有呢？")
+        self.assertEqual(second["text"], "我们接着聊。")
+        history = self.ws.memory.recent(audience=self.ws.audience, session=self.ws.session("home"))
+        self.assertEqual([item["assistant"] for item in history], [event["text"], second["text"]])
+
+    async def test_profile_batch_is_ephemeral_and_does_not_replace_daily_thread(self):
+        from voice_companion.memory import fact_jobs
+        fact = dict(topic="音乐偏好", category="兴趣", kind="preference", quote="我一直喜欢蓝调",
+                    value="蓝调", change="add")
+        city = dict(topic="现居城市", category="生活", kind="phase", quote="我现在住在枫桥",
+                    value="枫桥", change="add", source="D2")
+        port, requests = self.enterContext(script([
+            ("profile_fact", fact), "来听一首。", "那儿风景很好。",
+            json.dumps(dict(facts=[city]), ensure_ascii=False), "还在这里。",
+        ]))
+        cwd, home, env = environment(self.home, port)
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, facts=True, workspace=str(cwd), codex_home=str(home), controlled=True)
+        await self.respond(fact["quote"])
+        await self.respond(city["quote"])
+        self.assertIn("本人当前档案", str(requests[2]["input"]))
+        daily = self.ws.journal.get_session(self.ws.binding.slot("home"), "codex")
+        batch = fact_jobs.claim(self.ws.memory, self.ws.audience, self.ws.session("home"), 200)
+        await self.ext._profile_review(batch, self.host.provider("home"))
+        self.assertEqual(daily, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+        self.assertFalse(any(t.get("name") in ("profile_fact", "voice_view", "recall_context")
+                             for t in requests[3]["tools"]))
+        self.assertNotIn("来听一首", str(requests[3]["input"]))
+        await self.respond("还在吗？")
+        self.assertIn("本人当前档案", str(requests[4]["input"]))
+        self.assertIn("现居城市", str(requests[4]["input"]))
+        self.assertNotIn("私下整理本人资料", str(requests[4]["input"]))
+        self.assertEqual(daily, self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
 
     async def test_daily_voice_reuses_the_checked_thread_and_keeps_tools_and_history(self):
         from test_companion_lifecycle import ScreenTests
@@ -53,6 +105,129 @@ class CodexExtension(SessionTest):
         self.assertIsNot(engine._idle.child, child)
         self.assertEqual(self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"), thread)
         self.assertEqual(len(requests), 4)
+
+    async def test_daily_voice_retains_both_originals_without_repeating_them_in_user_messages(self):
+        from test_companion_lifecycle import ScreenTests
+
+        executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))
+        lines = ["你是个喜欢画海图的灯塔看守。", "你有自己的判断，喜欢安静地开玩笑。"] * 14
+        character, portrait = "\n".join(lines), "穿着深蓝外套，口袋里揣着一枚旧指南针。"
+        port, requests = self.enterContext(script(["海面很平静。"] * 30))
+        cwd, home, env = environment(self.home, port)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        version = subprocess.check_output([executable, "--version"], cwd=cwd, env=env, text=True).strip()
+        agent = dict(name="cli", options=dict(provider="codex", executable=executable, cwd=str(cwd), model="gpt-5"))
+        await self.connect(agent=agent, workspace=str(cwd), codex_home=str(home), controlled=True,
+                           persona=character, portrait=portrait)
+        self.transport.voice_active = True
+
+        async def voice(question):
+            previous = len(requests)
+            _, event = await ScreenTests.voice(self, question)
+            await ScreenTests.ack(self, event)
+            await eventually(lambda: not self.host.turns)
+            self.assertEqual(event["text"], "海面很平静。")
+            self.assertEqual(len(requests), previous + 1)
+            messages = requests[-1]["input"]
+            latest = [item for item in messages if item.get("role") == "user"][-1]
+            user = "".join(p.get("text", "") for p in latest["content"])
+            self.assertIn(question, user)
+            return user
+
+        def shared_parts(request):
+            return [item["output"] for item in request["input"]
+                    if item.get("type") == "function_call_output" and item.get("name", "").startswith("portrait_")]
+
+        async def compact():
+            # The summary contains no character information. Check the fields
+            # that stay active separately from old messages in normal history.
+            link = self.host.provider("home")._idle
+            async with asyncio.timeout(self.response_timeout):
+                await write_message(link.child, dict(jsonrpc="2.0", id=700, method="thread/compact/start",
+                                                     params=dict(threadId=link.thread)))
+                while True:
+                    event = await read_message(link.child)
+                    self.assertNotIn("error", event)
+                    if event.get("method") == "turn/completed":
+                        self.assertEqual(event["params"]["turn"]["status"], "completed")
+                        return
+
+        original = self.ws.persona()
+        self.assertEqual(original, f"助手称呼为小岚。\n\n{character}\n\n{portrait}")
+        self.assertIn(original, await voice("今天的海怎么样？"))
+        second = await voice("那明天呢？")
+        third = await voice("你口袋里有什么？")
+        supported = version == "codex-cli 0.172.0"
+        if supported:
+            for user in (second, third):
+                self.assertNotIn(character, user)
+                self.assertIn("助手称呼为小岚。", user)
+            for request in requests[1:3]:
+                data = shared_parts(request)
+                self.assertEqual("".join(data), original)
+                self.assertEqual(len(data), 2)
+            await compact()
+            self.assertNotIn(character, await voice("刚才说到哪里了？"))
+            self.assertEqual("".join(shared_parts(requests[-1])), original)
+        else:
+            self.assertIn(original, second)
+            self.assertIn(original, third)
+        self.ws.options["portrait"] = "一身灰色的雨衣。"
+        revised = self.ws.persona()
+        self.assertNotEqual(original, revised)
+        self.assertIn(revised, await voice("现在下雨了吗？"))
+        following = await voice("再继续。")
+        if supported:
+            self.assertNotIn(character, following)
+            self.assertEqual("".join(shared_parts(requests[-1])[-2:]), revised)
+            await compact()
+            self.assertNotIn(character, await voice("那你带了什么？"))
+            self.assertEqual("".join(shared_parts(requests[-1])), revised)
+
+            self.ws.options["name"] = "阿舟"
+            revised = self.ws.persona()
+            self.assertIn(revised, await voice("我们重新打个招呼。"))
+            greeting = await voice("你叫什么？")
+            self.assertIn("助手称呼为阿舟。", greeting)
+            self.assertNotIn(character, greeting)
+            self.assertEqual("".join(shared_parts(requests[-1])[-2:]), revised)
+
+            # Do not terminate the server before exercising the live switch.
+            before = self.host.provider("home")._idle.child
+            self.options.update(reuse_persona=False, name="阿舟", portrait="一身灰色的雨衣。")
+            await self.runtime.receive(dict(id=1, action="extensions", extensions={"companion": self.options.copy()}))
+            self.ws = self.host.active[0].ws
+            self.assertIn(revised, await voice("继续讲海图。"))
+            self.assertIs(before, self.host.provider("home")._idle.child)
+            await compact()
+            self.assertIn(revised, await voice("然后呢？"))
+            self.assertEqual(shared_parts(requests[-1]), [])
+
+            self.ws.options["reuse_persona"] = True
+            self.assertIn(revised, await voice("再说一遍。"))
+            self.assertNotIn(character, await voice("我在听。"))
+            self.ws.options["portrait"] = ""
+            (self.ws.base / "portrait.md").write_text("", encoding="utf-8")
+            revised = self.ws.persona()
+            self.assertNotIn("灰色的雨衣", revised)
+            self.assertIn(revised, await voice("听得到吗？"))
+            await compact()
+            self.assertIn(revised, await voice("还有什么？"))
+            self.assertEqual(shared_parts(requests[-1]), [])
+            self.ws.options["portrait"] = "新的雨衣。"
+            revised = self.ws.persona()
+            self.assertIn(revised, await voice("天气如何？"))
+            self.assertNotIn(character, await voice("然后呢？"))
+        else:
+            self.assertIn(revised, following)
+            self.assertFalse(any(shared_parts(request) for request in requests))
+        child = self.host.provider("home")._idle.child
+        child.kill()
+        await asyncio.wait_for(child.wait(), 5)
+        self.assertIn(revised, await voice("重新接上了吗？"))
+        self.ws.options["reuse_persona"] = False
+        for _ in range(2):
+            self.assertIn(revised, await voice("听得见我吗？"))
 
     async def test_final_deltas_reach_voice_while_responses_endpoint_is_blocked(self):
         executable = str(Path(os.environ["VOICE_TEST_CODEX"]).resolve(strict=True))

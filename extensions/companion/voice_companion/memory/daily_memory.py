@@ -115,6 +115,8 @@ def _contains_passage(sentence, quote):
 # or "提" in ordinary speech is not a refusal to recall a shared experience.
 _DECLINE = r"(?:(?<![特分区识类])别|勿|不要|不用|无需|不必|不想|不许|不愿|不准|不能|禁止|不需要|不可以|不希望|不允许|拒绝)"
 _DECLINE_MEMORY = re.compile(
+    rf"{_DECLINE}[^，,。！？!?;；\n]{{0,24}}?(?:建档|入档|更新资料|档案|个人资料)|"
+    r"(?:档案|个人资料)[^，,。！？!?;；\n]{0,12}(?:先别|不要|别再|别放|别加|不用更新)|"
     rf"{_DECLINE}[^，,。！？!?;；\n]{{0,24}}?(?:记(?!得)|存|保留|留档|留底|留痕|录下|归档|提起|再提|写(?:进|入|下|到|在))|"
     rf"{_DECLINE}(?:你|再|主动|继续|帮我|去|跟我|和我|给我)*(?:提|回忆|查|搜|调取|回想|召回|聊|谈|讨论|翻出)|"
     r"(?:^|[，,。！!]|请|帮我|让你|麻烦你)忘掉(?!了|吗)|撤回(?:回忆|【)|更正【|暂停记忆|"
@@ -124,12 +126,15 @@ _DECLINE_MEMORY = re.compile(
     r"\b(?:never|not|avoid|don['’]?t|stop|no need to)\b.{0,24}"
     r"\b(?:sav(?:e|ing)|keep|remember|stor[ei]|log|writ[ei]|record|retain|not[ei]|archiv[ei]|"
     r"mention|recall|retrieve|look up|bring|talk|discuss|search|remind)\w*|"
+    r"\b(?:no|never|not|don['’]?t|do not|leave|keep|omit|exclude)\b.{0,40}\b(?:profile|dossier)\b|"
     r"off[- ]the[- ]record|between (?:us|the two of us|you and me)|in confidence|no (?:notes|memory)", re.I)
 
 
 def private_turn(text):
     """Keep automatic memory controls independent of public search eligibility."""
     if not isinstance(text, str) or text.strip().startswith(("记住【", "更正【", "撤回【", "撤回回忆")):
+        return False
+    if text.strip().startswith(("撤回档案", "确认档案", "暂停建档", "恢复建档")):
         return False
     text = normalize(text)
     intent = re.sub(r"是不是|能不能|可不可以|(?:为什么|为啥|怎么)(?:就|会)?不能", "能否", text)
@@ -173,6 +178,10 @@ def parse_control(text):
         return "暂停", "", "", None
     if _RESUME.fullmatch(text.strip(" 。！!.")):
         return "恢复", "", "", None
+    if match := re.fullmatch(r"(确认档案|撤回档案)\s*([Ff][1-9][0-9]{0,17})[。！!]?", text):
+        return match[1], match[2].upper(), "", None
+    if match := re.fullmatch(r"(暂停建档|恢复建档)【([\w -]{2,32})】[。！!]?", text):
+        return match[1], match[2].strip(), "", None
     if match := re.fullmatch(r"撤回回忆\s*([DM][1-9][0-9]{0,17})[。！!]?", text, re.I):
         return "撤回回忆", match[1].upper(), "", None
 

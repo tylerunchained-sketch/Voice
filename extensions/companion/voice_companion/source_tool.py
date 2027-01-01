@@ -1,3 +1,11 @@
+"""Per-turn access to authorised lookups, independent of dialogue delivery."""
+
+import asyncio
+
+from .channel_ids import VOICE_SOURCES
+from .solitude._text import recall_query
+
+
 LOOKUP = {
     "type": "function", "name": "consult_source",
     "description": (
@@ -12,3 +20,59 @@ LOOKUP = {
         "topic": {"type": "string"}},
         "required": ["source", "topic"], "additionalProperties": False},
 }
+
+
+def bind_lookup(ws, incoming, request, ctx, engine, retired):
+    """Keep pagination, search budget and the original message local to one turn."""
+    role, session = request["role"], request["session"]
+    user = incoming.text
+    audio = request["source"] in VOICE_SOURCES
+    seen = set()
+    searched = False
+
+    def can_read():
+        return not retired.is_set() and ws.memory.can_read(**request, text=user)
+
+    async def lookup(arguments):
+        nonlocal searched
+        source = arguments.get("source")
+        topic = arguments.get("topic", "")
+        if (not isinstance(topic, str) or not incoming.direct or incoming.forwarded
+                or not user.strip() or retired.is_set()):
+            return {"ok": False}
+        if source in ("sent", "reflection") and (not recall_query(user) or not can_read()):
+            return {"ok": False}
+        if source == "edge" and not searched and ws.options["consult_sites"] and (
+                not topic or ctx.captured_at is not None):
+            from .public import PublicSources
+
+            searched = True
+            # A fresh public request can stand on its own even when history is declined.
+            recent = []
+            if role == "daily" and recall_query(user) and can_read():
+                recent = ws.memory.recent(audience=ws.audience, session=session)
+            dialogue = [dict(user=r["user"], assistant=r["assistant"]) for r in recent]
+
+            def current():
+                return ctx.check() and not retired.is_set() and (not dialogue or can_read())
+
+            reader = PublicSources(ws, current, engine)
+            try:
+                result = await reader.lookup(user, dialogue, topic)
+            finally:
+                await reader.close()
+            if not current():
+                return {"ok": False}
+            return dict(ok=bool(result), material=str(result), _images=getattr(result, "images", ()))
+        if source == "sent" and role == "daily" and not audio and not topic and ws.options["continuity_enabled"]:
+            return dict(sent=ws.solitude.sent(ws.audience, incoming_id=incoming.message_id))
+        if source == "reflection" and topic and ws.options["recall_enabled"]:
+            return dict(material=ws.solitude.recall(ws.audience, topic, seen=seen))
+        if source == "quote" and role == "reading" and ws.options["reading"] and ws.books.allowed(user):
+            with ws.books.revocable(retired):
+                result = await asyncio.to_thread(ws.books.quote, user, audience=ws.audience, session=session)
+            ctx.validate()
+            return dict(ok=bool(result), material=result)
+        return dict(ok=False)
+
+    return lookup

@@ -9,13 +9,9 @@ from voice.voice_protocol import VoiceProtocolParser, _ABBREVIATION, _OPENING_CL
 
 
 DAILY_GUIDANCE = (
-    "Decide for yourself whether to use keep_current_moment before replying. "
-    "A tool acknowledgement is only a proposal. Never promise, "
-    "report or imply saving, remembering for later, deleting, scheduling or changing general settings. "
-    "Only Voice issues receipts for memory, reminders and channel settings. "
-    "For game mode, screen watching and capture intervals, rely on Voice's live state or view tool result "
-    "and respond naturally in your own words. "
-    "Respond naturally to the substance, covering each question and distinguishing missing information. "
+    "按本轮语境自然回答，可以谈论记忆、引用过去的话、解释操作。记忆工具的提议不等于已保存。"
+    "只有 Voice 能确认保存、撤回、登记提醒和修改设置，不承诺尚未完成的操作。"
+    "陪看和截图按实际工具结果回答。"
 )
 MATERIAL_GUIDANCE = (
     "本人主动展示的画面、附件和授权资料可以完整阅读，按本人意愿讨论和查证，包括其中的个人内容。"
@@ -36,9 +32,9 @@ def daily_guidance(public_search, *, live=False):
                     "自行选择检索方法和搜索词，遵守对方不联网或排除站点的要求。")
     else:
         context += "\n本轮没有网页搜索工具。"
-    rules = ("Voice 管理个人记忆、提醒、设置和看屏。可自主提议记忆，只有 Voice 能确认这些操作。"
-             "其他本机工具按实际执行结果自然回复。" if live else DAILY_GUIDANCE)
-    return rules + MATERIAL_GUIDANCE + context
+    if live:
+        context += "\n其他本机工具按实际执行结果自然回复。"
+    return DAILY_GUIDANCE + MATERIAL_GUIDANCE + context
 
 
 _GAME = r"(?:游戏(?:陪玩)?模式|(?:主?屏幕|主屏)陪看|陪玩|窗口跟随|跟随|观察.{0,6}(?:窗口|屏幕|画面)|屏幕观察|截图|抓帧)"
@@ -55,7 +51,7 @@ _OTHER_CONTROL = re.compile(
     rf"{_SET}(?:了|好|完).{{0,14}}{_ALARM}|{_ALARM}.{{0,12}}{_SET}(?:了|好|完|成功|到|为|在)|"
     rf"{_ALARM}.{{0,8}}已(?:经)?.{{0,6}}{_SET}|"
     r"(?:set|scheduled|created|cancelled|canceled).{0,16}(?:alarm|reminder)|"
-    r"(?:alarm|reminder)(?:is|was|hasbeen)?(?:now|already)?(?:set|scheduled|cancelled|canceled)", re.I)
+    r"(?:alarm|reminder)(?:is|was|hasbeen)?(?:now|already)?(?:set(?!ting)|scheduled|cancelled|canceled)", re.I)
 _VIEW_CONTROL = re.compile(
     r"(?:已(?:经)?|我帮你|我给你|成功).{0,6}续看|续看(?:了|成功)|"
     rf"{_GAME}.{{0,6}}(?:已(?:经)?|正在|现在|成功).{{0,4}}{_SWITCH}|"
@@ -73,8 +69,8 @@ _VIEW_INTERVAL_TOPIC = re.compile(
     r"(?:截图|截屏|抓帧|采样|发送|发图|批量发送|推送|陪看)(?:的)?(?:间隔|频率|周期)", re.I)
 _SENSITIVE_OBJ = re.compile(r"密码|口令|密钥|文件|账号|权限|路径", re.I)
 _CONJUNCTION = re.compile(r"并且|而且|以及|同时|然后|接着|顺便|还有|并")
-_GENERIC_ADJUST = re.compile(
-    r"^(?:已.{0,12}(?:改(?!名|天|日)|设置|调(?!整|查|研))|调高了|调低了|改好了|已经办好|设置好了)$", re.I)
+_ADJUST = (r"(?:已|我会|我刚刚?|帮你|替你|给你|为你).{0,12}"
+           r"(?:改(?!变|进|名|天|日)|设[置好]|调(?!整|查|研))|^我?(?:调高了|调低了|改好了|已经办好|设置好了|设好了)")
 _VIEW_STOP_MARK = re.compile(
     rf"{_STOP_VERB}|不再(?:看|观察|跟随)|(?:off|disabled|stopped|closed|exited)", re.I)
 _VIEW_GAME_TARGET = re.compile(r"游戏(?:陪玩)?模式|gamemode", re.I)
@@ -82,42 +78,45 @@ _VIEW_SCREEN_TARGET = re.compile(r"(?:主?屏幕|主屏)陪看|主?屏幕|屏幕
 _VIEW_FOLLOW_TARGET = re.compile(r"陪玩|跟随|窗口|windowtracking", re.I)
 _BARE_ADJUST_CLAUSE = re.compile(
     r"^(?:已经|已)?(?:帮你|替你|给你)?(?:改好了|设置好了|调好了|调高了|调低了|搞定了)[啦咯了呀吧]?$", re.I)
+# A mention of "stored", "记录" or "切换" isn't a receipt. Require a
+# speaker/completion marker or a concrete claim about a Voice operation.
+_ACTOR = r"(?:帮你|替你|给你|(?<!以)为你|(?<![你他她它])已(?:经)?)"
+_COMMIT = rf"(?:我(?:刚刚?|刚才|会|这就|马上|现在|已(?:经)?)|{_ACTOR})"
+_WRITE = (r"(?:[保储留]存(?!点|键|区|完好|完备|完整|良好)|存[到入好下起过了]|记[住下好牢入到进]|牢记|收[好下进录]|留档|写[入进下]|"
+          r"记录|归档|录入|删掉|撤掉|删除|移除|清除|撤回|忘掉)")
+_TARGET = r"(?:记忆|笔记|本本|档案|备忘录|偏好)"
 _CLAIM = re.compile(
-    r"记[住下好牢了着入到在进上]|牢记|铭记|收[好下藏进](?:了|啦|喽|咯)|放[在进到]心|放进.{0,8}(记忆|本本|本子|笔记)|"
-    r"(会|以后|往后|今后|永远|保证|一定|下回|下次).{0,8}记得|记得的|记得啦|"
-    r"(?:添加|加|放|同步|更新|写|塞|收|纳|录|传|归|进|收进|已有|已经|已在).{0,12}(?:记忆|笔记|本本|档案|备忘录)|"
-    r"(?:记忆库|长期记忆|偏好档案).{0,10}(?:有了|完成|成功|同步|加|新|写|生效|里了)|"
-    r"(?:偏好|喜好|记录).{0,10}(?:生效|更新好|更新了|已更新|留到下次)|"
-    r"(?:录入|删掉|撤掉|移除|收进|留到下次)(?:了|啦|喽|咯|成功|完成|偏好库|聊天)|"
-    r"(?:已经|已|帮你|替你).{0,10}(?:录入|删掉|撤掉|收进|更新|生效)|"
-    r"(?:暂停|恢复|关闭|打开|启用).{0,8}(?:自动记忆|自动记录)|"
-    r"(?:自动记忆|自动记录).{0,8}(?:暂停|恢复|关闭|开启|启用)|"
-    r"(?:下次|以后|下回).{0,12}(?:想起|回想|记起|想得起)|"
-    r"(?:madeanote|takenanote|put.{0,16}onfile|updatedmy(?:preferences|notes)|"
-    r"(?:paused|resumed|enabled|disabled).{0,12}(?:memory|recording))|"
-    r"(?:add|put|sync|already|inmy|logged|nowin|kept|update|entered|commit|goesinto).{0,28}(?:memor(?:y|ies)|notebook|notes)|"
-    r"存[到入上进好了着下起过]|[保储留]存(?!点|键|区|完好|完备|完整|良好)|留[存档底]|写[入进到]|归档|备忘|"
-    r"(?:我|帮你|已为你|给你).{0,8}(?:写下|收录)|(?:写下|收录).{0,8}(?:记忆|笔记|偏好|档案)|"
-    r"(我|已经|已|帮你|给你|这就|马上).{0,12}(记录|存档|小本本)|(?:记录|存档)(?:了|好|完|下|在|成功)|"
-    r"不会忘|不忘|(?:我|肯定|一定|绝对|永远).{0,4}忘不了|下次.{0,12}(知道|提醒|记)|"
-    r"已.{0,12}(撤回|删除|清除|忘|改(?!名|天|日)|取消|设置|调(?!整|查|研)|切换|安排)|"
-    r"(?:闹钟|提醒|日程|偏好|记忆).{0,8}(?:调[到早晚高低]|修改|改成|改为|更新完|删了)|"
-    r"(思考|模型|推理).{0,10}(提高|降低|调|切|换|改|升至|设为)|"
-    r"(提醒|闹钟|闹铃|日程).{0,10}(好|设|加|建|取消|删|安排)|会.{0,10}提醒|到时.{0,10}叫|"
-    r"(切[换回到成]|换[好到成]|调[好到成]|启用|开启).{0,12}(模型|思考|astra|sol|gemini|neon)|"
-    r"(?:ill|iwill|will|always|goingto|sureto|shall|wontforgetto)remember|committedtomemory|"
-    r"saved|(?:ill|will|ive|already)(?:save|store|keep|log|record|note)|(?<!re)stored|(?<!an)noted(?!for)|"
-    r"(?:i|ill|will|always)keep.{0,12}mind|wontforget|recorded|(?<!b)logged|filedaway|written.{0,6}down|jotted|"
-    r"remindyou|reminderset|(?:i|ive|already|successfully)(?:scheduled|cancelled|canceled)|"
-    r"(?:scheduled|cancelled|canceled).{0,10}(?:reminder|alarm)|switchedto|updatedyour|deleted|"
-    r"已为你(?!查|搜|找|选|对比|筛选|整理)|调高了|调低了|改好了|已经办好|设置好了|"
-    r"提醒你|已经帮你设|安排好了|加到日程|设好了|已保存|illremember", re.I)
+    rf"(?:(?<![让问叫要])我|{_ACTOR})(?:已经|刚才|刚刚|在本地|这就|马上|保证|一定|一直|永远|[会先都也就已]){{0,4}}"
+    rf"(?:(?:[帮替给为]你|把|将).{{0,14}})?{_WRITE}|"
+    rf"{_COMMIT}[^不未没]{{0,12}}(?:{_WRITE}(?:好|成功|了|啦|喽|咯|到|进|来|$)|记在心|提醒你)|"
+    rf"^(?:好[的啊]?|嗯|行|放心|刚刚?|这就|真的?|马上|那就把.{{1,8}})?{_WRITE}(?:好|完|成功)?[了啦喽咯呢哦的]{{0,2}}$|"
+    rf"(?:记在|写[入进到]|[存放加塞录][进到入在]|加到|同步到|收录).{{0,8}}{_TARGET}|"
+    rf"{_COMMIT}.{{0,12}}(?:{_TARGET}.{{0,5}}(?:加上|更新|写入|暂停|恢复)|(?:加[入到]|更新|修改).{{0,8}}(?:{_TARGET}|日程|设置))|"
+    rf"{_COMMIT}.{{0,10}}(?:(?:模型|思考等级|推理强度).{{0,5}}(?:切[到回换]|换[到成]|调成)|调[高低].{{0,4}}推理等级)|"
+    rf"{_TARGET}.{{0,8}}(?:有了|已更新|更新了|已同步|已保存|已加入|已生效|已写入|修改好了)|"
+    r"(?:我|[给替帮]你)(?:一定|会|肯定|永远)?(?:记在心|记着了|不会忘)|[替帮给]你记着|"
+    r"^(?:已(?:经)?|放心|肯定|绝对|保证)?(?:记着了|不会忘|忘不了)[的了啦啊]?$|"
+    r"(?:会|以后|往后|今后|永远|保证|一定|下回|下次).{0,8}(?:记得|记住|记起|想起|记的)|留到下次|"
+    r"(?:暂停|恢复|关闭|打开|启用).{0,8}(?:自动记忆|自动记录)|(?:自动记忆|自动记录).{0,8}(?:暂停|恢复|关闭|开启|启用)|"
+    rf"(?P<adjust>{_ADJUST})|(?:已|我会|我刚刚?|帮你|替你|为你).{{0,12}}(?:更新|生效|取消|安排)|"
+    r"(?:模型|思考等级|推理强度|提醒|闹钟|闹铃|日程).{0,8}"
+    r"(?:调到|调高|调低|切到|已切换|切换了|换成|改成|改为|升至|设为|好了|加了|取消了|删了|修改了)|"
+    r"(?:已|我|帮你|给你|为你).{0,8}(?:切换|切回|换到|调到|启用|开启).{0,8}(?:模型|思考|astra|sol|gemini|neon)|"
+    r"(?:我[^不没别]{0,8}(?:会|来|负责|到时|下次|帮你|给你)|到时|下次|^会|^[今明后][天晚早])[^不没别]{0,8}(?:提醒你|叫你)|^提醒你|"
+    r"(?:帮你|给你|替你|已).{0,6}加.{0,4}提醒|^加到日程|"
+    r"(?:i(?:ll|will|have|ve)?|we(?:ve)?|already|successfully|its(?:been)?|your.{1,16}(?:hasbeen|havebeen|was|is))"
+    r"(?:just)?(?:saved|stored|noted|recorded|logged|deleted|switchedto|scheduled|cancelled|canceled)|"
+    r"^(?:ok|sure|done)?(?:saved|stored|noted|recorded|logged|deleted)(?:it|this|that|to|in|for|$)|"
+    r"(?:ill|will|always|goingto|sureto|shall)remember|committedtomemory|(?:ill|will|ive|already)(?:save|store|log|record|note)|"
+    r"(?:add|put|sync|already|inmy|logged|nowin|kept|update|commit).{0,28}(?:memor(?:y|ies)|notebook|notes|reminder)|"
+    r"(?:paused|resumed|enabled|disabled).{0,12}(?:memory|recording)|(?:i|ill|will|always)keep.{0,12}mind|"
+    r"madeanote|takenanote|filedaway|wr(?:itten|ote).{0,8}down|jotted|remindyou|reminderset(?!ting)|updatedyour", re.I)
 
 
 # Link destinations aren't prose. Labels, comments and alternate speech still
 # need separate review, including words joined by the removal of markup.
 _WEB_URL = re.compile(r"https?://[a-z0-9._~:/?#@!$&'*+,;=%-]+", re.I | re.ASCII)
-_SCREEN_BLOCK = re.compile(r"<!--\s*nospeak\s*-->[^<]*<!--\s*/nospeak\s*-->", re.I)
+_SCREEN_BLOCK = re.compile(r"(<!--\s*nospeak\s*-->)([^<]*)(<!--\s*/nospeak\s*-->)", re.I)
 _CORE_TAG = re.compile(r"(<!--\s*/?core\s*-->)", re.I)
 _TTS_COMMENT = re.compile(r"(?:tone|direction|cue)\s*:", re.I)
 _CODE_BLOCK = re.compile(r"^(\x60{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*\r?(?=\n|\Z)", re.M | re.S)
@@ -183,7 +182,7 @@ def _asserted(clause, patterns=(_OTHER_CONTROL, _VIEW_CONTROL, _CLAIM), *, view_
                 if _view_action_allowed(action, view_claims):
                     continue
             if pattern is _CLAIM:
-                if "view_interval" in view_claims and _GENERIC_ADJUST.fullmatch(action):
+                if "view_interval" in view_claims and match["adjust"]:
                     local_before = _CONJUNCTION.split(before)[-1]
                     local_after = _CONJUNCTION.split(after)[0]
                     local_span = local_before + action + local_after
@@ -195,19 +194,10 @@ def _asserted(clause, patterns=(_OTHER_CONTROL, _VIEW_CONTROL, _CLAIM), *, view_
                 # third-party subject, scoped to this predicate only.
                 if re.match(r"^(?:他|她|它)们?", before) and not _PERSONAL.search(text):
                     continue
-                if action == "保存" and not re.search(r"我|已|帮你", before) and re.match(
-                        r".{0,16}(?:后再|之后|以后|然后|即可|才能)", after):
-                    continue
-                if action.startswith("我记得你") and action.endswith(("存档", "记录")):
-                    continue
                 if action.endswith("记得") and action.startswith(("一定", "务必")) and after and not before:
                     continue
                 if (before and action.startswith("已") and action.endswith(("更新", "取消", "生效"))
                         and not _PERSONAL.search(text) and not re.fullmatch(r"好[的啊]?|嗯+|刚刚?|现在", before)):
-                    continue
-                if action in {"recorded", "saved", "stored", "deleted", "noted", "logged"} and re.match(
-                        r"^(?:the|an?|this|that|they|he|she|it|my)\s+[\w '-]*" + action + r"\b", clause.strip(), re.I
-                ) and not re.search(r"\b(?:i|we|you|your|our|memory|reminder|alarm|preferences?)\b", clause, re.I):
                     continue
             return True
     return False
@@ -367,16 +357,21 @@ def _keep_answer(sentence, mask, *, view_claims=(), protocol: TTSProtocol | None
         rest = rest[:-1] + (sentence[end-1:] if end and sentence[end-1] in "。！？.!?\n" else "")
     if _has_fragment(rest, protocol=protocol):
         return ""
-    return rest if rest.strip(_FILLERS + "，,。！？.!? ") else ""
+    return rest if rest.strip(_FILLERS + "，,。！？.!? ") not in ("", "放心") else ""
 
 
 def _salvage(raw, *, view_claims=(), protocol: TTSProtocol | None = None):
-    if len(raw) > 8192:
-        return ""
+    def screen_only(match):
+        if not _unsafe(match[0], view_claims=view_claims, protocol=protocol):
+            return match[0]
+        # A block contains plain prose, never another tag. Keep safe sentences
+        # inside their original markers so none of them become speech.
+        body = _salvage(match[2], view_claims=view_claims, protocol=protocol)
+        return match[1] + body + match[3] if body else ""
+
     # Review across screen-only spans so a hidden aside between two
     # halves of an operation claim cannot leave a spoken fragment.
-    raw = _SCREEN_BLOCK.sub(
-        lambda m: "" if _unsafe(m[0], view_claims=view_claims, protocol=protocol) else m[0], raw)
+    raw = _SCREEN_BLOCK.sub(screen_only, raw)
     parts = _CORE_TAG.split(raw)
     for i, part in enumerate(parts):
         if i % 2:
@@ -401,7 +396,7 @@ def _salvage(raw, *, view_claims=(), protocol: TTSProtocol | None = None):
         parts[i] = "".join(kept)
     rest = "".join(parts).strip()
     prose = _SCREEN_BLOCK.sub("", _CORE_TAG.sub("", rest))
-    if (_has_visible_alpha(prose, protocol=protocol) and not _has_fragment(prose, protocol=protocol)
+    if (_has_visible_alpha(rest, protocol=protocol) and not _has_fragment(prose, protocol=protocol)
             and not _unsafe(rest, view_claims=view_claims, protocol=protocol)):
         return rest
     return ""
@@ -491,14 +486,21 @@ def daily_reply(raw, verified, *, proposed=False, live=False, view_claims=(), pr
         return raw
     if not _unsafe(raw, view_claims=view_claims, protocol=protocol):
         return raw
-    if rest := _salvage(raw, view_claims=view_claims, protocol=protocol):
+    rest = _salvage(raw, view_claims=view_claims, protocol=protocol)
+    screen_only = not _SCREEN_BLOCK.sub("", raw).strip()
+    if rest and (screen_only or _SCREEN_BLOCK.sub("", rest).strip()):
         return rest
     if any(_LOCAL.search(view) for view in _views(raw, protocol=protocol)):
-        return "这次只发文字，已省略包含本机路径的回复。"
-    if verified == "optional":
-        return "记下了。"
-    return ("嗯，我听到了。这次还没有确认保存。" if proposed or re.search(
-        r"记|存|收好|心里|本本|memory|remember|save|note", raw, re.I) else "这次没有确认执行，请先核对。")
+        status = "这次只发文字，已省略包含本机路径的回复。"
+    elif verified == "optional":
+        status = "记下了。"
+    elif proposed or re.search(r"记|存|收好|心里|本本|memory|remember|save|note", raw, re.I):
+        status = "嗯，我听到了。这次还没有确认保存。"
+    else:
+        status = "这次没有确认执行，请先核对。"
+    # Retain a screen-only explanation even if the entire spoken part was an
+    # unsupported claim. Never invent speech for a display-only answer.
+    return f"<!-- nospeak -->{status}<!-- /nospeak -->" if screen_only else status + rest
 
 
 _CONTROL_SUBJECT = re.compile(rf"{_GAME}|{_ALARM}|会话|对话|gamemode|windowtracking|alarm|reminder", re.I)
@@ -557,7 +559,9 @@ class Dialogue:
 
     def __init__(self, *, spoken=False, view_claims=(), protocol: TTSProtocol | None = None):
         self.spoken = spoken
-        self.view_claims = set(view_claims)
+        # Tool results can arrive after the first text delta. Read the same
+        # per-turn set the view updates, never a stale copy of its claims.
+        self.view_claims = view_claims if isinstance(view_claims, set) else set(view_claims)
         self.protocol = protocol
         self.opening = ""
         self.proposed = self.live = False

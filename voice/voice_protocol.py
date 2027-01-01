@@ -797,12 +797,18 @@ def _custom_target(text: str, pos: int, targets):
             yield kind, dict(update), pos + len(name)
 
 
-def _match_target(text: str, pos: int, targets=()):
+def _match_target(text: str, pos: int, targets=(), *, weak=False):
     """Return (kind, update, end) for the first target phrase at ``pos``."""
     blocked_asr = _blocked_asr_aliases(targets)
     yield from _custom_target(text, pos, targets)
     for pattern, update in _MODEL_TARGETS:
         if match := pattern.match(text, pos):
+            # "用 cloud，…" may be about storage. A weak verb plus a
+            # sound-alike must not redirect the rest of a request to Claude.
+            if weak and match[0].casefold() == "cloud":
+                rest = text[_PARTICLES.match(text, match.end()).end():]
+                if any(c.isalnum() for c in rest):
+                    continue
             yield "model", dict(update), match.end()
     for pattern, level in _EFFORT_TARGETS:
         if match := pattern.match(text, pos):
@@ -846,7 +852,7 @@ def _match_item(text: str, pos: int, *, need_verb: bool, targets=()):
         return None
     start = pos if verb is None else _SPACES.match(text, verb.end()).end()
     strict = verb is not None and verb.lastgroup != "weak"
-    for kind, update, target_end in _match_target(text, start, targets):
+    for kind, update, target_end in _match_target(text, start, targets, weak=verb is not None and not strict):
         if verb is not None and verb.lastgroup == "open" and kind != "effort":
             continue
         if verb is None and kind == "asr":

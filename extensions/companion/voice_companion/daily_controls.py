@@ -68,10 +68,6 @@ _CLOCK = rf"(?:凌晨|早上|上午|中午|下午|晚上)?{_NUM}(?:点(?:半|一
 _DURATION = rf"(?:[1-9][0-9]{{0,3}}|{_NUM})分钟|(?:半个?|{_NUM}个?半?)小时"
 _ADD = re.compile(_PREFIX + rf"({_DAY}{_CLOCK}|(?:{_DURATION})(?:之)?后)"
                   rf"[，, ]*(?:记得)?提醒我[，, ]*({_LABEL})")
-_INTENT = re.compile(_PREFIX + rf"(?P<when>(?:{_DAY}|(?:{_DURATION})(?:之)?后)"
-                     r"(?:凌晨|早上|上午|中午|下午|晚上)?[0-9零一两二三四五六七八九十点半分刻:： ，,]*)?"
-                     r"(?:(?P<remind>(?:记得)?提醒我)|取消.{0,24}提醒|设置.{0,8}闹钟)")
-_RECALL_QUESTION = re.compile(r".+(?:叫什么(?:名字)?|是什么|是哪(?:个|本|部)|在哪[里儿]|是谁)(?:来着)?[？?]?")
 _REPORTED_REMINDER = re.compile(r"(?:的)?(?:朋友|同事|同学|家人|老师|妈妈|爸爸).+了[啊呢哦]?")
 # A free-form item must not consume a question, reported speech or a second
 # request. ASR can omit punctuation, so check the words even on a full match.
@@ -195,17 +191,13 @@ def parse_direct(raw, *, screen_watch=False, discord_voice=False, aliases=(), wa
         if m[1]:
             return Command("cancel_id", m[1])
         return _cancel_by_name(m[2])
-    intent = _INTENT.match(text)
-    if intent and intent["remind"]:
-        rest = text[intent.end():].strip()
-        if (_REPORTED_REMINDER.fullmatch(rest)
-                or not intent["when"] and (_RECALL_QUESTION.fullmatch(rest)
-                    or re.search(r"(?:怎么做|怎么写|是多少|为什么|怎么算|怎么读|[?？])$", rest))):
-            return
+    # Only consume a whole, actionable request. "提醒我" also introduces
+    # questions about earlier conversations that belong to the assistant.
     if m := _ADD.fullmatch(text):
-        if not _INDIRECT.search(m[2].removeprefix("别忘了")) and m[2] != "别忘了":
+        if (not _INDIRECT.search(m[2].removeprefix("别忘了")) and m[2] != "别忘了"
+                and not _REPORTED_REMINDER.fullmatch(m[2])):
             return Command("add", m[1], m[2].strip())
-    if intent:
+    if re.fullmatch(_PREFIX + r"(?:提醒我|取消提醒|设置闹钟)", text):
         return Command("clarify")
 
 
@@ -300,7 +292,7 @@ def handle_reminder(command, scheduler, profile):
             due = _due(command.value, local)
         except ValueError:
             return f"请确认{time_label()}的日期和时段，例如明晚七点。"
-        op = dict(action="add", at=due.isoformat(), text=command.label, _direct=True)
+        op = dict(action="add", at=due.isoformat(), text=command.label)
         if command.value.startswith(_EVERY):
             op["repeat"] = "daily"
         result, = scheduler.apply(profile, [op])
@@ -323,7 +315,7 @@ def handle_reminder(command, scheduler, profile):
         rid = candidates[0].id
         if candidates[0].repeat and command.kind != "cancel_id":
             return "这是重复提醒，请用编号明确取消。"
-        result, = scheduler.apply(profile, [dict(action="cancel", id=rid, _direct=True)])
+        result, = scheduler.apply(profile, [dict(action="cancel", id=rid)])
         if result.ok and scheduler.store.cancelled(profile, rid):
             return f"已核对，提醒 #{rid} 已取消。"
     return "提醒操作未能核实，请先查询提醒。"

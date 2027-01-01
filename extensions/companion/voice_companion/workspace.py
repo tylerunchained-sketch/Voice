@@ -1,10 +1,11 @@
 """Local, empty-by-default workspaces. Nothing here is packaged as user data."""
-from .clock import localized, resolve
-from contextlib import ExitStack
+from .clock import bound, localized, resolve
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import time
 
 from .books import Books
+from .books.files import check_directory
 from .memory import Memory
 from .reminders import ReminderStore
 from .settings import Bindings, digest, normalize
@@ -21,7 +22,9 @@ def _create(path, text):
             raise ValueError("资料路径已被其他文件或链接占用。")
 
 
-class Workspace:
+class Account:
+    """Validated local account shared by file controls, profile access and full workspaces."""
+
     def __init__(self, options, identity, *, active=False):
         self.options = normalize(options)
         self.zone = resolve(self.options["timezone"])
@@ -32,6 +35,39 @@ class Workspace:
         self.audience = binding.audience
         self.root = self.base / "accounts" / self.audience
         self.active = active
+        try:
+            check_directory(self.root, create=True)
+        except ValueError as error:
+            raise ValueError("请为陪伴扩展选择独立的本机目录。") from error
+
+
+@localized
+def _sync_profile(ws):
+    if not ws.binding.mapped:
+        return
+    # A saved setting can change while disconnected. Avoid a write lock on ordinary queries.
+    from .memory.storage import policy
+    cfg = ws.options
+    enabled = bool(cfg["enabled"] and cfg["facts"] and cfg["dialogue"])
+    with ws.memory.store.connect() as db:
+        saved = db.execute("SELECT enabled FROM profile_state WHERE audience=?", (ws.audience,)).fetchone()
+        previous = policy(db, ws.audience)
+    if bool(saved and saved[0]) != enabled or enabled and not previous.dialogue:
+        ws.memory.configure(audience=ws.audience, facts=enabled, dialogue=cfg["dialogue"])
+
+
+@contextmanager
+def profile_workspace(options, identity):
+    ws = Account(options, identity)
+    ws.memory = bound(ws.zone, Memory)(ws.root)
+    with closing(ws.memory):
+        _sync_profile(ws)
+        yield ws
+
+
+class Workspace(Account):
+    def __init__(self, options, identity, *, active=False):
+        super().__init__(options, identity, active=active)
         self._resources = ExitStack()
         try:
             self._open()
@@ -42,9 +78,6 @@ class Workspace:
     @localized
     def _open(self):
         cfg, root = self.options, self.root
-        root.mkdir(exist_ok=True, parents=True)
-        if not root.drive or root.drive.startswith("\\") or root.resolve() != root:
-            raise ValueError("请为陪伴扩展选择独立的本机目录。")
         if self.active:
             from PySide6.QtCore import QLockFile
 
@@ -96,16 +129,15 @@ class Workspace:
             CREATE TABLE IF NOT EXISTS confirmations (
                 turn_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, channel_id TEXT NOT NULL, at REAL NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS tool_sets (
-                provider TEXT NOT NULL, session_id TEXT NOT NULL, names TEXT NOT NULL,
-                PRIMARY KEY(provider,session_id)
-            );
         """)
         if self.active:
             self.memory.configure(audience=self.audience, dialogue=cfg["dialogue"],
-                                  quotes=cfg["quotes"], notes=cfg["notes"])
+                                  quotes=cfg["quotes"], notes=cfg["notes"],
+                                  facts=cfg["enabled"] and cfg["dialogue"] and cfg["facts"])
             self.finish_resets()
             self.reminders.recover_abandoned(time.time())
+        else:
+            _sync_profile(self)
 
     def session(self, key):
         return self._session(self.binding.slot(key))
@@ -140,8 +172,8 @@ class Workspace:
         from voice.configuration import topic_items
         return topic_items(raw)
 
-    def persona(self):
-        values = []
+    def persona_sections(self):
+        values = [f"助手称呼为{self.options['name'].strip() or '助手'}。"]
         for name in ("persona", "portrait"):
             text = self.options[name].strip()
             if not text:
@@ -151,7 +183,10 @@ class Workspace:
                 text = file.read_text(encoding="utf-8-sig").strip()
             if text:
                 values.append(text)
-        return "\n\n".join([f"助手称呼为{self.options['name'].strip() or '助手'}。", *values])
+        return values
+
+    def persona(self):
+        return "\n\n".join(self.persona_sections())
 
     @localized
     def status(self):

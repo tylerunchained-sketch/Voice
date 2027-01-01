@@ -5,7 +5,8 @@ import time
 from uuid import uuid4
 
 from .view import request_stop, status as view_status
-from .workspace import Workspace
+from .workspace import Account, Workspace, profile_workspace
+from . import profile_admin
 
 
 HELP = {
@@ -13,7 +14,9 @@ HELP = {
     "init": "准备本机空白存储，返回状态和目录，再次运行保留现有内容。",
     "status": "查看角色、启用状态、书库路径和记忆开关。",
     "diary": "独处日记。day 可选，使用工作区当地日期 YYYY-MM-DD。",
-    "memory": "本机查询。kind 可选 notes、dialogue、quotes 或 experience，topic 支持编号、日期和词，page 从 1 开始。",
+    "memory": "本机查询。kind 可选 notes、dialogue、quotes、facts 或 experience，page 从 1 开始。",
+    "profile": "已绑定桌面助手使用。提供 binding 和 action（summary、search、propose、correct、withdraw、export）。",
+    "profile-admin": "本机核对个人档案。action 支持 search、confirm、withdraw、export 和 backfill（只生成待核实项）。",
     "memory-pause": "立即暂停自动记忆，现有资料保留。恢复请本人在日常文字频道单发「恢复自动记忆」。",
     "books": "书库和进度。query 可选，number 为首条序号，默认 1。",
     "read": "按书库接口读原文和继续阅读。参数同 read_book，会更新读书进度。",
@@ -31,6 +34,8 @@ HELP = {
 
 
 def lookup(ws, kind="notes", topic="", page=1):
+    if kind == "facts":
+        return profile_admin.view(ws, topic=topic, page=page)
     if not isinstance(topic, str) or type(page) is not int or page < 1:
         raise ValueError("请提供有效的检索词和页号。")
     if kind not in ("notes", "dialogue", "quotes", "experience"):
@@ -114,11 +119,13 @@ def add_reminder(ws, data):
 
 @localized
 def manage(ws, operation, data):
-    who, sol = ws.audience, ws.solitude
+    who = ws.audience
     if operation in ("init", "status"):
-        return ws.status()
+        return dict(ws.status(), profile=profile_admin.overview(ws))
+    if operation in ("profile", "profile-admin"):
+        return profile_admin.manage(ws, data, desktop=operation == "profile")
     if operation == "diary":
-        return sol.diary(who, data.get("day"))
+        return ws.solitude.diary(who, data.get("day"))
     if operation == "memory":
         return lookup(ws, **data)
     if operation == "memory-pause":
@@ -134,11 +141,11 @@ def manage(ws, operation, data):
             raise ValueError("请先为阅读进度选择一个读书频道。")
         return ws.books.tool(data, audience=who, session=ws.session(key) if key else "catalog")
     if operation == "drafts":
-        return sol.drafts(who)
+        return ws.solitude.drafts(who)
     if operation == "decline":
-        return dict(changed=sol.decline(who, {data["id"]: data["text"]}))
+        return dict(changed=ws.solitude.decline(who, {data["id"]: data["text"]}))
     if operation == "hide":
-        return dict(changed=sol.hide(who, data["id"]))
+        return dict(changed=ws.solitude.hide(who, data["id"]))
     if operation == "reminders":
         return reminders(ws)
     if operation == "add-reminder":
@@ -147,7 +154,7 @@ def manage(ws, operation, data):
         key, number = data.get("profile"), data.get("id")
         if type(number) is not int or data.keys() != {"profile", "id"}:
             raise ValueError("请核对提醒编号与所属频道。")
-        item, = ws.reminders.apply(_profile(ws, key), [dict(action="cancel", id=number, _direct=True)],
+        item, = ws.reminders.apply(_profile(ws, key), [dict(action="cancel", id=number)],
                                    datetime.now(zone()).timestamp())
         return dict(changed=item.ok, message=item.message)
     if operation in ("pause", "resume"):
@@ -174,5 +181,9 @@ def execute(operation, data, *, options, identity):
         return cinema(options, data)
     if operation not in HELP:
         raise ValueError("请使用 help 查看陪伴扩展的操作。")
-    with Workspace(options, identity) as workspace:
+    if operation in ("view", "stop-view", "pause", "resume"):
+        return manage(Account(options, identity), operation, data)
+    profile = operation in ("profile", "profile-admin") or (operation == "memory" and data.get("kind") == "facts")
+    open_workspace = profile_workspace if profile else Workspace
+    with open_workspace(options, identity) as workspace:
         return manage(workspace, operation, data)

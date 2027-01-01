@@ -61,6 +61,10 @@ class TurnJournal:
                 session_id TEXT NOT NULL,
                 PRIMARY KEY (provider, session_id)
             );
+            CREATE TABLE IF NOT EXISTS tool_sets (
+                provider TEXT NOT NULL, session_id TEXT NOT NULL, names TEXT NOT NULL,
+                PRIMARY KEY(provider,session_id)
+            );
             CREATE TABLE IF NOT EXISTS turns (
                 turn_id TEXT PRIMARY KEY,
                 profile_id TEXT NOT NULL,
@@ -188,21 +192,18 @@ class TurnJournal:
             return False
         return True
 
-    def save_session(self, profile_id: str, provider: str, session_id: str) -> None:
-        with self._db:
-            self._db.execute("""
-                INSERT INTO sessions VALUES (?, ?, ?)
-                ON CONFLICT(profile_id, provider) DO UPDATE SET session_id=excluded.session_id
-            """, (profile_id, provider, session_id))
-
     def get_session(self, profile_id: str, provider: str) -> str | None:
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            self._reconcile_sessions(profile_id)
-            row = self._db.execute(
-                "SELECT session_id FROM sessions WHERE profile_id=? AND provider=?", (profile_id, provider)
-            ).fetchone()
+        # Legacy resets are reconciled when opening the journal. Only the
+        # workspace holding active.lock owns a live session.
+        row = self._db.execute(
+            "SELECT session_id FROM sessions WHERE profile_id=? AND provider=?", (profile_id, provider)
+        ).fetchone()
         return row["session_id"] if row else None
+
+    def tools_for(self, provider, session_id):
+        row = self._db.execute("SELECT names FROM tool_sets WHERE provider=? AND session_id=?",
+                               (provider, session_id)).fetchone()
+        return frozenset(json.loads(row[0])) if row else None
 
     def session_matches(self, profile_id: str, provider: str, session_id: str) -> bool:
         """Status polling must never begin a writer transaction or change epochs."""
@@ -236,16 +237,8 @@ class TurnJournal:
     def supports_view(self, profile_id, provider):
         return self.voice_tool_version(profile_id, provider) != 0
 
-    def mark_observed(self, profile_id: str, provider: str, session_id: str) -> None:
-        """Fence an image-only thread against later reuse, without recording a user turn."""
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            if not self.session_matches(profile_id, provider, session_id):
-                raise RuntimeError("Conversation changed before observation")
-            self._db.execute("INSERT OR IGNORE INTO observed_threads VALUES (?, ?)", (provider, session_id))
-
     def bind_new_thread(self, profile_id: str, provider: str, epoch: int, session_id: str, *,
-                        lookup=False, view=False, voice_version=1) -> None:
+                        tools=None, lookup=False, view=False, voice_version=1) -> None:
         """Accept a thread/start response only for a clean, still-current conversation."""
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
@@ -257,9 +250,15 @@ class TurnJournal:
                                   AND (session_id=:sid OR profile_id=:profile))
                   AND NOT EXISTS (SELECT 1 FROM turns WHERE provider=:provider AND session_id=:sid)
                   AND NOT EXISTS (SELECT 1 FROM observed_threads WHERE provider=:provider AND session_id=:sid)
+                  AND NOT EXISTS (SELECT 1 FROM tool_sets WHERE provider=:provider AND session_id=:sid)
             """, {"profile": profile_id, "provider": provider, "sid": session_id})
             if inserted.rowcount != 1:
                 raise RuntimeError("Concurrent binding or reused provider thread")
+            if tools is not None:
+                # Even a private-only thread has tools but no transcript row.
+                # Bind the two together so a reset can never reuse its context.
+                lookup, view = "read_book" in tools, "voice_view" in tools
+                self._db.execute("INSERT INTO tool_sets VALUES(?,?,?)", (provider, session_id, json.dumps(tools)))
             self._db.execute("DELETE FROM lookup_sessions WHERE profile_id=? AND provider=?", (profile_id, provider))
             self._db.execute("DELETE FROM view_sessions WHERE profile_id=? AND provider=?", (profile_id, provider))
             self._db.execute("DELETE FROM voice_tool_versions WHERE profile_id=? AND provider=?", (profile_id, provider))
@@ -270,24 +269,7 @@ class TurnJournal:
             if lookup:
                 self._db.execute("INSERT INTO lookup_sessions VALUES (?,?,?)", (profile_id, provider, session_id))
 
-    def bind_new_session(self, profile_id: str, provider: str, turn_id: str, session_id: str) -> None:
-        """Bind a first provider event only to the still-current unbound turn."""
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            updated = self._db.execute("""
-                UPDATE turns SET session_id=:sid, updated_at=CURRENT_TIMESTAMP
-                WHERE profile_id=:profile AND provider=:provider AND turn_id=:turn
-                  AND session_id IS NULL AND status='in_flight'
-                  AND rowid > COALESCE((SELECT start_rowid FROM profile_epochs WHERE profile_id=:profile), 0)
-                  AND NOT EXISTS (SELECT 1 FROM turns WHERE provider=:provider AND session_id=:sid)
-                  AND NOT EXISTS (SELECT 1 FROM sessions WHERE provider=:provider
-                                  AND (session_id=:sid OR profile_id=:profile))
-            """, {"profile": profile_id, "provider": provider, "turn": turn_id, "sid": session_id})
-            if updated.rowcount != 1:
-                raise RuntimeError("Stale turn or reused provider session")
-            self._db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (profile_id, provider, session_id))
-
-    def _reconcile_sessions(self, profile_id: str | None = None) -> None:
+    def _reconcile_sessions(self) -> None:
         """Recover resets made by versions that only cleared Antigravity and Codex sessions."""
         # Legacy !new deleted the saved session IDs. Use the first replacement turn as
         # the boundary, or fence the profile's entire history if it has no replacement.
@@ -297,8 +279,7 @@ class TurnJournal:
                        s.session_id IS NOT NULL AS live
                 FROM turns AS t LEFT JOIN sessions AS s USING (profile_id, provider, session_id)
                 LEFT JOIN profile_epochs AS e ON e.profile_id = t.profile_id
-                WHERE (:profile IS NULL OR t.profile_id = :profile)
-                AND t.provider IN ('agy', 'codex') AND t.session_id IS NOT NULL
+                WHERE t.provider IN ('agy', 'codex') AND t.session_id IS NOT NULL
                 AND t.rowid > COALESCE(e.start_rowid, 0)
                 GROUP BY t.profile_id, t.provider, t.session_id
             ), resets AS (
@@ -312,32 +293,12 @@ class TurnJournal:
             ), (SELECT MAX(t.rowid) FROM turns AS t WHERE t.profile_id = r.profile_id))
             FROM resets AS r WHERE 1
             ON CONFLICT(profile_id) DO UPDATE SET epoch = epoch + 1, start_rowid = excluded.start_rowid
-        """, {"profile": profile_id})
+        """)
         self._db.execute("""
-            DELETE FROM sessions AS s WHERE (:profile IS NULL OR s.profile_id = :profile)
-            AND (SELECT MAX(t.rowid) FROM turns AS t
+            DELETE FROM sessions AS s WHERE (SELECT MAX(t.rowid) FROM turns AS t
                  WHERE t.profile_id=s.profile_id AND t.provider=s.provider AND t.session_id=s.session_id)
                 <= (SELECT e.start_rowid FROM profile_epochs AS e WHERE e.profile_id=s.profile_id)
-        """, {"profile": profile_id})
-
-    def clear_session(self, profile_id: str, provider: str | None = None) -> None:
-        with self._db:
-            if provider is None:
-                self._db.execute("DELETE FROM sessions WHERE profile_id=?", (profile_id,))
-            else:
-                self._db.execute(
-                    "DELETE FROM sessions WHERE profile_id=? AND provider=?", (profile_id, provider)
-                )
-
-    def discard_unused_session(self, profile_id: str, provider: str, session_id: str) -> None:
-        """Compensate a failed bootstrap without touching any replacement or used session."""
-        with self._db:
-            self._db.execute("""
-                DELETE FROM sessions
-                WHERE profile_id=:p AND provider=:driver AND session_id=:sid
-                  AND NOT EXISTS (SELECT 1 FROM turns WHERE profile_id=:p
-                                  AND provider=:driver AND session_id=:sid)
-            """, {"p": profile_id, "driver": provider, "sid": session_id})
+        """)
 
     def start_epoch(self, profile_id: str, *, before_reset=None) -> None:
         """Begin a new conversation: drop every provider session and fence off all earlier turns."""
@@ -353,38 +314,6 @@ class TurnJournal:
             """, (profile_id,))
             self._db.execute("DELETE FROM provider_context_watermarks WHERE profile_id=?", (profile_id,))
             self._db.execute("DELETE FROM sessions WHERE profile_id=?", (profile_id,))
-
-    def missing_context(self, profile_id: str, provider: str, session_id: str | None,
-                        *, limit: int = 6) -> list[TurnRecord]:
-        """Return the newest confirmed turns this provider session has not seen, oldest first."""
-        rows = self._db.execute("""
-            SELECT * FROM turns WHERE profile_id=:profile AND status='completed' AND delivery_state IN ('confirmed','delivered','sent','played')
-            AND provider IN ('agy', 'codex', 'claude')
-            AND TRIM(visible_output, char(9, 10, 13, 32)) <> ''
-            AND (:session IS NULL OR NOT (provider=:provider AND session_id IS :session))
-            AND rowid > MAX(
-                COALESCE((SELECT start_rowid FROM profile_epochs WHERE profile_id=:profile), 0),
-                COALESCE((SELECT turn_rowid FROM provider_context_watermarks
-                          WHERE profile_id=:profile AND provider=:provider AND session_id=:session), 0)
-            ) ORDER BY rowid DESC LIMIT :limit
-        """, {"profile": profile_id, "provider": provider, "session": session_id, "limit": limit}).fetchall()
-        return [TurnRecord(**dict(row)) for row in reversed(rows)]
-
-    def mark_context_synced(self, profile_id: str, provider: str, session_id: str, turn_id: str) -> None:
-        """Record that a provider session holds the conversation up to and including a turn."""
-        with self._db:
-            self._db.execute("""
-                INSERT INTO provider_context_watermarks
-                SELECT ?, ?, ?, rowid FROM turns WHERE turn_id=?
-                ON CONFLICT(profile_id, provider, session_id)
-                DO UPDATE SET turn_rowid=MAX(turn_rowid, excluded.turn_rowid)
-            """, (profile_id, provider, session_id, turn_id))
-
-    def has_session_turn(self, profile_id: str, provider: str, session_id: str) -> bool:
-        return self._db.execute(
-            "SELECT 1 FROM turns WHERE profile_id=? AND provider=? AND session_id=? AND status='completed' LIMIT 1",
-            (profile_id, provider, session_id),
-        ).fetchone() is not None
 
     def begin_turn(self, turn_id: str, profile_id: str, provider: str,
                    session_id: str | None, user_input: str) -> None:
@@ -410,13 +339,6 @@ class TurnJournal:
     def get_turn(self, turn_id: str) -> TurnRecord | None:
         row = self._db.execute("SELECT * FROM turns WHERE turn_id=?", (turn_id,)).fetchone()
         return TurnRecord(**dict(row)) if row else None
-
-    def ambiguous_turns(self, profile_id: str | None = None) -> list[TurnRecord]:
-        rows = self._db.execute("""
-            SELECT * FROM turns WHERE status IN ('in_flight', 'ambiguous')
-            AND (? IS NULL OR profile_id=?) ORDER BY created_at, rowid
-        """, (profile_id, profile_id))
-        return [TurnRecord(**dict(row)) for row in rows]
 
     def close(self) -> None:
         self._db.close()

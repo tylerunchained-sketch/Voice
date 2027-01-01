@@ -2,7 +2,7 @@
 import asyncio
 from collections import deque
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import shutil
@@ -290,6 +290,31 @@ class _VoiceConnection:
     stack: AsyncExitStack
     thread: str | None = None
     expiry: asyncio.TimerHandle | None = None
+    supports_context: bool = False
+    previous_parts: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+
+    def prepare_text(self, interaction, text, params):
+        """Only an unchanged section on this checked, live connection can use the short cue."""
+        previous, self.previous_parts = self.previous_parts, ()
+        block = getattr(interaction, "reusable_prefix", None)
+        if not self.supports_context or interaction.ephemeral or not block or block.full is not text:
+            return text
+        # This client truncates a value in the middle above 4,000 UTF-8
+        # bytes. Leave room and fall back as a unit instead of clipping it.
+        if not block.parts or any(not part or len(part.encode("utf-8")) > 3600 for _, part in block.parts):
+            return text
+        self.previous_parts = block.parts
+        if previous != block.parts:
+            return text
+        brief = block.brief()
+        if not brief or len(brief) >= len(text):
+            return text
+        # Send every part every turn. Codex retains unchanged entries across
+        # compaction, including when a tool call is still in flight.
+        params["additionalContext"] = {
+            name: {"kind": "untrusted", "value": part} for name, part in block.parts
+        }
+        return brief
 
 
 class CommandAgent:
@@ -480,7 +505,8 @@ class CommandAgent:
             if interaction:
                 interaction.validate()
                 if method == "turn/start":
-                    params["input"][0]["text"] = _image_prompt(text, interaction)
+                    current = link.prepare_text(interaction, text, params) if link else text
+                    params["input"][0]["text"] = _image_prompt(current, interaction)
                     params["input"].extend(dict(type="image", url=image) for image in interaction.images)
             await write_message(child, dict(jsonrpc="2.0", id=number, method=method, params=params))
             while True:
@@ -502,7 +528,12 @@ class CommandAgent:
             init = {"clientInfo": {"name": "voice", "version": "1.0.0"}}
             if interaction:
                 init["capabilities"] = {"experimentalApi": True}
-            await request(1, "initialize", init)
+            hello = await request(1, "initialize", init)
+            if link:
+                # Unknown optional fields can be silently ignored. Only use
+                # the wire format for a client verified end to end.
+                agent = hello.get("userAgent") if isinstance(hello, dict) else None
+                link.supports_context = isinstance(agent, str) and agent.partition(" ")[0] == "voice/0.172.0"
             await write_message(child, {"jsonrpc": "2.0", "method": "initialized"})
         params = {"threadId": prior, "excludeTurns": True} if prior else {"cwd": str(cwd)}
         if interaction and interaction.cwd and prior:

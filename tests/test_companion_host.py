@@ -1,6 +1,7 @@
 """A real Runtime, ChannelSession, controller, extension registries and SQLite stores."""
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from companion_fixtures import DAILY, DISCORD, READING, TECH, SessionTest
@@ -9,6 +10,44 @@ from voice_companion.workspace import Workspace
 
 
 class HostTests(SessionTest):
+    async def test_session_lookup_does_not_take_a_writer_or_rescan_history(self):
+        import sqlite3
+        from contextlib import closing
+        await self.connect()
+        await self.respond("从这里开始。")
+        journal = self.ws.journal
+        slot = self.ws.binding.slot("home")
+        remote = journal.get_session(slot, "codex")
+        self.assertTrue(remote)
+        with closing(sqlite3.connect(self.ws.root / "turns.sqlite3")) as other:
+            other.execute("BEGIN IMMEDIATE")
+            self.assertEqual(journal.get_session(slot, "codex"), remote)
+        epoch = journal.current_epoch(slot)
+        path = self.ws.root / "turns.sqlite3"
+        await self.disconnect()
+        # A previous version's !new only deleted the provider binding.
+        with closing(sqlite3.connect(path)) as legacy, legacy:
+            legacy.execute("DELETE FROM sessions WHERE profile_id=?", (slot,))
+        await self.connect()
+        self.assertGreater(self.ws.journal.current_epoch(slot), epoch)
+        self.assertIsNone(self.ws.journal.get_session(slot, "codex"))
+        await self.respond("新对话。")
+        self.assertIsNone(self.calls[-1][3].prior)
+
+    async def test_private_only_thread_cannot_be_reused_after_reset(self):
+        from voice.extension_host import Interaction
+        await self.connect()
+        ctx = Interaction(private=True, purpose="observation")
+        self.ext._binding("home", ctx)
+        ctx.thread("image-only")
+        self.assertEqual(self.ws.journal.connection.execute("SELECT count(*) FROM turns").fetchone()[0], 0)
+        self.ext.reset("home")
+        replacement = Interaction()
+        self.ext._binding("home", replacement)
+        with self.assertRaises(RuntimeError):
+            replacement.thread("image-only")
+        self.assertIsNone(self.ws.journal.get_session(self.ws.binding.slot("home"), "codex"))
+
     async def test_contract_check_neither_opens_a_workspace_nor_connects(self):
         from tools.check_plugin import check_contract
         report = check_contract("extension", "companion")
@@ -31,6 +70,47 @@ class HostTests(SessionTest):
                     ctx = Interaction()
                     self.ext._binding(profile, ctx)
                     self.assertIsNone(ctx.model_window)
+
+    async def test_only_daily_controlled_codex_registers_persona_and_standard_prompts_keep_it(self):
+        from voice.extension_host import Interaction
+
+        await self.connect(persona="", portrait="")
+        for filename, text in (("persona", "喜欢在码头画画。\n" * 16), ("portrait", "戴一顶深绿色的帽子。")):
+            (self.ws.base / (filename + ".md")).write_text(text, encoding="utf-8")
+
+        def bind(profile="home", *, private=False):
+            ctx = Interaction(private=private)
+            self.ext._binding(profile, ctx)
+            self.assertEqual(self.ws.persona() in ctx.prompt("问候"), profile != "tech")
+            return ctx.reusable_prefix
+
+        original = bind()
+        self.assertEqual(dict(original.parts)["portrait_02"], "戴一顶深绿色的帽子。")
+        self.assertIn("喜欢在码头画画。", original.full)
+        self.assertNotIn("喜欢在码头画画。", original.brief())
+        legacy = SimpleNamespace(prefix=[], private=False, purpose="dialogue")
+        self.ext._binding("home", legacy)
+        self.assertIn(self.ws.persona(), legacy.prefix)
+        await self.respond("第一条文字。")
+        await self.respond("第二条文字。")
+        for _, _, prompt, _ in self.calls:
+            self.assertIn(self.ws.persona(), prompt)
+        self.assertIsNone(bind(private=True))
+        self.assertIsNone(bind("reading"))
+        self.assertIsNone(bind("tech"))
+        for provider in ("chat_api", "claude", "agy", "custom"):
+            with patch.object(self.host.provider("home"), "provider", provider):
+                self.assertIsNone(bind())
+        self.ext.opts["controlled"] = False
+        self.assertIsNone(bind())
+        self.ext.opts["controlled"] = True
+        self.ext.opts["reuse_persona"] = False
+        self.assertIsNone(bind())
+        self.ext.opts["reuse_persona"] = True
+        (self.ws.base / "portrait.md").write_text("换了雨衣。", encoding="utf-8")
+        self.assertIn("换了雨衣。", bind().full)
+        (self.ws.base / "portrait.md").write_text("", encoding="utf-8")
+        self.assertIsNone(bind())
 
     async def test_roles_delivery_reconnect_and_reset(self):
         await self.connect()
@@ -153,6 +233,38 @@ class HostTests(SessionTest):
         await self.respond("请谈谈另一件事。")
         self.assertEqual(len(self.ws.reminders.pending()), 1)
         await self.respond("取消提醒 #1")
+        self.assertFalse(self.ws.reminders.pending())
+
+    async def test_discussing_a_reminder_does_not_swallow_a_question(self):
+        await self.connect(reminders=True)
+        for question in ("提醒我一下上次聊到哪里了", "提醒我，什么是贝叶斯定理。",
+                         "设置闹钟的原理是什么？", "取消提醒是什么意思？", "提醒我喝水",
+                         "提醒我明天下午三点是伦敦几点", "十分钟后提醒我喝水只是一个例子",
+                         "请帮我设置一个闹钟，顺便讲讲刚才的故事。"):
+            with self.subTest(question=question):
+                previous = len(self.calls)
+                await self.respond(question)
+                self.assertEqual(len(self.calls), previous + 1)
+                self.assertIn(question, self.calls[-1][2])
+                self.assertIn("本轮未新增或取消提醒", self.calls[-1][2])
+                self.assertFalse(self.ws.reminders.pending())
+        previous = len(self.calls)
+        self.assertIn("请单独", (await self.respond("提醒我"))["text"])
+        self.assertIn("已核对", (await self.respond("十分钟后提醒我喝水"))["text"])
+        self.assertEqual(len(self.ws.reminders.pending()), 1)
+        self.assertEqual(len(self.calls), previous)
+
+    async def test_reminder_cancellation_is_always_scoped_to_the_target(self):
+        await self.connect(reminders=True)
+        await self.respond("十分钟后提醒我喝水")
+        item, = self.ws.reminders.pending()
+        for profile, rid in ((self.ws.binding.slot("reading"), item.id), (item.profile_id, "all")):
+            with self.subTest(profile=profile, rid=rid):
+                result, = self.ext.reminders.apply(profile, [dict(action="cancel", id=rid)])
+                self.assertFalse(result.ok)
+                self.assertEqual(self.ws.reminders.pending(), [item])
+        result, = self.ext.reminders.apply(item.profile_id, [dict(action="cancel", id=item.id)])
+        self.assertTrue(result.ok)
         self.assertFalse(self.ws.reminders.pending())
 
     async def test_after_reminder_dispatch_only_a_bound_receipt_settles(self):

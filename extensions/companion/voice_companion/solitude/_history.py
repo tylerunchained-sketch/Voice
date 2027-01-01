@@ -101,7 +101,12 @@ def _events(db, audience, exact=None):
                  n.rowid DESC, r.rowid DESC, e.id""", args * 2)
 
 
-def _sent_context(row, ids):
+def _sent_context(row, ids, provided):
+    key = "E" + row["id"]
+    if provided is not None:
+        if key in provided:
+            return f"对应本轮经历 {key} 的已发原文，发送时间和联系缘由见该条。"
+        provided.add(key)
     detail = "".join(label + row[name] for name, label in (
         ("curiosity", "；当时好奇："), ("finding", "；读到的要点："), ("motive", "；联系缘由：")) if row[name])
     return (f"{stamp(ids.message_time(row))} {time_label()}，发给对方的话「{row['question']}」。"
@@ -253,7 +258,7 @@ class History(Journal):
         return bool(isinstance(key, str) and re.fullmatch("E[a-f0-9]{32}", key)
                     and self.experiences(audience, topic=key))
 
-    def recall(self, audience, query, *, seen=None):
+    def recall(self, audience, query, *, seen=None, provided=()):
         q = topic_query(recall_query(query)) if isinstance(query, str) else ""
         options = deepcopy(self.options)
         if not q or not self._recall_enabled(audience):
@@ -264,6 +269,8 @@ class History(Journal):
                                AND hidden=0 AND thought<>'' AND created<=?
                                ORDER BY created DESC,rowid DESC""", (audience, self.clock()))
             for row in rows:
+                if seen is None and "E" + row["id"] in provided:
+                    continue
                 if seen is not None and row["id"] in seen:
                     continue
                 keys = json.loads(row["terms"])
@@ -306,7 +313,7 @@ class History(Journal):
     def sent(self, audience, *, incoming_id=None):
         return [r["question"] for r in self._sent_rows(audience, incoming_id)]
 
-    def reply(self, audience, query, *, reply_id=None, incoming_id=None, direct=True):
+    def reply(self, audience, query, *, reply_id=None, incoming_id=None, direct=True, provided=None):
         q = topic_query(recall_query(query)) if isinstance(query, str) else ""
         if not q:
             return {}
@@ -314,7 +321,7 @@ class History(Journal):
             if self.ids.valid(reply_id):
                 rows = self._sent_rows(audience, incoming_id, reply_id=reply_id)
                 if rows:
-                    return {"quoted_message_reason": _sent_context(rows[0], self.ids)}
+                    return {"quoted_message_reason": _sent_context(rows[0], self.ids, provided)}
             return {}
         if direct is not True or not self.ids.valid(incoming_id):
             return {}
@@ -323,5 +330,6 @@ class History(Journal):
         if hit == "ambiguous":
             return {"uncertain_reply": "有多个相关话题，不猜对方在回应哪一条。必要时自然问清。"}
         if hit:
-            return {"possible_reply": "可能只是新话题，不要断言对方在回复，不确定时先问清。" + _sent_context(hit, self.ids)}
+            return {"possible_reply": "可能只是新话题，不要断言对方在回复，不确定时先问清。"
+                    + _sent_context(hit, self.ids, provided)}
         return {}

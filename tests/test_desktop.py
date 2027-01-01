@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 from voice.audio import wav_bytes
@@ -23,6 +23,15 @@ def resolve(value):
     future = Future()
     future.set_result(value)
     return future
+
+
+def companion_fields():
+    import sys
+    companion_dir = str(Path(__file__).resolve().parents[1] / "extensions/companion")
+    if companion_dir not in sys.path:
+        sys.path.insert(0, companion_dir)
+    from voice_companion.settings import fields
+    return fields()
 
 
 class DesktopIntegrationTests(unittest.TestCase):
@@ -52,18 +61,84 @@ class DesktopIntegrationTests(unittest.TestCase):
 
     def test_film_settings_preserve_other_companion_fields_and_cancel(self):
         from voice.afterimage_ui import FilmLibrary
+        from voice.config_store import backup_directory
 
         key = option_key("extension", "companion")
-        options = dict(enabled=True, name="小舟", reading=True)
-        self.settings.setValue(key, json.dumps(options))
-        with patch.object(FilmLibrary, "run"), patch.object(FilmLibrary, "exec", return_value=0):
-            self.panel._films()
-        self.assertEqual(json.loads(self.settings.value(key)), options)
-        with patch("voice.afterimage_ui.FilmLibrary") as dialog:
-            dialog.return_value.exec.return_value = 1
-            dialog.return_value.changes = dict(afterimage=True, afterimage_program="E:/Afterimage-CLI.exe")
-            self.panel._films()
-        self.assertEqual(json.loads(self.settings.value(key)), {**options, **dialog.return_value.changes})
+        program = str(self.root / "Afterimage-CLI.exe")
+        linked = dict(enabled=True, afterimage=True, afterimage_program=program, afterimage_home="")
+
+        def run(dialog, mode):
+            if mode == "save":
+                dialog.changes = dict(enabled=True, afterimage=True, afterimage_program=dialog.program.currentText(),
+                                      afterimage_home=dialog.home.text())
+                dialog.accept()
+
+        def edit():
+            dialog = self.app.activeModalWidget()
+            try:
+                self.panel._channel_event(dict(event="extension_settings", extension="companion",
+                                               fields={"game_capture_interval": 20}))
+                during.append(json.loads(self.settings.value(key)))
+                if action == "unlink":
+                    dialog.detach.click()
+                elif action in ("link", "unchanged", "invalid"):
+                    dialog.program.setEditText(program)
+                    if action == "invalid":
+                        dialog.home.setText("relative")
+                    dialog.save.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        self.enterContext(patch("voice.plugins.names", return_value=["companion"]))
+        plugin = self.enterContext(patch("voice.plugins.load")).return_value
+        plugin.fields.return_value = companion_fields()
+        self.enterContext(patch.object(FilmLibrary, "run", autospec=True, side_effect=run))
+        cases = {"unlink": {"afterimage": False}, "cancel": {}, "link": linked, "unchanged": {}, "invalid": {}}
+        for action, changes in cases.items():
+            with self.subTest(action=action), patch.object(self.panel, "_refresh_extensions") as refresh:
+                options = dict(name="小舟", reading=True, daily_astra_544k=True, aliases=["舟"],
+                               game_capture_interval=30)
+                if action not in ("link", "invalid"):
+                    options.update(linked)
+                self.settings.setValue(key, json.dumps(options))
+                during = []
+                QTimer.singleShot(0, edit)
+                self.panel._films()
+                latest = dict(options, game_capture_interval=20)
+                self.assertEqual(during, [latest])
+                self.assertEqual(json.loads(self.settings.value(key)), {**latest, **changes})
+                self.assertEqual(refresh.call_count, 1 if changes else 0)
+        self.assertFalse(backup_directory(self.settings).exists())
+
+    def test_extension_dialog_only_saves_edited_fields(self):
+        key = option_key("extension", "companion")
+        # Qt clamps the old send interval. Saving another field must leave it alone.
+        original = dict(name="小舟", game_capture_interval=30, game_send_interval=7,
+                        daily_astra_544k=True, aliases=["舟"])
+        latest = dict(original, game_capture_interval=20, aliases=["小船"], reading=False)
+
+        def edit():
+            try:
+                self.settings.setValue(key, json.dumps(latest))
+                dialog.fields["name"].setText("小帆")
+                if revert:
+                    dialog.fields["name"].setText(original["name"])
+                dialog.save.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        for revert in (False, True):
+            self.settings.setValue(key, json.dumps(original))
+            dialog = OptionsDialog(self.panel, "extension", "companion", original, schema=companion_fields())
+            with self.subTest(revert=revert), patch("voice.desktop.OptionsDialog", return_value=dialog), \
+                    patch.object(self.panel, "_store", wraps=self.panel._store) as store:
+                QTimer.singleShot(0, edit)
+                self.panel._extension_settings("companion")
+                self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
+                self.assertEqual(store.call_count, 0 if revert else 1)
+                self.assertEqual(json.loads(self.settings.value(key)), latest if revert else dict(latest, name="小帆"))
 
     def test_single_start_without_tts_does_not_change_next_start(self):
         p = self.panel
@@ -317,12 +392,6 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.assertTrue(panel._tts_unloaded and load.isEnabled())
 
     def test_companion_watch_interval_ui_and_runtime_sync_respect_open_dialog(self):
-        import sys
-        companion_dir = str(Path(__file__).resolve().parents[1] / "extensions/companion")
-        if companion_dir not in sys.path:
-            sys.path.insert(0, companion_dir)
-        from voice_companion.settings import fields as companion_fields
-
         dialog = OptionsDialog(self.panel, "extension", "companion",
                                dict(game_capture_interval=15, game_send_interval=45,
                                     screen_capture_interval=30, screen_send_interval=90, watch_silent=True),

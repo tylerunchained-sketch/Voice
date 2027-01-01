@@ -99,6 +99,81 @@ class WatchTurns(WatchFixture):
         self.assertEqual(len(self.calls[-1][-1].images), 1)
         self.assertFalse(self.screen.busy)
 
+    async def test_invalid_interval_allows_only_a_corrected_setting_in_the_same_turn(self):
+        phrase = "游戏画面能不能改成每十二秒截一次？"
+
+        async def step(_, __, prompt, ctx):
+            async def configure(tool, **fields):
+                args = dict(action="configure", target="game", speech=phrase, **fields)
+                if tool == "voice_view":
+                    return await ctx.tool(tool, dict(args, minutes=0))
+                return await ctx.tool(tool, dict(topic="陪看：" + json.dumps(args)))
+
+            with patch.object(self.host.controller, "settle_control",
+                              wraps=self.host.controller.settle_control) as settle:
+                results.append(await configure(first, capture_seconds=2))
+                results.append(await ctx.tool("voice_view", dict(action="glance", minutes=0, speech=phrase)))
+                results.append(await configure(first, capture_seconds=12, send_seconds=-1))
+                settles.append(settle.call_count)
+                results.append(await configure(second, capture_seconds=12))
+                results.append(await configure(first, capture_seconds=15))
+                settles.append(settle.call_count)
+            return "好，改好了。"
+
+        self.step = step
+        for send, first, second in ((self.speak, "voice_view", "recall_context"),
+                                    (self.speak, "recall_context", "voice_view"),
+                                    (self.respond, "recall_context", "recall_context")):
+            with self.subTest(first=first, second=second):
+                results, settles = [], []
+                with patch.object(self.host, "save_extension_settings") as save:
+                    await send(phrase)
+                self.assertEqual([r["ok"] for r in results], [False, False, False, True, False])
+                self.assertEqual(settles, [0, int(send == self.speak)])
+                save.assert_called_once_with("companion", {"game_capture_interval": 12})
+                self.capture.assert_not_called()
+
+    async def test_failed_save_does_not_release_the_turn_for_a_second_write(self):
+        phrase = "游戏画面能不能改成每十二秒截一次？"
+        results = []
+
+        async def step(_, __, prompt, ctx):
+            for seconds in (12, 15):
+                results.append(await ctx.tool("voice_view", dict(
+                    action="configure", minutes=0, target="game", speech=phrase, capture_seconds=seconds)))
+            return "保存结果不确定。"
+
+        self.step = step
+        with patch.object(self.host, "save_extension_settings", side_effect=ValueError("保存结果不明")) as save:
+            await self.speak(phrase)
+        self.assertEqual([r["ok"] for r in results], [False, False])
+        save.assert_called_once_with("companion", {"game_capture_interval": 12})
+        self.assertEqual(self.ext.opts["game_capture_interval"], 12)
+
+    async def test_capture_attempt_or_watch_start_blocks_interval_write(self):
+        async def step(_, __, prompt, ctx):
+            results.append(await ctx.tool("voice_view", dict(action=action, minutes=0, speech=phrase)))
+            args = dict(action="configure", target="game", capture_seconds=12, speech=phrase)
+            results.append(await ctx.tool("recall_context", dict(topic="陪看：" + json.dumps(args))))
+            return "收到。"
+
+        self.step = step
+        for action, phrase, success in (("glance", "瞄一眼屏幕右下角。", True),
+                                        ("glance", "瞄一眼屏幕右下角。", False),
+                                        ("screen", "一起看我的主屏好不好？", True),
+                                        ("game", "咱们开启游戏模式吧。", True)):
+            with self.subTest(action=action, success=success):
+                results = []
+                self.capture.reset_mock()
+                if not success:
+                    self.capture.side_effect = OSError("取图失败")
+                with patch.object(self.host, "save_extension_settings") as save:
+                    await self.speak(phrase)
+                self.assertEqual([r["ok"] for r in results], [success, False])
+                self.assertEqual(self.capture.call_count, int(action == "glance"))
+                save.assert_not_called()
+                self.screen.stop()
+
     async def begin(self, phrase, *, attachment=None):
         self.bridge.asr = SimpleNamespace(transcribe_chunk=lambda *_: [("", phrase)])
         ctrl = self.host.controller

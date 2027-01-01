@@ -1,4 +1,12 @@
-# Voice Framework 1.4.0 版本说明
+# Voice Framework 1.4.2 版本说明
+
+配套 Companion 0.6.1 会核对口语中的完整分句。需结合语境的身份、立场和明确愿望只能成为待核实项。
+
+## Voice Framework 1.4.1
+
+配套 Companion 0.6.0 增加可选的[个人档案](companion-memory.md#自动整理个人档案)。升级保留原有日常记忆，默认不自动整理旧对话。本机桌面助手共享需单独启用并绑定。
+
+## Voice Framework 1.4.0
 
 ## 在后台检查和重启 Voice
 

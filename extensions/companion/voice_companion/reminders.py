@@ -1,6 +1,6 @@
 """Persist Voice reminders and deliver due occurrences through the bound channel."""
 
-from .clock import time_label, zone
+from .clock import zone
 import asyncio
 import logging
 import math
@@ -20,16 +20,6 @@ from .turn_journal import TurnJournal
 
 LOGGER = logging.getLogger(__name__)
 MAX_PENDING = 50
-REMINDER_MARKERS = (
-    '<!-- v2-reminder: {"action":"add","at":"YYYY-MM-DDTHH:MM","text":"Time to start."} -->\n'
-    '<!-- v2-reminder: {"action":"add","in_minutes":10,"text":"Time to take a break."} -->\n'
-    '<!-- v2-reminder: {"action":"cancel","id":3} -->'
-)
-_INTENT = re.compile(
-    r"提醒|闹钟|定时|叫我|叫醒|催我|倒计时|计时器|(?:分钟|小时|秒钟?)\s*(?:后|之后)|"
-    r"\b(?:remind(?:er|ers)?|alarms?|timers?|wake\s+me|in\s+\d+(?:\.\d+)?\s*(?:seconds?|minutes?|hours?))\b", re.I,
-)
-_WEEKDAYS = "一二三四五六日"
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,42 +194,25 @@ class ReminderStore:
         when = _display_time(due_at, now) + ("（每天）" if repeat else "")
         return ReminderResult(f"已设提醒：{when} · {text}")
 
-    def _cancel(self, value: object, voice_pending: tuple[int, ...], *, profile=None) -> ReminderResult:
-        if value != "all" and (type(value) is not int or not 0 < value <= 2**63 - 1):
-            raise ValueError("请提供提醒的编号，或指定 all")
-        # A one-shot may have already reached the channel while its speech waits for the floor.
-        marks = ",".join("?" for _ in voice_pending)
-        eligibility = "status='pending'"
-        if marks:
-            eligibility += f" OR (status='delivered' AND id IN ({marks}))"
-        query = f"UPDATE reminders SET status='cancelled' WHERE ({eligibility})"
+    def _cancel(self, profile_id: str, value: object) -> ReminderResult:
+        if type(value) is not int or not 0 < value <= 2**63 - 1:
+            raise ValueError("请提供提醒的编号")
         with self._db:
-            if profile is not None:
-                if type(value) is not int or not self._db.execute("""
-                    UPDATE reminders SET status='cancelled'
-                    WHERE id=? AND profile_id=? AND status='pending' AND attempted_at IS NULL
-                """, (value, profile)).rowcount:
-                    raise ValueError("提醒已尝试送达或不可取消")
-                return ReminderResult(f"已取消提醒：#{value}")
-            if value == "all":
-                count = self._db.execute(query, voice_pending).rowcount
-                return ReminderResult(f"已取消提醒：共 {count} 条")
-            if self._db.execute(query + " AND id=?", (*voice_pending, value)).rowcount:
-                return ReminderResult(f"已取消提醒：#{value}")
-        raise ValueError(f"找不到可取消的提醒 #{value}")
+            if not self._db.execute("""
+                UPDATE reminders SET status='cancelled'
+                WHERE id=? AND profile_id=? AND status='pending' AND attempted_at IS NULL
+            """, (value, profile_id)).rowcount:
+                raise ValueError("提醒已尝试送达或不可取消")
+        return ReminderResult(f"已取消提醒：#{value}")
 
-    def apply(self, profile_id: str, ops: list[dict], now: float, *,
-              voice_pending: tuple[int, ...] = ()) -> list[ReminderResult]:
+    def apply(self, profile_id: str, ops: list[dict], now: float) -> list[ReminderResult]:
         results = []
         for op in ops:
             try:
-                if op.get("_invalid_reminder_json") is True:
-                    raise ValueError("提醒标记格式有误")
                 if op.get("action") == "add":
                     result = self._add(profile_id, op, now)
                 elif op.get("action") == "cancel":
-                    result = self._cancel(op.get("id"), voice_pending,
-                                          profile=profile_id if op.get("_direct") else None)
+                    result = self._cancel(profile_id, op.get("id"))
                 else:
                     raise ValueError("提醒操作只支持设置或取消")
             except ValueError as exc:
@@ -321,46 +294,6 @@ class ReminderStore:
             return None
         return row["text"] if row["due_at"] == reminder.due_at else row["delivered_text"]
 
-    def context(self, transcript: str, now: float, *, profile_id: str | None = None) -> str:
-        # "好，设上吧" carries no keyword, so the last few exchanges also count as intent.
-        intent = _INTENT.search(transcript) or any(_INTENT.search(row[0]) for row in self._db.execute("""
-            SELECT user_input || ' ' || visible_output FROM turns
-            WHERE created_at >= datetime(?, 'unixepoch') AND status='completed'
-            AND (? IS NULL OR profile_id=?)
-            AND rowid > COALESCE((SELECT start_rowid FROM profile_epochs WHERE profile_id=?), 0)
-            ORDER BY rowid DESC LIMIT 3
-        """, (now - 3600, profile_id, profile_id, profile_id)))
-        pending = [item for item in self.pending() if profile_id is None or item.profile_id == profile_id]
-        recent = self._db.execute("""
-            SELECT id, delivered_due_at, delivered_text FROM reminders
-            WHERE delivered_at BETWEEN ? AND ? AND (? IS NULL OR profile_id=?)
-            ORDER BY delivered_at DESC, id DESC
-        """, (now - 3600, now, profile_id, profile_id)).fetchall()
-        if not (intent or pending or recent):
-            return ""
-        local = datetime.fromtimestamp(now, zone())
-        lines = [f"[Voice 提醒状态｜{time_label()} {local:%Y-%m-%d %H:%M} 星期{_WEEKDAYS[local.weekday()]}",
-                 "待响提醒："]
-        lines.extend(
-            f"- #{item.id} {datetime.fromtimestamp(item.due_at, zone()):%Y-%m-%d %H:%M}"
-            f"{'（每天）' if item.repeat else '（一次）'} · {item.text}" for item in pending
-        )
-        if not pending:
-            lines.append("无")
-        if recent:
-            lines.append("最近一小时送达：")
-            lines.extend(f"- #{rid} {_display_time(due, now)} · {text}" for rid, due, text in recent)
-        if intent or pending:
-            destination = " Discord @用户" if self.ids.discord else "绑定的文字频道发送提醒"
-            lines.append(
-                "Voice 现在已支持可靠提醒，以这里的状态和规则为准。需要设置或取消时，把下面格式的隐藏标记"
-                "放在回复最开头，替换示例值。只有输出标记才算提交，Voice 会确认结果。"
-                f"上面待响列表里的已经设好，不要重复提交；修改就先取消旧编号再重新添加。不要使用内置 schedule 工具。到点会在{destination}，在语音频道里也会等他空闲后轻声念。"
-                "text 直接写到点要对他说的话。支持一次性和每天重复，每天请在 add 里加入 \"repeat\":\"daily\"。"
-                "取消时用真实编号，全部取消用 \"id\":\"all\"。\n" + REMINDER_MARKERS
-            )
-        return "\n".join((*lines, "]"))
-
 
 @dataclass(frozen=True, slots=True)
 class _VoiceNotice:
@@ -409,13 +342,9 @@ class ReminderScheduler:
 
     def apply(self, profile_id: str, ops: list[dict]) -> list[ReminderResult]:
         try:
-            return self.store.apply(profile_id, ops, self._clock(),
-                                    voice_pending=tuple(item.reminder.id for item in self._voice))
+            return self.store.apply(profile_id, ops, self._clock())
         finally:
             self.changed()
-
-    def context(self, transcript: str, *, profile_id: str | None = None) -> str:
-        return self.store.context(transcript, self._clock(), profile_id=profile_id)
 
     async def close(self) -> None:
         tasks = [self._task, *self._sends.values()] if self._task is not None else []

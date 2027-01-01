@@ -539,17 +539,27 @@ class SharedView:
                                           profile=item.key, description=self._description(item.key))))
         self.status_at = monotonic()
 
-    def configure_intervals(self, key, *, target="current", capture_seconds=0, send_seconds=0):
+    @classmethod
+    def _interval_spec(cls, target, capture_seconds, send_seconds, explicit=None):
         if target not in TARGETS:
             raise ValueError("陪看目标无效，请选择 current、game、screen 或 all。")
         if type(capture_seconds) is not int or type(send_seconds) is not int:
             raise ValueError("间隔秒数必须为整数。")
-        if capture_seconds <= 0 and send_seconds <= 0:
+        if explicit:
+            # The direct command fixes both the target and the requested intervals.
+            return cls._interval_spec(**json.loads(explicit.value))
+        if not capture_seconds and not send_seconds:
             raise ValueError("请指定截图间隔或批量发送间隔秒数。")
-        if capture_seconds > 0 and not MIN_CAPTURE_SECONDS <= capture_seconds <= MAX_CAPTURE_SECONDS:
+        if capture_seconds and not MIN_CAPTURE_SECONDS <= capture_seconds <= MAX_CAPTURE_SECONDS:
             raise ValueError(f"截图间隔范围为 {MIN_CAPTURE_SECONDS} 到 {MAX_CAPTURE_SECONDS} 秒。")
-        if send_seconds > 0 and not MIN_SEND_SECONDS <= send_seconds <= MAX_SEND_SECONDS:
+        if send_seconds and not MIN_SEND_SECONDS <= send_seconds <= MAX_SEND_SECONDS:
             raise ValueError(f"批量发送间隔范围为 {MIN_SEND_SECONDS} 到 {MAX_SEND_SECONDS} 秒。")
+        return target, capture_seconds, send_seconds
+
+    def configure_intervals(self, key, *, target="current", capture_seconds=0, send_seconds=0):
+        return self._apply_intervals(key, *self._interval_spec(target, capture_seconds, send_seconds))
+
+    def _apply_intervals(self, key, target, capture_seconds, send_seconds):
         if target == "current":
             item = self.watch
             if item and item.key == key and self._valid(item) and not item.once:
@@ -568,24 +578,14 @@ class SharedView:
                 updates[f"{mode}_send_interval"] = send_seconds
         self.cfg.update(updates)
         item = self.watch
-        if item and item.key == key and self._valid(item) and not item.once and not item.pinned:
-            mode = "game" if item.window else "screen"
-            if mode in modes:
-                cap, snd, silent = self._intervals(bool(item.window))
-                item.capture_interval = cap
-                item.send_interval = snd
-                item.silent = silent
-                if capture_seconds > 0:
-                    item.next_capture = item.last_capture_at + cap
-                if send_seconds > 0:
-                    item.next_send = item.last_send_at + snd
-                self._publish()
+        if item and item.key == key and ("game" if item.window else "screen") in modes:
+            self.apply_live_settings(updates)
         if hasattr(self.host, "save_extension_settings"):
             self.host.save_extension_settings("companion", dict(updates))
         return updates
 
     def apply_live_settings(self, changes):
-        """Hot-apply interval/silence changes from the desktop panel without stopping an active watch."""
+        """Apply interval/silence changes without stopping an active watch."""
         item = self.watch
         if not item or item.once or item.pinned or not self._valid(item):
             return
@@ -814,14 +814,8 @@ class SharedView:
         return True
 
     def _set_claims(self, ctx, *, add=(), discard=()):
-        for target in (ctx.view_claims, getattr(getattr(ctx, "dialogue", None), "view_claims", None)):
-            if target is None:
-                continue
-            for claim in discard:
-                target.discard(claim)
-            for claim in add:
-                if claim:
-                    target.add(claim)
+        ctx.view_claims.difference_update(discard)
+        ctx.view_claims.update(filter(None, add))
 
     def _sync_state_claims(self, key, ctx):
         current = self.active_claims(key)
@@ -1072,7 +1066,7 @@ class SharedView:
                               "可随时用 voice_view(action=\"status\") 查看开关、剩余时间、截图和批量发送间隔。"
                               + interval_hint + " " + actions + " speech 原文为「" + incoming.text + "」]")
 
-    def _run_configure(self, turn, incoming, ctx, explicit, *, target, capture_seconds, send_seconds, speech):
+    def _run_configure(self, turn, incoming, ctx, explicit, args):
         denied = dict(ok=False, error="当前没有调整陪看间隔的授权。")
         key = turn.profile_id
         voice = turn.capture_source == CaptureSource.CHANNEL_VOICE
@@ -1080,22 +1074,24 @@ class SharedView:
         if (getattr(ctx, "_view_used", False) or ctx.responding or not incoming.direct
                 or incoming.forwarded or incoming.coalesced or incoming.attachment or not live()):
             return denied
+        speech = args.get("speech")
         if voice and (not isinstance(speech, str) or not words(speech) or words(speech) != words(incoming.text)):
             return denied
-        if explicit:
-            if explicit.kind != "view_interval":
-                return denied
-            spec = json.loads(explicit.value)
-            target = spec["target"]
-            capture_seconds = spec["capture_seconds"]
-            send_seconds = spec["send_seconds"]
+        if explicit and explicit.kind != "view_interval":
+            return denied
+        try:
+            spec = self._interval_spec(args.get("target", "current"), args.get("capture_seconds", 0),
+                                       args.get("send_seconds", 0), explicit)
+        except ValueError as error:
+            # Correcting an interval must never turn into a new capture request.
+            ctx._view_configure_only = True
+            return dict(ok=False, error=str(error))
         ctx._view_used = True
         ctx.validate()
         if voice:
             self.host.controller.settle_control(turn)
         try:
-            updates = self.configure_intervals(key, target=target,
-                                               capture_seconds=capture_seconds, send_seconds=send_seconds)
+            updates = self._apply_intervals(key, *spec)
         except ValueError as error:
             return dict(ok=False, error=str(error), state=self.state(key))
         self._set_claims(ctx, add=("view_interval",))
@@ -1119,13 +1115,7 @@ class SharedView:
             self._sync_state_claims(key, ctx)
             return dict(ok=True, action="status", state=self.state(key), message=self._description(key))
         if action == "configure":
-            return self._run_configure(
-                turn, incoming, ctx, explicit,
-                target=payload.get("target", "current"),
-                capture_seconds=payload.get("capture_seconds", 0),
-                send_seconds=payload.get("send_seconds", 0),
-                speech=payload.get("speech", ""),
-            )
+            return self._run_configure(turn, incoming, ctx, explicit, payload)
         return dict(ok=False, error="不支持这项陪看操作。")
 
     async def tool(self, turn, incoming, ctx, explicit, args):
@@ -1148,16 +1138,17 @@ class SharedView:
         if (ctx.responding or not incoming.direct or not live or not live()
                 or turn.capture_source != CaptureSource.CHANNEL_VOICE):
             return denied
-        target = args.get("target", "current")
+        if act == "configure":
+            if type(minutes) is not int or minutes or self.owner.voice_version(key) < INTERVAL_VERSION:
+                return denied
+            return self._run_configure(turn, incoming, ctx, explicit, args)
         capture_seconds = args.get("capture_seconds", 0)
         send_seconds = args.get("send_seconds", 0)
         if (act not in ACTIONS or type(minutes) is not int or not 0 <= minutes <= 60 or (act != "game" and minutes)
                 or type(capture_seconds) is not int or type(send_seconds) is not int
-                or (act != "configure" and (capture_seconds or send_seconds))
-                or target not in TARGETS
+                or capture_seconds or send_seconds or args.get("target", "current") not in TARGETS
                 or not isinstance(speech, str) or not words(speech) or words(speech) != words(incoming.text)
-                or act == "new_session" and self.owner.voice_version(key) < NEW_SESSION_VERSION
-                or act == "configure" and self.owner.voice_version(key) < INTERVAL_VERSION):
+                or act == "new_session" and self.owner.voice_version(key) < NEW_SESSION_VERSION):
             return denied
         if getattr(ctx, "_view_used", False):
             if act == "glance" and getattr(ctx, "shared_frame", None):
@@ -1167,11 +1158,8 @@ class SharedView:
                 return dict(ok=True, action=act, armed=True, starts_after_reply=True, one_frame_test=True,
                             state=self.state(key), message="已合并为同一次单帧测试。尚未取图，确认送达后只取一帧。")
             return denied
-        if act == "configure":
-            return self._run_configure(
-                turn, incoming, ctx, explicit,
-                target=target, capture_seconds=capture_seconds, send_seconds=send_seconds, speech=speech,
-            )
+        if getattr(ctx, "_view_configure_only", False):
+            return denied
         ctx._view_used = True
         ctx.validate()
         if explicit:

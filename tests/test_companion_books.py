@@ -390,12 +390,14 @@ class Boundaries(Example):
         self.assertTrue(self.books.schema()["inputSchema"]["properties"])
         for text in ("Don't spoil it, read page 43", "Don't tell me the ending. Look at chapter two.",
                      "Don't check the weather, read the book.", "I don't, so read page 43.",
-                     "这个人不是想放弃吧？", "别剧透，查一下第43页", "《纸船》里‘别读我的信’是什么意思？"):
+                     "这个人不是想放弃吧？", "别剧透，查一下第43页", "《纸船》里‘别读我的信’是什么意思？",
+                     "我不想看剧透，只帮我读到第三章为止", "不要漏看这一段，帮我查一下原文"):
             self.assertTrue(self.books.allowed(text), text)
         for text in ("Don't read page 43", "Don't, under any circumstances, open the book",
                      "Don't ever, under any circumstances, read page 43.", "Don't check the book",
                      "Never check my library", "Avoid checking page 43.", "Do not consult my library, just answer.",
-                     "Never use the library", "别查书，聊聊你自己的想法", "不要访问书库", "只凭记忆回答"):
+                     "Never use the library", "别查书，聊聊你自己的想法", "不要访问书库", "只凭记忆回答",
+                     "我不想看这本书", "别看剧透，也不要去查书库", "不想看剧透，别读原文"):
             self.assertFalse(self.books.allowed(text), text)
 
 

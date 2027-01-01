@@ -32,7 +32,8 @@ def _outside_quote(query):
 def allowed(question):
     """Respect a direct refusal, leaving quoted negatives and unrelated clauses alone."""
     return isinstance(question, str) and bool(question.strip()) and not re.search(
-        r"(?:(?<!特)别|不要|不用|不许|禁止|不想|无需|不准|避免|不必|不可以)[^。！？,，；;]{0,12}(?:查|看|搜|读|调取|翻|打开|访问|用书库)|"
+        r"(?:(?<!特)别|不要|不用|不许|禁止|不想|无需|不准|避免|不必|不可以)[^。！？,，；;]{0,12}"
+        r"(?:查|(?<!漏)看(?!剧透\s*[,，;；])|搜|读|调取|翻|打开|访问|用书库)|"
         r"不(?:读|查|看|用)书|(?:只|仅)(?:凭|按|用)(?:印象|记忆|我说的)|"
         r"\b(?:don['’]?t|do not|never|avoid|without)\b"
         r"(?:(?:\s+(?:ever|even|please))?\s*[,，][^,，;；.!?。！？\n]{1,30}[,，])?"

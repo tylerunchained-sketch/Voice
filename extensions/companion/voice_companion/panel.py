@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from voice.widgets import STYLE, _Segmented, _button, _caption, _label, _row
 
 from .management import manage
+from .profile_admin import overview
 from .solitude import local_datetime
 from .view import status
 from .workspace import Workspace
@@ -20,7 +21,8 @@ from .workspace import Workspace
 
 SECTIONS = (("home", "工作区"), ("memory", "记忆"), ("books", "书库"),
             ("diary", "独处日记"), ("drafts", "待联系"), ("reminders", "提醒"))
-VIEWS = (("notes", "长期记忆"), ("quotes", "原话与资料"), ("dialogue", "日常交流"), ("experience", "独处经历"))
+VIEWS = (("notes", "长期记忆"), ("facts", "个人档案"), ("quotes", "原话与资料"), ("dialogue", "日常交流"),
+         ("experience", "独处经历"))
 LABELS = dict(topic="主题", quote="原话", version="版本", id="编号", time="时间", thought="感想", site="来源",
               query="题目", text="原文", refs="依据", titles="阅读", reason="缘由", detail="记录", source="来源")
 
@@ -99,6 +101,8 @@ class CompanionPanel(QWidget):
 
     def select_memory(self, key):
         self.view = key
+        self.filter.clear()
+        self.filter.setPlaceholderText("按主题、分类、内容或 F 编号查找" if key == "facts" else "按主题、编号、日期或原文查找")
         self.query()
 
     def query(self):
@@ -226,8 +230,10 @@ class CompanionPanel(QWidget):
     def show_memory(self):
         result = manage(self.ws, "memory", dict(kind=self.view, topic=self.filter.text(), page=self.page))
         entries = result.get("items") or []
-        self.next.setEnabled(bool(entries))
+        self.next.setEnabled(result.get("more", bool(entries)))
         self.banner.setText("已撤回的内容不参与后续召回，已进入模型历史的内容可能仍在。")
+        if self.view == "facts":
+            return self.show_profile(result)
         for row in entries:
             text = []
             for key, value in row.items():
@@ -240,6 +246,45 @@ class CompanionPanel(QWidget):
                       "\n".join(text))
         if not entries:
             self.card("没有更多可用的记录", result.get("message", "可以更换关键词，或检查自动记忆的开关。"))
+
+    def show_profile(self, result):
+        state = overview(self.ws)
+        if not result["ok"] or not state["enabled"]:
+            self.card("个人档案暂不可用", "请开启日常原文和个人档案，连接本人的频道，并检查自动记忆是否已暂停。")
+            return
+        self.banner.setText("只有有效事实会带入聊天。核对待确认项的原话，语音转写可能有误。")
+        if self.page == 1 and not self.filter.text():
+            notes = [f"还有 {state['waiting']} 条日常记录待检查。"]
+            if state["history_until"]:
+                notes.append("历史整理已结束。" if state["history_cursor"] >= state["history_until"]
+                             else "正在分批整理历史记录。")
+            if state["snapshot_pending"]:
+                notes.append("本机快照尚未更新，请核对文件占用。")
+            if state["muted"]:
+                notes.append("暂停建档  ·  " + "、".join(state["muted"]))
+            buttons = [("打开资料目录", lambda: self.folder(self.ws.root))]
+            if state["can_import"]:
+                buttons.append(("整理以前的交流", lambda: self._ask(
+                    "把启用前仍可用的日常本人发言分批交给日常模型整理？会消耗模型额度，只生成待核实项。",
+                    "profile-admin", action="backfill")))
+            self.card("本人的资料", " ".join(notes), note="撤回有效事实会停用同一主题的所有版本。"
+                      "仅打回待核实项会保留已生效的资料。", buttons=buttons)
+        for row in result["items"]:
+            fid, status = row["id"], row["状态"]
+            buttons = []
+            if status == "待核实":
+                buttons.append(("确认", lambda _, k=fid: self._ask(
+                    "确认 " + k + " 并将它作为该主题的当前事实？", "profile-admin", action="confirm", id=k)))
+                buttons.append(("不采纳", lambda _, k=fid: self.change("profile-admin", action="withdraw", id=k)))
+            elif status == "有效":
+                buttons.append(("撤回", lambda _, k=fid: self._ask(
+                    "停用 " + k + " 所属主题的全部版本及其引用？已进入模型历史的内容仍可能存在。",
+                    "profile-admin", action="withdraw", id=k)))
+            note = "  ·  ".join(filter(None, (fid, row["分类"], row["性质"], row["来源"], row.get("依据"),
+                                              row["依据时间"], row.get("说明"))))
+            self.card(f"{status}  ·  {row['topic']}　{row['内容']}", row["原话"], note=note, buttons=buttons)
+        if not result["items"]:
+            self.card("没有匹配的条目", "本人明确说过的稳定事实会在对话结束或空闲整理后出现在这里。")
 
     def show_books(self):
         data = manage(self.ws, "books", dict(query=self.filter.text(), number=self.offsets[self.page - 1]))

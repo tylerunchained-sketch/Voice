@@ -266,7 +266,10 @@ class OptionsDialog(QDialog):
         from .configuration import validate, validate_group
         try:
             for key, spec in self.specs.items():
-                if not (spec.get("absolute") or spec.get("format") or "allowed_lines" in spec):
+                if self.kind == "extension":
+                    if self.values[key]() == self.initial_options[key]:
+                        continue
+                elif not (spec.get("absolute") or spec.get("format") or "allowed_lines" in spec):
                     continue
                 value = validate(spec, self.values[key]())
                 if spec.get("absolute"):
@@ -463,9 +466,9 @@ class OptionsDialog(QDialog):
             self.fields["provider"].activated.connect(self._switch_provider)
             self._show_codex_window()
             self.hint.setText("各后端分别保存程序、模型和参数，工作目录共用。")
-        if "idle_minutes" in self.fields:
-            # Older profiles may omit most defaults. A timer-only edit must
-            # not materialize those defaults and look like a different model.
+        if self.kind == "extension" or "idle_minutes" in self.fields:
+            # Compare with the populated controls so defaults and values
+            # normalized by Qt aren't mistaken for edits to sparse profiles.
             self.initial_options = self.options()
         self._scan_state(False)
 
